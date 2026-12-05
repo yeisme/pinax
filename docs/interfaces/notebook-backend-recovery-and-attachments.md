@@ -21,16 +21,16 @@ pinax operation reconcile <operation-id> --vault <vault> --json
 
 ## 附件采用
 
-沿用显式启用的 `pinax.input.prepare` → 临时 HTTP transfer → complete 暂存协议。没有安装 Pinax CLI 的 MCP 客户端通过 `tools/list` 和 `pinax://input/capabilities` 获取 schema 与上传说明。启用输入监听仍由 owner 在 Pinax 所在主机执行既有 `pinax mcp serve --input-listen ... --input-base-url ...`；普通只读连接不自动获得输入能力。
+沿用显式启用的 `pinax_input_prepare` → 临时 HTTP transfer → complete 暂存协议。没有安装 Pinax CLI 的 MCP 客户端通过 `tools/list` 和 `pinax://input/capabilities` 获取 schema 与上传说明。启用输入监听仍由 owner 在 Pinax 所在主机执行既有 `pinax mcp serve --input-listen ... --input-base-url ...`；普通只读连接不自动获得输入能力。
 
 新增工具：
 
 | 工具 | 输入与结果 |
 | --- | --- |
-| `pinax.input.attachment.preview` | `input_request_id`、`operation_id`、`object_id`、完整源码 `revision`、`placement`；返回精确 proposal、摘要与新引用。 |
-| `pinax.input.attachment.apply` | 原样 `proposal` 和 `confirm=true`；返回 operation receipt。 |
-| `pinax.input.attachment.status` | 原 `operation_id`；返回持久化状态，不依赖上传文件仍存在。 |
-| `pinax.input.attachment.reconcile` | 原 `operation_id`；核验源码、附件摘要和原 record event，不重新采用。 |
+| `pinax_input_attachment_preview` | `input_request_id`、`operation_id`、`object_id`、完整源码 `revision`、`placement`；返回精确 proposal、摘要与新引用。 |
+| `pinax_input_attachment_apply` | 原样 `proposal` 和 `confirm=true`；返回 operation receipt。 |
+| `pinax_input_attachment_status` | 原 `operation_id`；返回持久化状态，不依赖上传文件仍存在。 |
+| `pinax_input_attachment_reconcile` | 原 `operation_id`；核验源码、附件摘要和原 record event，不重新采用。 |
 
 公开 Go 类型和闭合 JSON Schema 由 `github.com/yeisme/pinax/pkg/inputcontract` 导出。MCP 工具直接复用这些 schema。本轮不新增附件 REST/RPC 端点，DriveBridge 后续消费可复用此既有 MCP input surface；不得把它表述为 Electron 或 HTTP writer 已接通。
 

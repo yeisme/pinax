@@ -530,7 +530,7 @@ Server and rclone backends are explicit transports, not aliases for Local API. S
 
 See [Capsa command docs](./docs/commands/capsa.md), [sync command docs](./docs/commands/sync.md), and [Capsa Sync architecture](./docs/architecture/cloud-sync-design.md).
 
-MCP tools and resources are read-only, including `pinax.note.links`, `pinax.note.backlinks`, `pinax.note.context`, and `pinax.vault.graph_summary`. They reuse the CLI relationship projection and return bounded facts, candidate summaries, and next-step commands. They do not return full note bodies and do not write Markdown, `.pinax/`, Git, providers, or remote state.
+MCP tools and resources are read-only, including `pinax_note_links`, `pinax_note_backlinks`, `pinax_note_context`, and `pinax_vault_graph_summary`. They reuse the CLI relationship projection and return bounded facts, candidate summaries, and next-step commands. They do not return full note bodies and do not write Markdown, `.pinax/`, Git, providers, or remote state.
 
 ## Local validation
 

@@ -4,7 +4,7 @@
 
 ## 1. 基线与不变量
 
-现有 `note.read` 有 REST/RPC，`note.list` 有 RPC；`note.search`、`pinax.render_note` 不能据 CLI/MCP 标签认定已有 HTTP。现有 `render.view.v1alpha1` 保持 64 KiB/512 节点、card/context/body 及原脱敏规则。本包新增人类阅读合同，复用 application service、版本解析、关系和 asset 校验，不调大旧 Agent 树、不恢复 MCP Apps。
+现有 `note.read` 有 REST/RPC，`note.list` 有 RPC；`note.search`、`pinax_render_note` 不能据 CLI/MCP 标签认定已有 HTTP。现有 `render.view.v1alpha1` 保持 64 KiB/512 节点、card/context/body 及原脱敏规则。本包新增人类阅读合同，复用 application service、版本解析、关系和 asset 校验，不调大旧 Agent 树、不恢复 MCP Apps。
 
 - Markdown vault 是正文真源；索引可重建，读取不能自动 refresh/rebuild、初始化 vault、snapshot、挂载、同步或写 proposal。
 - body 读取必须有 owner 授予的 `reader.body` scope；metadata、relations、assets 分开授权。请求字段 `audience=human` 不构成授权，renderer 不得自选 principal/scopes。

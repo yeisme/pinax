@@ -103,7 +103,77 @@ func (s *Server) lookupRequestRouteInfo(r *http.Request) (RouteInfo, bool) {
 	if r.URL.Path == "/v1/rpc" {
 		return s.lookupRPCRequestRouteInfo(r)
 	}
+	if r.URL.Path == "/mcp" {
+		return s.lookupMCPRequestRouteInfo(r)
+	}
 	return lookupRouteInfo(r.URL.Path, r.Method)
+}
+
+const maxMCPInspectBytes int64 = 4 << 20
+
+var mcpWriteTools = map[string]struct{}{
+	"pinax_interaction_apply":        {},
+	"pinax_agent_propose_note_draft": {},
+	"pinax_agent_propose_note_edit":  {},
+	"pinax_input_prepare":            {},
+	"pinax_input_renew":              {},
+	"pinax_input_abort":              {},
+	"pinax_input_preview":            {},
+	"pinax_input_apply":              {},
+	"pinax_input_attachment_apply":   {},
+}
+
+func (s *Server) lookupMCPRequestRouteInfo(r *http.Request) (RouteInfo, bool) {
+	info := RouteInfo{Group: "mcp", Method: r.Method, Action: "mcp", Readonly: true}
+	if r.Method != http.MethodPost || r.Body == nil {
+		return info, true
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxMCPInspectBytes+1))
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil || int64(len(body)) > maxMCPInspectBytes {
+		return info, true
+	}
+	if action, writeReq := inspectMCPWriteToolCall(body); writeReq {
+		info.Readonly = false
+		info.Action = action
+	}
+	return info, true
+}
+
+func inspectMCPWriteToolCall(body []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	checkOne := func(raw []byte) (string, bool) {
+		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(raw, &msg) != nil || msg.Method != "tools/call" || msg.Params.Name == "" {
+			return "", false
+		}
+		canonical := strings.ReplaceAll(strings.TrimSpace(msg.Params.Name), ".", "_")
+		if _, isWrite := mcpWriteTools[canonical]; isWrite {
+			return canonical, true
+		}
+		return "", false
+	}
+	if trimmed[0] == '[' {
+		var batch []json.RawMessage
+		if json.Unmarshal(trimmed, &batch) != nil {
+			return "", false
+		}
+		for _, item := range batch {
+			if action, ok := checkOne(item); ok {
+				return action, true
+			}
+		}
+		return "", false
+	}
+	return checkOne(trimmed)
 }
 
 func (s *Server) lookupRPCRequestRouteInfo(r *http.Request) (RouteInfo, bool) {

@@ -12,7 +12,7 @@
 | `internal/agentcontext` | 权限优先的上下文编译、排序与预算 |
 | `internal/agentadapter` | 参考适配器 harness：descriptor 协商、转换与降级状态 |
 | `pkg/agentmemory` | 面向嵌入消费者的实验性 Go SDK |
-| `pinax agent`、`pinax.agent.*`、`Pinax.Agent.*` | CLI、默认只读 MCP 与 RPC 表面 |
+| `pinax agent`、`pinax_agent_*`、`Pinax.Agent.*` | CLI、默认只读 MCP 与 RPC 表面 |
 
 <a id="pinax-does-not-own"></a>
 ## 运行时集成由谁负责
@@ -26,7 +26,7 @@ Codex 的插件安装、hooks、配置读取、子进程、trace 路径和打包
 
 重新获批的执行 owner 需要跨 Agent handoff 或共享记忆时，再接入适配器：
 
-1. 使用 `pkg/agentmemory` 实验 SDK，或调用 `pinax agent` / `pinax.agent.*`。
+1. 使用 `pkg/agentmemory` 实验 SDK，或调用 `pinax agent` / `pinax_agent_*`。
 2. 复用 `yeisme.agent_memory.v1`、`yeisme.agent_context_pack.v1`、`yeisme.agent_handoff.v1`；团队扩展放 adapter metadata，不另造核心字段。
 3. worker 默认只能 `propose`；确认写入需要 owner 批准或明确 policy。
 4. 通过 `pinax agent feedback add` 提交反馈；反馈不重写记忆正文。
@@ -38,4 +38,4 @@ Codex 的插件安装、hooks、配置读取、子进程、trace 路径和打包
 
 仍为 `experimental`，待以下证据齐备：两种参考适配器通过测试（真实团队集成另行恢复）；完成任务 8.5 的四周真实使用；完成任务 6.5 的 CLI/MCP/REST-RPC/SDK 对等验证。
 
-此前不弃用 `pinax memory`、`pinax brain` 或 `pinax.brain.*`。
+此前不弃用 `pinax memory`、`pinax brain` 或 `pinax_brain_*`。

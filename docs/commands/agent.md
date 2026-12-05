@@ -121,7 +121,7 @@ All agent memory commands produce bounded projections. Context packs do not outp
 
 ## Compatibility
 
-This command tree is **experimental** (schema `v1`). Old surfaces (`pinax memory`, `pinax brain`, `pinax.brain.*`) are NOT deprecated and remain fully functional. The agent runtime will graduate to stable after two reference adapter implementations and four weeks of product dogfooding.
+This command tree is **experimental** (schema `v1`). Old surfaces (`pinax memory`, `pinax brain`, `pinax_brain_*`) are NOT deprecated and remain fully functional. The agent runtime will graduate to stable after two reference adapter implementations and four weeks of product dogfooding.
 
 ## Related
 

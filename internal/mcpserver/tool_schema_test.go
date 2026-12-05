@@ -88,9 +88,9 @@ func TestInvalidToolArgumentsFailBeforeApplicationService(t *testing.T) {
 		wantArg    string
 		wantReason string
 	}{
-		{name: "unknown", tool: "pinax.search", arguments: map[string]any{"query": "x", "secret": "do-not-log"}, wantArg: "secret", wantReason: "unknown_argument"},
-		{name: "required", tool: "pinax.query.run", arguments: map[string]any{}, wantArg: "sql", wantReason: "required_argument_missing"},
-		{name: "type", tool: "pinax.agent.context", arguments: map[string]any{"entities": "not-an-array"}, wantArg: "entities", wantReason: "invalid_type_or_value"},
+		{name: "unknown", tool: "pinax_search", arguments: map[string]any{"query": "x", "secret": "do-not-log"}, wantArg: "secret", wantReason: "unknown_argument"},
+		{name: "required", tool: "pinax_query_run", arguments: map[string]any{}, wantArg: "sql", wantReason: "required_argument_missing"},
+		{name: "type", tool: "pinax_agent_context", arguments: map[string]any{"entities": "not-an-array"}, wantArg: "entities", wantReason: "invalid_type_or_value"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,7 +116,7 @@ func TestToolStructuredContentMatchesVersionedOutputSchema(t *testing.T) {
 
 	server := NewServer(app.NewService(), t.TempDir())
 	response, err := server.Handle(context.Background(), Request{ID: 2, Method: "tools/call", Params: map[string]any{
-		"name": "pinax.git.snapshot_plan", "arguments": map[string]any{},
+		"name": "pinax_git_snapshot_plan", "arguments": map[string]any{},
 	}})
 	if err != nil {
 		t.Fatal(err)

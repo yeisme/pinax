@@ -40,7 +40,7 @@ func noteProposalMCPResult(p domain.Projection) map[string]any {
 	result := experimentalProjectionResult(p)
 	actions := []map[string]any{}
 	add := func(id string) {
-		actions = append(actions, map[string]any{"tool": "pinax.agent.note_proposals", "arguments": map[string]any{"proposal_id": id}})
+		actions = append(actions, map[string]any{"tool": "pinax_agent_note_proposals", "arguments": map[string]any{"proposal_id": id}})
 	}
 	if rows, ok := p.Data.([]agentmemory.NoteProposalRow); ok {
 		for _, row := range rows {
@@ -60,7 +60,7 @@ func noteProposalMCPResult(p domain.Projection) map[string]any {
 		if v := p.Facts["filter_kind"]; v != "" {
 			args["kind"] = v
 		}
-		actions = append(actions, map[string]any{"tool": "pinax.agent.note_proposals", "arguments": args})
+		actions = append(actions, map[string]any{"tool": "pinax_agent_note_proposals", "arguments": args})
 	}
 	result["tool_actions"] = actions
 	result["owner_action"] = map[string]any{"execution_location": "vault_owner", "instruction": "Approval, rejection and metadata refresh require the owner-local CLI and explicit confirmation; this tool never grants write permission"}

@@ -63,7 +63,7 @@ Exported OpenAPI paths/methods must come from the REST route registry one by one
 
 ## Agent Brain Capability Handoff
 
-Agent Brain local API support is additive and staged. Current discovery may expose existing read-only capabilities such as memory context, KB context, search, graph, project board, proof loop, and MCP-adjacent projections only when the corresponding CLI/API/MCP route is implemented. `pinax.brain.context`, `pinax.brain.answer`, `pinax.brain.sources`, and `pinax.brain.maintenance_plan` are implemented stdio MCP tools, not HTTP routes. Planned local API capability ids such as `brain.context.bundle`, `brain.answer.preview`, `brain.sources.list`, `brain.maintenance.plan`, and `brain.provider.cost_status` must use a clear `local_only_reason` such as `planned`, `future-contract`, or `future-owner` until an implemented route exists; OpenAPI export must not invent HTTP paths for planned capabilities.
+Agent Brain local API support is additive and staged. Current discovery may expose existing read-only capabilities such as memory context, KB context, search, graph, project board, proof loop, and MCP-adjacent projections only when the corresponding CLI/API/MCP route is implemented. `pinax_brain_context`, `pinax_brain_answer`, `pinax_brain_sources`, and `pinax_brain_maintenance_plan` are implemented stdio MCP tools, not HTTP routes. Planned local API capability ids such as `brain.context.bundle`, `brain.answer.preview`, `brain.sources.list`, `brain.maintenance.plan`, and `brain.provider.cost_status` must use a clear `local_only_reason` such as `planned`, `future-contract`, or `future-owner` until an implemented route exists; OpenAPI export must not invent HTTP paths for planned capabilities.
 
 HTTP MCP, OAuth, hosted team/company KB mode, organization permission policy, and rate limit enforcement are future-owner concerns. `cli/pinax` may define local projection fields and failure codes, but production HTTP MCP or multi-user backend behavior must be owned by `mcp/gateway`, a hosted/backend subproject, or a later explicit OpenSpec. Without that owner and scope proof, Agent Brain routes must remain single-user local projections and return bounded failures such as `permission_unknown`, `scope_required`, `insufficient_scope`, or `future_owner_required` instead of synthesizing cross-user knowledge.
 
@@ -187,7 +187,7 @@ RPC Pinax.Inbox.Capture/Promote/Discard
 RPC Pinax.Draft.Create/Promote/Archive/Discard
 ```
 
-inbox/draft writes are constrained by the same `--allow-write` and `yes=true` gates. `discard` is not a hard delete; it only sets `status=discarded`.
+inbox/draft writes are constrained by the same `--allow-write` and `yes=true` gates. `discard` is not a hard delete; the owner moves the Markdown into `.pinax/trash` and records a restorable tombstone.
 
 ### Recovery-enabled mutation
 

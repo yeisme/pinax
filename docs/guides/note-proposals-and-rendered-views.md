@@ -46,7 +46,7 @@ pinax agent note proposal list --kind note_edit --vault ./my-notes --agent
 
 返回的 CLI 动作包含原 vault，换工作目录也不会误选另一库。show 只读原 ID 投影，不受无关坏文件阻塞；列表遇到损坏投影仍明确报错，不静默丢项。所有读取不打开 SQLite、不创建 WAL/SHM、不返回 payload 或正文 diff。
 
-MCP `pinax.agent.note_proposals` 使用相同 status/kind/limit/cursor 参数；proposal_id 与分页参数互斥。客户端可直接执行返回的 `tool_actions`，不需要安装 CLI。`owner_action.execution_location=vault_owner` 表示审批/刷新必须在 vault owner 机器完成，不是客户端文件访问权限。MCP 没有审批工具，写 proposal 仍默认关闭。
+MCP `pinax_agent_note_proposals` 使用相同 status/kind/limit/cursor 参数；proposal_id 与分页参数互斥。客户端可直接执行返回的 `tool_actions`，不需要安装 CLI。`owner_action.execution_location=vault_owner` 表示审批/刷新必须在 vault owner 机器完成，不是客户端文件访问权限。MCP 没有审批工具，写 proposal 仍默认关闭。
 
 ## 渲染与引用
 
@@ -76,7 +76,7 @@ pinax mcp serve --allow-note-proposals --vault ./my-notes
 pinax mcp serve --collaboration --allow-note-body --vault ./my-notes
 ```
 
-默认可发现只读 `pinax.agent.note_proposals` 与 `pinax.render_note`；两个 propose 工具默认不注册，直接调用也拒绝。owner 显式开启 proposal capability 后，draft 可以自动应用，edit 仍需本地人工批准；没有 MCP 自我批准工具，也不接受调用方提供 principal/权限字段。render 工具默认 card；body 需 owner 正文权限与显式 display，读取深度记录在结果 facts 中，不产生持久审计写入。
+默认可发现只读 `pinax_agent_note_proposals` 与 `pinax_render_note`；两个 propose 工具默认不注册，直接调用也拒绝。owner 显式开启 proposal capability 后，draft 可以自动应用，edit 仍需本地人工批准；没有 MCP 自我批准工具，也不接受调用方提供 principal/权限字段。render 工具默认 card；body 需 owner 正文权限与显式 display，读取深度记录在结果 facts 中，不产生持久审计写入。
 
 ## 本地验证与真实门禁
 

@@ -21,9 +21,9 @@ Race 不属于默认验收或完成门禁；未运行不得阻塞交付，也不
 | --- | --- |
 | 组件 + 进程级（discovery/调用/错误码/协作 preview→apply→status/version/并发 8 路/取消/stdio 分帧） | `go run ./tools/testkit/integrationevidence --profile mcp-official-sdk`；`temp/integration-test-runs/20260910T191028Z-2676955/summary.json`（含 `go test -race` 单独通过） |
 | 官方 TS SDK strict client 对 candidate | `PINAX_MCP_RUNTIME=official-sdk` + `--profile mcp-strict-client`；`temp/integration-test-runs/20260910T191047Z-2682741/summary.json`；sdk=1.30.0，legacy 协作双模式 PASS，20/26 工具，写闭环，protocol_errors=0 |
-| 官方 Inspector v2 CLI 对 candidate | `--profile mcp-inspector` 三方法：tools/list（20）`20260910T191223Z-2713262`、resources/list `20260910T191229Z-2715309`、tools/call pinax.git.snapshot_plan `20260910T191236Z-2716969`，全部 passed |
+| 官方 Inspector v2 CLI 对 candidate | `--profile mcp-inspector` 三方法：tools/list（20）`20260910T191223Z-2713262`、resources/list `20260910T191229Z-2715309`、tools/call `pinax_git_snapshot_plan` `20260910T191236Z-2716969`，全部 passed |
 | legacy runtime 回归 | 同 strict client 脚本对默认 runtime PASS（20/26 工具、protocol_errors=0）；全量 `go test -count=1 ./...` 绿 |
-| 输入工具接线 | `TestSDKRuntimeInputIntakeToolsWired`：6 个 pinax.input.* 工具与 `pinax://input/capabilities` 资源经 candidate 可发现、可读取 |
+| 输入工具接线 | `TestSDKRuntimeInputIntakeToolsWired`：6 个 `pinax_input_*` 工具与 `pinax://input/capabilities` 资源经 candidate 可发现、可读取 |
 | 全局门禁 | `task check`（fmt-check/lint/test/build/openspec validate --all）通过 |
 
 ## 已冻结差异（design.md「1.1 调研核实」差异表）

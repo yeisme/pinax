@@ -1,8 +1,8 @@
 # Pinax MCP 文件输入
 
-本地候选实现，默认关闭。能力资源：`pinax://input/capabilities`；入口：`pinax.input.prepare`；用途：`markdown / attachment`；项目绑定：已存在的 --vault。完成回执：pinax://input/<id>；需 preview/apply 后由原导入或附件服务写入。
+本地候选实现，默认关闭。能力资源：`pinax://input/capabilities`；入口：`pinax_input_prepare`；用途：`markdown / attachment`；项目绑定：已存在的 --vault。完成回执：pinax://input/<id>；需 preview/apply 后由原导入或附件服务写入。
 
-新 typed tools 为 `pinax.input.prepare/status/renew/abort/preview/apply`。MCP serve 只有同时显式配置两个 input HTTP 参数才启用写入。2 MiB 上限覆盖已验的 Markdown/文本与 PNG/JPEG/WebP/PDF 附件。preview 使用 `input_request_id`、`conflict`（skip/rename/overwrite，默认 skip）和附件所需 `note_ref`。apply 另需 `confirm:true` 与原 `preview_digest`。目标内容变化时摘要冲突；未知 apply 结果标记 unconfirmed，不能盲目重放原写入。旧只读会话不注册新 tools。
+新 typed tools 为 `pinax_input_prepare`、`pinax_input_status`、`pinax_input_renew`、`pinax_input_abort`、`pinax_input_preview`、`pinax_input_apply`。MCP serve 只有同时显式配置两个 input HTTP 参数才启用写入。2 MiB 上限覆盖已验的 Markdown/文本与 PNG/JPEG/WebP/PDF 附件。preview 使用 `input_request_id`、`conflict`（skip/rename/overwrite，默认 skip）和附件所需 `note_ref`。apply 另需 `confirm:true` 与原 `preview_digest`。目标内容变化时摘要冲突；未知 apply 结果标记 unconfirmed，不能盲目重放原写入。旧只读会话不注册新 tools。
 
 ## 客户端不需要产品 CLI
 

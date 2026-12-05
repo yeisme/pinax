@@ -31,8 +31,9 @@ try {
     await client.connect(transport, { timeout: 5000 });
     const started = Date.now();
     const list = await client.listTools(undefined, { timeout: 5000 });
-    assert(list.tools.some(t => t.name === 'pinax.search'));
-    assert.equal(list.tools.some(t => t.name === 'pinax.interaction.apply'), collaboration);
+    assert(list.tools.every(t => /^[a-z][a-z0-9_]{0,63}$/.test(t.name)));
+    assert(list.tools.some(t => t.name === 'pinax_search'));
+    assert.equal(list.tools.some(t => t.name === 'pinax_interaction_apply'), collaboration);
     const resources = await client.listResources(undefined, { timeout: 5000 });
     assert(resources.resources.some(r => r.uri === 'pinax://manifest'));
     assert(!resources.resources.some(r => r.uri.startsWith('ui://')));
@@ -41,13 +42,13 @@ try {
     await client.readResource({ uri: 'pinax://manifest' }, { timeout: 5000 });
     if (collaboration) {
       await assert.rejects(client.readResource({ uri: 'ui://pinax/collaboration-v1.html' }, { timeout: 5000 }));
-      const preview = await client.callTool({ name: 'pinax.interaction.preview', arguments: { change: { action: 'create', title: 'SDK fixture', body: '# SDK fixture\n\nSynthetic content.' } } }, undefined, { timeout: 5000 });
+      const preview = await client.callTool({ name: 'pinax_interaction_preview', arguments: { change: { action: 'create', title: 'SDK fixture', body: '# SDK fixture\n\nSynthetic content.' } } }, undefined, { timeout: 5000 });
       assert(!preview.isError);
       const proposal = preview.structuredContent.data;
-      const applied = await client.callTool({ name: 'pinax.interaction.apply', arguments: { change: proposal.change, preview_digest: proposal.preview_digest, authorization: 'explicit_instruction' } }, undefined, { timeout: 5000 });
+      const applied = await client.callTool({ name: 'pinax_interaction_apply', arguments: { change: proposal.change, preview_digest: proposal.preview_digest, authorization: 'explicit_instruction' } }, undefined, { timeout: 5000 });
       assert(!applied.isError);
       assert.equal(applied.structuredContent.data.status, 'succeeded');
-      const search = await client.callTool({ name: 'pinax.interaction.search', arguments: { query: 'SDK fixture' } }, undefined, { timeout: 5000 });
+      const search = await client.callTool({ name: 'pinax_interaction_search', arguments: { query: 'SDK fixture' } }, undefined, { timeout: 5000 });
       assert(!search.isError);
     }
     assert.deepEqual(errors, []);

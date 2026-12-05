@@ -325,12 +325,12 @@ MVP 优先提供通用 MCP tools：
 
 | Planned tool | 作用 | 默认副作用 |
 | --- | --- | --- |
-| `pinax.agent.context` | 编译 context pack | 只读 |
-| `pinax.agent.memory_recall` | 查询 memory records | 只读 |
-| `pinax.agent.sources` | 检查来源和 freshness | 只读 |
-| `pinax.agent.handoff_read` | 读取 bounded handoff | 只读 |
-| `pinax.agent.memory_propose` | 保存 proposal | 写 draft，需要能力声明 |
-| `pinax.agent.feedback` | 写 recall feedback | 写 feedback receipt |
+| `pinax_agent_context` | 编译 context pack | 只读 |
+| `pinax_agent_memory_recall` | 查询 memory records | 只读 |
+| `pinax_agent_sources` | 检查来源和 freshness | 只读 |
+| `pinax_agent_handoff_read` | 读取 bounded handoff | 只读 |
+| `pinax_agent_memory_propose` | 保存 proposal | 写 draft，需要能力声明 |
+| `pinax_agent_feedback` | 写 recall feedback | 写 feedback receipt |
 
 写工具必须声明副作用、scope 和 approval requirement；不提供直接 confirmed-memory mutation tool。
 

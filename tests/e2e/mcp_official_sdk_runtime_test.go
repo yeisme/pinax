@@ -25,7 +25,7 @@ func TestMCPOfficialSDKRuntimeCandidateProcess(t *testing.T) {
 		`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"pinax-e2e-sdk","version":"1"}}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`,
 		`{"jsonrpc":"2.0","id":"tools","method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"pinax.git.snapshot_plan","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"pinax_git_snapshot_plan","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":"resources","method":"resources/list","params":{}}`,
 		`{"jsonrpc":"2.0","id":"manifest","method":"resources/read","params":{"uri":"pinax://manifest"}}`,
 	}

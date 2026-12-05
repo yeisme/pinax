@@ -33,7 +33,7 @@ func TestInputIntakeMCPToHTTPPreviewAndConfirmedImport(t *testing.T) {
 	httpServer.Start()
 	defer httpServer.Close()
 	readonly := NewServer(application, vault)
-	req := Request{JSONRPC: "2.0", ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax.input.prepare", "arguments": map[string]any{"purpose": "markdown", "idempotency_key": "task"}}}
+	req := Request{JSONRPC: "2.0", ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax_input_prepare", "arguments": map[string]any{"purpose": "markdown", "idempotency_key": "task"}}}
 	if _, e = readonly.Handle(ctx, req); e == nil {
 		t.Fatal("old connection gained write capability")
 	}

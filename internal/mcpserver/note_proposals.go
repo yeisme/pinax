@@ -32,7 +32,7 @@ func (s *Server) NoteProposalToolInventory() []Tool {
 			required = append(required, "target_object_id", "expected_revision")
 		}
 		output, _ := catalogschema.Default().Require(catalogschema.MCPToolResultV1)
-		tools = append(tools, Tool{Name: "pinax.agent.propose_note_" + kind, Description: "Experimental proof-bound note proposal; edits require local owner review", InputSchema: closedSchema(props, required...), OutputSchema: output, Readonly: false, BodyExposure: "bounded_projection", CostClass: "none", Scope: "local_vault"})
+		tools = append(tools, Tool{Name: "pinax_agent_propose_note_" + kind, Description: "Experimental proof-bound note proposal; edits require local owner review", InputSchema: closedSchema(props, required...), OutputSchema: output, Readonly: false, BodyExposure: "bounded_projection", CostClass: "none", Scope: "local_vault"})
 	}
 	return tools
 }
@@ -62,7 +62,7 @@ func (s *Server) noteProposalCall(ctx context.Context, name string, args map[str
 		return domain.Projection{}, err
 	}
 	change.Kind = "note_draft"
-	if name == "pinax.agent.propose_note_edit" {
+	if name == "pinax_agent_propose_note_edit" {
 		change.Kind = "note_edit"
 	}
 	return s.service.AgentNotePropose(ctx, app.AgentNoteRequest{VaultPath: s.vault, Principal: agentprotocol.DefaultAdapterPrincipal("mcp-agent", "mcp"), Scope: agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: "default"}, Change: change})

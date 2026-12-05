@@ -108,9 +108,12 @@ func New(service *app.Service, vault string, options mcpserver.ServerOptions) *m
 	if options.Input != nil {
 		tools = append(tools, mcpserver.InputToolInventory()...)
 	}
+	registeredTools := make(map[string]struct{}, len(tools))
 	for _, tool := range tools {
+		registeredTools[tool.Name] = struct{}{}
 		server.AddTool(sdkTool(tool), toolHandler(tool.Name))
 	}
+	server.AddReceivingMiddleware(legacyToolAliasMiddleware(registeredTools))
 
 	resourceHandler := func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		params := map[string]any{"uri": req.Params.URI}
@@ -185,12 +188,43 @@ func decodeArguments(arguments any) map[string]any {
 	}
 }
 
+// legacyToolAliasMiddleware transparently rewrites deprecated dotted MCP tool
+// names (for example "pinax.search") to their canonical underscore form
+// ("pinax_search") during the compatibility window, only when the canonical
+// tool is registered on this server. Unregistered or unknown names are left
+// untouched so the SDK rejects them fail-closed.
+func legacyToolAliasMiddleware(registered map[string]struct{}) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" {
+				if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
+					if canonical, ok := resolveLegacyToolAlias(callReq.Params.Name, registered); ok {
+						callReq.Params.Name = canonical
+					}
+				}
+			}
+			return next(ctx, method, req)
+		}
+	}
+}
+
+func resolveLegacyToolAlias(name string, registered map[string]struct{}) (string, bool) {
+	if !strings.Contains(name, ".") {
+		return "", false
+	}
+	candidate := strings.ReplaceAll(name, ".", "_")
+	if _, ok := registered[candidate]; !ok {
+		return "", false
+	}
+	return candidate, true
+}
+
 // sdkTool 把注册目录工具映射为官方 SDK 工具定义。annotations 投影与
 // legacy runtime 的 standardToolDefinitions 一致。
 func sdkTool(tool mcpserver.Tool) *mcp.Tool {
 	readonly := tool.Readonly
 	destructive := !tool.Readonly
-	idempotent := !strings.HasPrefix(tool.Name, "pinax.agent.propose_note_")
+	idempotent := !strings.HasPrefix(tool.Name, "pinax_agent_propose_note_")
 	openWorld := false
 	return &mcp.Tool{
 		Name:         tool.Name,

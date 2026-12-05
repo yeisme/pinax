@@ -22,7 +22,7 @@ func TestMCPProtocolLifecycleCurrentAndLegacy(t *testing.T) {
 	legacyPrivate := runMCPProcessEnv(t, vault, []string{
 		`{"jsonrpc":"2.0","id":"discover","method":"server/discover","params":{"_meta":` + currentMCPMeta + `}}`,
 		`{"jsonrpc":"2.0","id":"tools","method":"tools/list","params":{"_meta":` + currentMCPMeta + `}}`,
-		`{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"pinax.git.snapshot_plan","arguments":{},"_meta":` + currentMCPMeta + `}}`,
+		`{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"pinax_git_snapshot_plan","arguments":{},"_meta":` + currentMCPMeta + `}}`,
 		`{"jsonrpc":"2.0","id":"resources","method":"resources/list","params":{"_meta":` + currentMCPMeta + `}}`,
 		`{"jsonrpc":"2.0","id":"templates","method":"resources/templates/list","params":{"_meta":` + currentMCPMeta + `}}`,
 		`{"jsonrpc":"2.0","id":"manifest","method":"resources/read","params":{"uri":"pinax://manifest","_meta":` + currentMCPMeta + `}}`,

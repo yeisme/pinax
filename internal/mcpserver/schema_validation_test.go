@@ -11,7 +11,16 @@ import (
 func TestToolInputSchemasUseSupportedKeywordsOnly(t *testing.T) {
 	t.Parallel()
 
-	for _, tool := range ToolInventory() {
+	server := NewServerWithOptions(app.NewService(), t.TempDir(), ServerOptions{
+		NoteProposals: true,
+		Collaboration: true,
+		NotePolicy:    app.CollaborationPolicy{AllowBody: true, AllowWrite: true},
+	})
+	allTools := append([]Tool{}, ToolInventory()...)
+	allTools = append(allTools, server.NoteProposalToolInventory()...)
+	allTools = append(allTools, server.CollaborationToolInventory()...)
+	allTools = append(allTools, InputToolInventory()...)
+	for _, tool := range allTools {
 		if err := validateSchemaKeywordSupport(tool.InputSchema); err != nil {
 			t.Errorf("tool %s input schema: %v", tool.Name, err)
 		}
@@ -310,11 +319,11 @@ func TestNestedSchemaViolationFailsToolCallBeforeApplicationService(t *testing.T
 	t.Parallel()
 
 	server := NewServer(app.NewService(), t.TempDir())
-	// pinax.agent.context declares entities as an array of strings, so a
+	// pinax_agent_context declares entities as an array of strings, so a
 	// non-string item must be rejected as a value violation, not an unknown
 	// argument, before the application service runs.
 	_, err := server.Handle(context.Background(), Request{ID: 1, Method: "tools/call", Params: map[string]any{
-		"name":      "pinax.agent.context",
+		"name":      "pinax_agent_context",
 		"arguments": map[string]any{"entities": []any{"workspace", 42.0}},
 	}})
 	mcpErr, ok := err.(*MCPError)

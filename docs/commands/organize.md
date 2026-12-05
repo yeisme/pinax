@@ -22,7 +22,7 @@ Scoped apply always creates a fresh snapshot after whole-selection validation. `
 
 Multi-file writes are not a transaction. `planned → applying → applied|partial|failed` and per-operation outcomes are persisted; interrupted or consumed plans must not be retried. Inspect the original plan/receipt with `pipeline show`, inspect its snapshot with `version history/show`, and explicitly plan recovery without discarding later edits. An evidence failure returns `organize_evidence_incomplete`. Index refresh is explicit (`index_status=not_refreshed`), not silently claimed successful.
 
-The readonly MCP tool `pinax.organize.plan` accepts `note_refs`; it cannot save or apply. The server owns the vault, and owner-local follow-up is not a client filesystem action. No REST/RPC capability is added.
+The readonly MCP tool `pinax_organize_plan` accepts `note_refs`; it cannot save or apply. The server owns the vault, and owner-local follow-up is not a client filesystem action. No REST/RPC capability is added.
 
 ## When to Use It
 

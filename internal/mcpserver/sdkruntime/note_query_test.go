@@ -16,14 +16,14 @@ func TestSDKNoteProposalQueryParity(t *testing.T) {
 	session, root := startRuntime(t, mcpserver.ServerOptions{NoteProposals: true})
 	ctx := context.Background()
 	for i := 0; i < 3; i++ {
-		r, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax.agent.propose_note_draft", Arguments: map[string]any{"title": "Fixture", "body": "PRIVATE_QUERY_PAYLOAD"}})
+		r, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax_agent_propose_note_draft", Arguments: map[string]any{"title": "Fixture", "body": "PRIVATE_QUERY_PAYLOAD"}})
 		if err != nil || r.IsError {
 			t.Fatal("draft failed", err)
 		}
 	}
 	args := map[string]any{"status": "auto_applied", "limit": 1}
 	for page := 0; page < 3; page++ {
-		r, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax.agent.note_proposals", Arguments: args})
+		r, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax_agent_note_proposals", Arguments: args})
 		if err != nil || r.IsError {
 			t.Fatal("query failed", err)
 		}
@@ -37,7 +37,7 @@ func TestSDKNoteProposalQueryParity(t *testing.T) {
 		if err = json.Unmarshal(b, &envelope); err != nil {
 			t.Fatal(err)
 		}
-		legacy, err := mcpserver.NewServer(app.NewService(), root).Handle(ctx, mcpserver.Request{Method: "tools/call", Params: map[string]any{"name": "pinax.agent.note_proposals", "arguments": args}})
+		legacy, err := mcpserver.NewServer(app.NewService(), root).Handle(ctx, mcpserver.Request{Method: "tools/call", Params: map[string]any{"name": "pinax_agent_note_proposals", "arguments": args}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,7 +52,7 @@ func TestSDKNoteProposalQueryParity(t *testing.T) {
 			args = actions[len(actions)-1].(map[string]any)["arguments"].(map[string]any)
 		}
 	}
-	bad, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax.agent.note_proposals", Arguments: map[string]any{"proposal_id": "known", "limit": 1}})
+	bad, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax_agent_note_proposals", Arguments: map[string]any{"proposal_id": "known", "limit": 1}})
 	if err == nil && !bad.IsError {
 		t.Fatal("SDK accepted mixed query")
 	}

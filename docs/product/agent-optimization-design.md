@@ -33,13 +33,13 @@
 ### 3.1 读取经济：card-first 两段式
 
 - 固化读取模式：`search` → cards → 命中后 `note read --display context` → 仅在确需全文时 `--display body`。
-- MCP 面按此拆两级工具：`pinax.search_cards`（卡片+锚点）与 `pinax.read_note(display=…)`；`display=body` 是独立工具，进审计。
+- MCP 面按此拆两级工具：`pinax_search_cards`（卡片+锚点）与 `pinax_read_note(display=…)`；`display=body` 是独立工具，进审计。
 - 给 context 请求加预算参数（`--budget <tokens>`，agent-memory-runtime 的 context compiler 已计划 budget 编译，这里是对齐而非新增）。
 - 度量：`card_hit_rate`（cards 命中后不再读 body 的比例）与 `body_read_ratio` 进入 dogfood 指标；不达标说明卡片字段不够用，先改卡片再谈加预算。
 
 ### 3.2 提案写入：propose-only 面补齐 note 域
 
-agent-memory-runtime 已实现 `pinax.agent.*` proposal 面（memory 生命周期）；本设计补的是**note 域**的同一纪律：
+agent-memory-runtime 已实现 `pinax_agent_*` proposal 面（memory 生命周期）；本设计补的是**note 域**的同一纪律：
 
 | proposal | 风险级 | 路径 |
 | --- | --- | --- |

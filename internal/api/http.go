@@ -18,6 +18,8 @@ import (
 
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/domain"
+	"github.com/yeisme/pinax/internal/mcpserver"
+	"github.com/yeisme/pinax/internal/mcpserver/sdkruntime"
 	"github.com/yeisme/pinax/internal/transportmanifest"
 )
 
@@ -46,6 +48,8 @@ type Server struct {
 	// tokenFileErr is set when the token store could not be loaded; the server
 	// then refuses every request instead of downgrading to an open temp token.
 	tokenFileErr error
+	mcpOptions   mcpserver.ServerOptions
+	mcpHandler   http.Handler
 }
 
 type ServerOptions struct {
@@ -61,6 +65,9 @@ type ServerOptions struct {
 	// ReaderSessions enables the human reading surface. Nil keeps reader
 	// routes off (reader_disabled) without touching legacy auth.
 	ReaderSessions *ReaderSessionStore
+	// MCPOptions configures optional MCP capabilities mounted at /mcp. Zero
+	// value enforces the strict read-only default (no proposals or writes).
+	MCPOptions mcpserver.ServerOptions
 }
 
 type HTTPRPCRequest struct {
@@ -95,6 +102,8 @@ func NewServerWithOptions(service *app.Service, vault string, options ServerOpti
 	if s.manifest == nil {
 		s.manifest = transportmanifest.DefaultProjection
 	}
+	s.mcpOptions = sanitizeMCPOptions(options.MCPOptions, s.manifest)
+	s.mcpHandler = sdkruntime.NewStreamableHTTPHandler(s.service, s.vault, s.mcpOptions)
 	if info, statErr := os.Stat(vault); statErr == nil {
 		s.readerRootPinned = info
 	}
@@ -103,7 +112,7 @@ func NewServerWithOptions(service *app.Service, vault string, options ServerOpti
 		s.authMode = AuthModeTemp
 		store := NewMemoryTokenStore()
 		scope := map[TokenScope]ScopeTarget{ScopeRead: {}}
-		if options.AllowWrite {
+		if options.AllowWrite || s.mcpOptions.NoteProposals || s.mcpOptions.NotePolicy.AllowWrite {
 			scope[ScopeWrite] = ScopeTarget{}
 		}
 		rec, secret := GenerateTokenRecord("temp", scope, "", "auto")
@@ -220,6 +229,9 @@ func (s *Server) Handler() http.Handler {
 		{"/v1/writer/organize/apply", s.handleWriterOrganizeApply, "writer"},
 	}
 	mux.HandleFunc("/v1/rpc", s.handleRPC)
+	if s.isGroupExposed("mcp") && s.mcpHandler != nil {
+		mux.Handle("/mcp", s.mcpHandler)
+	}
 
 	for _, route := range routes {
 		if !s.isGroupExposed(route.group) {
@@ -229,6 +241,18 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	return s.accessLogMiddleware(s.authMiddleware(s.cacheMiddleware(mux)))
+}
+
+func sanitizeMCPOptions(opts mcpserver.ServerOptions, manifest ManifestProvider) mcpserver.ServerOptions {
+	if opts.Manifest == nil {
+		opts.Manifest = manifest
+	}
+	if !opts.Collaboration {
+		opts.NotePolicy = app.CollaborationPolicy{}
+	} else if !opts.NotePolicy.AllowBody {
+		opts.NotePolicy.AllowWrite = false
+	}
+	return opts
 }
 
 func (s *Server) isGroupExposed(group string) bool {

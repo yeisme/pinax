@@ -21,10 +21,10 @@ note read/show、项目 board、本地 dashboard、MCP、REST 和 RPC 共用该�
 
 默认 MCP 工具只读并复用 CLI 投影。未指定 display 或请求 body 时降为 card，不返回完整正文，不写 Markdown、.pinax、Git、Provider 或远端状态：
 
-- `pinax.note.links`：出链，支持 broken-only、kind、limit。
-- `pinax.note.backlinks`：反链，支持 include-broken、limit。
-- `pinax.note.context`：链接与反链构成的有界上下文。
-- `pinax.vault.graph_summary`：vault 链接健康摘要。
+- `pinax_note_links`：出链，支持 broken-only、kind、limit。
+- `pinax_note_backlinks`：反链，支持 include-broken、limit。
+- `pinax_note_context`：链接与反链构成的有界上下文。
+- `pinax_vault_graph_summary`：vault 链接健康摘要。
 
 显式 `--collaboration` 添加独立的 body/write 权限工具、绑定 revision 的 preview 和持久 receipt，不扩大原工具。见 [MCP 协作](../interfaces/mcp-collaboration.md)。调用者声明意图或确认不等于已验证的人类批准。
 

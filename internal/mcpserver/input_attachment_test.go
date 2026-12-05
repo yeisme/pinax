@@ -78,7 +78,7 @@ func TestInputAttachmentMCPUploadPreviewApplyRecovery(t *testing.T) {
 	if _, err := service.AttachmentPreview(t.Context(), intake.Identity{Actor: "other", Project: "vault"}, req); err == nil {
 		t.Fatal("another actor accessed staged bytes")
 	}
-	previewMap := call("pinax.input.attachment.preview", req)
+	previewMap := call("pinax_input_attachment_preview", req)
 	raw, _ := json.Marshal(previewMap)
 	var proposal inputcontract.AttachmentProposal
 	if err := json.Unmarshal(raw, &proposal); err != nil {
@@ -88,7 +88,7 @@ func TestInputAttachmentMCPUploadPreviewApplyRecovery(t *testing.T) {
 	if string(before) != string(afterPreview) {
 		t.Fatal("preview mutated note")
 	}
-	result := call("pinax.input.attachment.apply", inputcontract.AttachmentApply{Proposal: proposal, Confirm: true})
+	result := call("pinax_input_attachment_apply", inputcontract.AttachmentApply{Proposal: proposal, Confirm: true})
 	if result["status"] != "succeeded" {
 		t.Fatalf("apply status=%v", result["status"])
 	}
@@ -100,7 +100,7 @@ func TestInputAttachmentMCPUploadPreviewApplyRecovery(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, ".pinax", "input-files", access.Request.ID)); err != nil {
 		t.Fatal(err)
 	}
-	status := call("pinax.input.attachment.status", map[string]any{"operation_id": req.OperationID})
+	status := call("pinax_input_attachment_status", map[string]any{"operation_id": req.OperationID})
 	if status["status"] != "succeeded" {
 		t.Fatal("original receipt unavailable without upload bytes")
 	}
@@ -108,7 +108,7 @@ func TestInputAttachmentMCPUploadPreviewApplyRecovery(t *testing.T) {
 		t.Fatal("another actor inspected operation")
 	}
 	bad := map[string]any{"input_request_id": req.InputRequestID, "operation_id": "path-attack", "object_id": req.ObjectID, "revision": revision, "placement": "per-note", "source_path": "/tmp/private"}
-	if _, err := server.Handle(t.Context(), Request{JSONRPC: "2.0", ID: 2, Method: "tools/call", Params: map[string]any{"name": "pinax.input.attachment.preview", "arguments": bad}}); err == nil {
+	if _, err := server.Handle(t.Context(), Request{JSONRPC: "2.0", ID: 2, Method: "tools/call", Params: map[string]any{"name": "pinax_input_attachment_preview", "arguments": bad}}); err == nil {
 		t.Fatal("arbitrary path accepted")
 	}
 }

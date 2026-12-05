@@ -67,9 +67,11 @@ func TestMCPDiscoveryAndCatalogBindingsStayInParity(t *testing.T) {
 		}
 	}
 
-	for _, forbidden := range []string{"folder.create", "folder.rename", "folder.move", "folder.delete", "inbox.capture", "memory.capture", "organize.apply"} {
-		if binding, ok := mcpBindingByProtocol["pinax."+forbidden]; ok && binding.Availability == transportcatalog.AvailabilityAvailable {
-			t.Fatalf("direct mutation unexpectedly published through MCP: %#v", binding)
+	for _, forbidden := range []string{"folder_create", "folder_rename", "folder_move", "folder_delete", "inbox_capture", "memory_capture", "organize_apply"} {
+		for _, candidate := range []string{"pinax_" + forbidden, "pinax." + strings.ReplaceAll(forbidden, "_", ".")} {
+			if binding, ok := mcpBindingByProtocol[candidate]; ok && binding.Availability == transportcatalog.AvailabilityAvailable {
+				t.Fatalf("direct mutation unexpectedly published through MCP: %#v", binding)
+			}
 		}
 	}
 }

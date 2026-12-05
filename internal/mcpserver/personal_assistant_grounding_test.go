@@ -67,7 +67,7 @@ func TestPersonalAssistantMCPGroundingIsAdditiveAndDeleteSafe(t *testing.T) {
 	}
 
 	server := NewServer(noteSvc, vault)
-	for _, tool := range []string{"pinax.agent.context", "pinax.agent.memory_recall", "pinax.agent.handoff_read"} {
+	for _, tool := range []string{"pinax_agent_context", "pinax_agent_memory_recall", "pinax_agent_handoff_read"} {
 		result := callPersonalAssistantReadonlyTool(t, ctx, server, tool)
 		assertLegacyMCPKeys(t, result)
 		assertMCPGrounding(t, result, app.AgentGroundingGrounded, 1, 1)
@@ -77,7 +77,7 @@ func TestPersonalAssistantMCPGroundingIsAdditiveAndDeleteSafe(t *testing.T) {
 	if _, err := noteSvc.DeleteNote(ctx, app.NoteDeleteRequest{VaultPath: vault, NoteRef: noteID, Yes: true}); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range []string{"pinax.agent.context", "pinax.agent.memory_recall", "pinax.agent.handoff_read"} {
+	for _, tool := range []string{"pinax_agent_context", "pinax_agent_memory_recall", "pinax_agent_handoff_read"} {
 		result := callPersonalAssistantReadonlyTool(t, ctx, server, tool)
 		assertLegacyMCPKeys(t, result)
 		assertMCPGrounding(t, result, app.AgentGroundingUngrounded, 0, 0)

@@ -208,14 +208,7 @@ func (s *Server) Handle(ctx context.Context, req Request) (Response, error) {
 		if err != nil {
 			return resp, err
 		}
-		tools := ToolInventory()
-		tools = append(tools, s.NoteProposalToolInventory()...)
-		if s.collaboration {
-			tools = append(tools, s.collaborationTools()...)
-		}
-		if s.input != nil {
-			tools = append(tools, inputTools()...)
-		}
+		tools := s.availableTools()
 		if modern {
 			resp.Result = cacheableCompleteResult(map[string]any{"tools": standardToolDefinitions(tools)}, 300000, "public")
 		} else {
@@ -228,10 +221,20 @@ func (s *Server) Handle(ctx context.Context, req Request) (Response, error) {
 		if err != nil {
 			return resp, err
 		}
-		if name, _ := req.Params["name"].(string); strings.HasPrefix(name, "pinax.input.") {
+		if name, _ := req.Params["name"].(string); strings.Contains(name, ".") {
+			if canonical, ok := s.resolveLegacyToolAlias(name); ok {
+				params := make(map[string]any, len(req.Params))
+				for k, v := range req.Params {
+					params[k] = v
+				}
+				params["name"] = canonical
+				req.Params = params
+			}
+		}
+		if name, _ := req.Params["name"].(string); strings.HasPrefix(name, "pinax_input_") {
 			return s.inputCall(ctx, req)
 		}
-		if name, _ := req.Params["name"].(string); strings.HasPrefix(name, "pinax.interaction.") {
+		if name, _ := req.Params["name"].(string); strings.HasPrefix(name, "pinax_interaction_") {
 			return s.collaborationCall(ctx, req)
 		}
 		toolResp, err := s.callTool(ctx, req)
@@ -355,6 +358,35 @@ func cacheableCompleteResult(result map[string]any, ttlMS int, cacheScope string
 	return result
 }
 
+func (s *Server) availableTools() []Tool {
+	tools := ToolInventory()
+	tools = append(tools, s.NoteProposalToolInventory()...)
+	if s.collaboration {
+		tools = append(tools, s.collaborationTools()...)
+	}
+	if s.input != nil {
+		tools = append(tools, inputTools()...)
+	}
+	return tools
+}
+
+// resolveLegacyToolAlias transparently maps deprecated dotted MCP tool names
+// (for example "pinax.search") to their canonical underscore form
+// ("pinax_search") during the compatibility window, only when the canonical
+// tool is registered on this server. Unregistered names fail closed.
+func (s *Server) resolveLegacyToolAlias(name string) (string, bool) {
+	if !strings.Contains(name, ".") {
+		return "", false
+	}
+	candidate := strings.ReplaceAll(name, ".", "_")
+	for _, tool := range s.availableTools() {
+		if tool.Name == candidate {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
 func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 	resp := Response{JSONRPC: "2.0", ID: req.ID}
 	name, _ := req.Params["name"].(string)
@@ -365,7 +397,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 	}
 	switch name {
-	case "pinax.agent.propose_note_draft", "pinax.agent.propose_note_edit":
+	case "pinax_agent_propose_note_draft", "pinax_agent_propose_note_edit":
 		p, err := s.noteProposalCall(ctx, name, args)
 		if err != nil {
 			if id := p.Facts["proposal_id"]; id != "" {
@@ -375,16 +407,16 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 				}
 				e := newMCPError(-32001, code, "Inspect the original proposal and operation before any retry")
 				e.Data["proposal_id"] = id
-				e.Data["next_action"] = map[string]any{"tool": "pinax.agent.note_proposals", "arguments": map[string]any{"proposal_id": id}}
+				e.Data["next_action"] = map[string]any{"tool": "pinax_agent_note_proposals", "arguments": map[string]any{"proposal_id": id}}
 				return resp, e
 			}
 			return resp, err
 		}
 		resp.Result = noteProposalMCPResult(p)
 		return resp, nil
-	case "pinax.agent.note_proposals":
+	case "pinax_agent_note_proposals":
 		return s.queryNoteProposals(ctx, resp, args)
-	case "pinax.render_note":
+	case "pinax_render_note":
 		display := mcpStringArg(args, "display")
 		if display == "body" && !s.notePolicy.AllowBody {
 			return resp, newMCPError(-32001, "body_disabled", "The owner must enable note body access; otherwise use card or context")
@@ -395,7 +427,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = experimentalProjectionResult(p)
 		return resp, nil
-	case "pinax.brain.context":
+	case "pinax_brain_context":
 		question := mcpBrainQuestion(args)
 		projection, err := s.service.BrainAnswerPreview(ctx, app.BrainAnswerRequest{VaultPath: s.vault, Question: question})
 		if err != nil {
@@ -407,7 +439,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result["command"] = "brain.context"
 		resp.Result["body_exposure"] = "bounded_projection"
 		return resp, nil
-	case "pinax.brain.answer":
+	case "pinax_brain_answer":
 		question := mcpBrainQuestion(args)
 		projection, err := s.service.BrainAnswerPreview(ctx, app.BrainAnswerRequest{VaultPath: s.vault, Question: question})
 		if err != nil {
@@ -417,7 +449,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result["facts"] = projection.Facts
 		resp.Result["command"] = projection.Command
 		return resp, nil
-	case "pinax.brain.sources":
+	case "pinax_brain_sources":
 		question := mcpBrainQuestion(args)
 		projection, err := s.service.BrainAnswerPreview(ctx, app.BrainAnswerRequest{VaultPath: s.vault, Question: question})
 		if err != nil {
@@ -426,7 +458,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		answer, _ := projection.Data.(domain.AgentBrainAnswer)
 		resp.Result = map[string]any{"status": projection.Status, "summary": "Bounded Agent Brain sources listed.", "command": "brain.sources", "sources": answer.Sources, "body_exposure": answer.BodyExposure, "cost": answer.Cost, "next_actions": answer.NextActions}
 		return resp, nil
-	case "pinax.brain.maintenance_plan":
+	case "pinax_brain_maintenance_plan":
 		projection, err := s.service.BrainMaintenancePlan(ctx, app.BrainMaintenanceRequest{VaultPath: s.vault, DryRun: true})
 		if err != nil {
 			return resp, err
@@ -435,7 +467,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result["facts"] = projection.Facts
 		resp.Result["command"] = projection.Command
 		return resp, nil
-	case "pinax.query.run":
+	case "pinax_query_run":
 		sql, _ := args["sql"].(string)
 		projection, err := s.service.QueryRun(ctx, app.QueryRequest{VaultPath: s.vault, SQL: sql})
 		if err != nil {
@@ -444,7 +476,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		resp.Result["facts"] = projection.Facts
 		return resp, nil
-	case "pinax.database.view.show":
+	case "pinax_database_view_show":
 		name, _ := args["name"].(string)
 		projection, err := s.service.ShowView(ctx, app.ViewRequest{VaultPath: s.vault, Name: name})
 		if err != nil {
@@ -453,7 +485,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		resp.Result["facts"] = projection.Facts
 		return resp, nil
-	case "pinax.database.view.render":
+	case "pinax_database_view_render":
 		name, _ := args["name"].(string)
 		projection, err := s.service.RenderDatabaseView(ctx, app.ViewRequest{VaultPath: s.vault, Name: name})
 		if err != nil {
@@ -463,7 +495,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result["facts"] = projection.Facts
 		resp.Result["command"] = projection.Command
 		return resp, nil
-	case "pinax.search":
+	case "pinax_search":
 		query, _ := args["query"].(string)
 		projection, err := s.service.SearchProjection(ctx, app.SearchRequest{VaultPath: s.vault, Query: query})
 		if err != nil {
@@ -471,7 +503,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		return resp, nil
-	case "pinax.note.read":
+	case "pinax_note_read":
 		noteRef := mcpNoteRef(args)
 		display, _ := args["display"].(string)
 		if display == "" || display == string(domain.NoteDisplayBody) {
@@ -483,7 +515,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		return resp, nil
-	case "pinax.note.links":
+	case "pinax_note_links":
 		noteRef := mcpNoteRef(args)
 		projection, err := s.service.NoteLinks(ctx, app.NoteLinkRequest{VaultPath: s.vault, NoteRef: noteRef})
 		if err != nil {
@@ -491,7 +523,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		return resp, nil
-	case "pinax.note.backlinks":
+	case "pinax_note_backlinks":
 		noteRef := mcpNoteRef(args)
 		projection, err := s.service.NoteBacklinks(ctx, app.NoteLinkRequest{VaultPath: s.vault, NoteRef: noteRef})
 		if err != nil {
@@ -499,7 +531,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		return resp, nil
-	case "pinax.note.context":
+	case "pinax_note_context":
 		// note context 返回 links + backlinks 有界上下文，不包含 note body。
 		noteRef := mcpNoteRef(args)
 		linksProj, linksErr := s.service.NoteLinks(ctx, app.NoteLinkRequest{VaultPath: s.vault, NoteRef: noteRef})
@@ -526,7 +558,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 			"next_action": fmt.Sprintf("pinax note links %s --vault %s --json", noteRef, s.vault),
 		}
 		return resp, nil
-	case "pinax.vault.graph_summary":
+	case "pinax_vault_graph_summary":
 		summary, err := s.service.GraphSummary(ctx, s.vault)
 		if err != nil {
 			return resp, err
@@ -537,7 +569,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 			"data":    summary,
 		}
 		return resp, nil
-	case "pinax.project.board":
+	case "pinax_project_board":
 		project, _ := args["project"].(string)
 		if project == "" {
 			project, _ = args["slug"].(string)
@@ -549,7 +581,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		resp.Result["facts"] = projection.Facts
 		return resp, nil
-	case "pinax.task.adopt_plan":
+	case "pinax_task_adopt_plan":
 		itemID, _ := args["item_id"].(string)
 		if itemID == "" {
 			itemID, _ = args["item"].(string)
@@ -562,7 +594,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		resp.Result["facts"] = projection.Facts
 		resp.Result["command"] = projection.Command
 		return resp, nil
-	case "pinax.organize.plan":
+	case "pinax_organize_plan":
 		if _, present := args["note_refs"]; present {
 			p, err := s.service.PlanScopedOrganize(ctx, app.ScopedOrganizeRequest{VaultPath: s.vault, NoteRefs: mcpStringSliceArg(args, "note_refs")})
 			if err != nil {
@@ -581,10 +613,10 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
 		return resp, nil
-	case "pinax.git.snapshot_plan":
+	case "pinax_git_snapshot_plan":
 		resp.Result = map[string]any{"status": "success", "command": fmt.Sprintf("pinax version snapshot --vault %s --message '整理前快照'", s.vault)}
 		return resp, nil
-	case "pinax.agent.context":
+	case "pinax_agent_context":
 		projection, err := s.agentMem.AgentContextForPersonalAssistant(ctx, app.AgentContextRequest{
 			VaultPath: s.vault,
 			Principal: agentprotocol.DefaultAdapterPrincipal("mcp-client", "mcp"),
@@ -598,7 +630,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = map[string]any{"status": "success", "command": "agent.context", "body_exposure": "bounded_projection", "pack": projection.Pack, "grounding": projection.Grounding}
 		return resp, nil
-	case "pinax.agent.memory_recall":
+	case "pinax_agent_memory_recall":
 		projection, err := s.agentMem.AgentMemoryRecallForPersonalAssistant(ctx, s.vault, app.RecallQuery{
 			Scope: agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: mcpWorkspaceArg(args)},
 			Kinds: mcpKindSliceArg(args, "kinds"),
@@ -608,7 +640,7 @@ func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
 		}
 		resp.Result = map[string]any{"status": "success", "command": "agent.memory.recall", "body_exposure": "bounded_projection", "count": len(projection.Memories), "memories": projection.Memories, "grounding": projection.Grounding}
 		return resp, nil
-	case "pinax.agent.handoff_read":
+	case "pinax_agent_handoff_read":
 		projection, err := s.agentMem.AgentHandoffReadForPersonalAssistant(ctx, s.vault, agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: mcpWorkspaceArg(args)}, "")
 		if err != nil {
 			return resp, err
@@ -662,7 +694,7 @@ func mcpKindSliceArg(args map[string]any, key string) []agentprotocol.MemoryKind
 func standardToolDefinitions(tools []Tool) []map[string]any {
 	result := make([]map[string]any, 0, len(tools))
 	for _, tool := range tools {
-		idempotent := !strings.HasPrefix(tool.Name, "pinax.agent.propose_note_")
+		idempotent := !strings.HasPrefix(tool.Name, "pinax_agent_propose_note_")
 		result = append(result, map[string]any{
 			"name":         tool.Name,
 			"description":  tool.Description,

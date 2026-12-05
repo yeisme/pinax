@@ -6,11 +6,11 @@
 
 Personal Assistant 通过以下既有 MCP 工具读取 Pinax：
 
-- `pinax.agent.context`：返回 bounded `ContextPack`。
-- `pinax.agent.memory_recall`：返回经过来源检查的 confirmed memory projection。
-- `pinax.agent.handoff_read`：返回经过来源检查的 bounded handoff projection。
+- `pinax_agent_context`：返回 bounded `ContextPack`。
+- `pinax_agent_memory_recall`：返回经过来源检查的 confirmed memory projection。
+- `pinax_agent_handoff_read`：返回经过来源检查的 bounded handoff projection。
 
-三个工具保持原有名称、请求 schema 和 `status`、`command`、`body_exposure`、payload key，只增量返回 `grounding`。旧 consumer 可以忽略新字段继续工作。
+三个工具使用规范下划线名称（`tools/call` 在弃用周期内兼容旧点号别名），保持原有请求 schema 和 `status`、`command`、`body_exposure`、payload key，只增量返回 `grounding`。旧 consumer 可以忽略新字段继续工作。
 
 ## Grounding evidence
 

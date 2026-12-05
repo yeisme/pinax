@@ -36,7 +36,7 @@ func TestNoteProposalToolsQueryAndScopedPreview(t *testing.T) {
 	call := func(name string, args map[string]any) (Response, error) {
 		return server.Handle(ctx, Request{Method: "tools/call", Params: map[string]any{"name": name, "arguments": args}})
 	}
-	r, err := call("pinax.agent.note_proposals", map[string]any{"status": "approval_required", "limit": 1})
+	r, err := call("pinax_agent_note_proposals", map[string]any{"status": "approval_required", "limit": 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,11 +54,11 @@ func TestNoteProposalToolsQueryAndScopedPreview(t *testing.T) {
 		t.Fatal("next page mismatch")
 	}
 	for _, args := range []map[string]any{{"limit": 0}, {"proposal_id": "known", "limit": 1}, {"status": "unknown"}, {"vault": root}, {"cursor": "invalid"}} {
-		if _, err := call("pinax.agent.note_proposals", args); err == nil {
+		if _, err := call("pinax_agent_note_proposals", args); err == nil {
 			t.Fatal("invalid query accepted")
 		}
 	}
-	r, err = call("pinax.organize.plan", map[string]any{"note_refs": []any{id}})
+	r, err = call("pinax_organize_plan", map[string]any{"note_refs": []any{id}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestNoteProposalToolsQueryAndScopedPreview(t *testing.T) {
 	if strings.Contains(string(b), root) || !strings.Contains(string(b), "scoped.v1") {
 		t.Fatal("scoped MCP projection wrong")
 	}
-	if _, err = call("pinax.organize.plan", map[string]any{"note_refs": []any{}}); err == nil {
+	if _, err = call("pinax_organize_plan", map[string]any{"note_refs": []any{}}); err == nil {
 		t.Fatal("empty selection widened")
 	}
 }

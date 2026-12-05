@@ -13,6 +13,7 @@ import (
 	"github.com/yeisme/pinax/internal/api"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/domain"
+	"github.com/yeisme/pinax/internal/mcpserver"
 	"github.com/yeisme/pinax/internal/output"
 )
 
@@ -26,6 +27,10 @@ func addAPICommands(root *cobra.Command, ctx commandBuildContext) {
 	var hideGroups string
 	var sessionStdin bool
 	var sessionRecoveryStdin bool
+	var mcpCollaboration bool
+	var mcpAllowNoteBody bool
+	var mcpAllowNoteWrite bool
+	var mcpAllowNoteProposals bool
 	newSchemaCmd := func(example string) *cobra.Command {
 		var schemaFormat string
 		schemaCmd := &cobra.Command{Use: "schema", Short: "Export the local API schema", Example: example}
@@ -68,11 +73,17 @@ func addAPICommands(root *cobra.Command, ctx commandBuildContext) {
 		if sessionRecoveryStdin && !sessionStdin {
 			return renderCommandError(cmd, ctx.outputMode(), "api.serve", "session_mode_required", "Private recovery requires --session-stdin", "Add --session-stdin and use the private host protocol")
 		}
-		if readonly && allowWrite {
+		if readonly && (allowWrite || mcpAllowNoteWrite || mcpAllowNoteProposals) {
 			if sessionStdin {
-				return sessionFlagError("write_mode_conflict", "api serve cannot use --readonly and --allow-write together", "Keep only one write-mode flag")
+				return sessionFlagError("write_mode_conflict", "api serve cannot use --readonly with write or proposal flags", "Keep only one write-mode flag")
 			}
 			return renderCommandError(cmd, ctx.outputMode(), "api.serve", "write_mode_conflict", "api serve cannot use --readonly and --allow-write together", "Keep only one write-mode flag")
+		}
+		if (mcpAllowNoteBody || mcpAllowNoteWrite) && !mcpCollaboration {
+			return renderCommandError(cmd, ctx.outputMode(), "api.serve", "invalid_flag_combination", "note permissions require --collaboration", "Pass --collaboration with note permission flags")
+		}
+		if mcpAllowNoteWrite && !mcpAllowNoteBody {
+			return renderCommandError(cmd, ctx.outputMode(), "api.serve", "invalid_flag_combination", "--allow-note-write requires --allow-note-body for review", "Add --allow-note-body alongside --allow-note-write")
 		}
 		if tokenStore != "" && legacyTokenFile != "" {
 			if sessionStdin {
@@ -86,7 +97,7 @@ func addAPICommands(root *cobra.Command, ctx commandBuildContext) {
 			}
 			return renderCommandError(cmd, ctx.outputMode(), "api.serve", "auth_mode_conflict", "api serve cannot combine --no-auth with a token store", "Keep only one authentication-mode flag")
 		}
-		if sessionStdin && (allowWrite || noAuth || tokenStore != "" || legacyTokenFile != "") {
+		if sessionStdin && (allowWrite || noAuth || tokenStore != "" || legacyTokenFile != "" || mcpCollaboration || mcpAllowNoteBody || mcpAllowNoteWrite || mcpAllowNoteProposals) {
 			return sessionFlagError("auth_mode_conflict", "api serve --session-stdin is a readonly supervised reader session and cannot combine with write or legacy auth flags", "Keep --session-stdin alone")
 		}
 		mode := ctx.outputMode()
@@ -158,6 +169,12 @@ func addAPICommands(root *cobra.Command, ctx commandBuildContext) {
 			ExposeGroups: exposeList,
 			HideGroups:   hideList,
 			Manifest:     TransportManifestProjection,
+			MCPOptions: mcpserver.ServerOptions{
+				NoteProposals: mcpAllowNoteProposals,
+				Collaboration: mcpCollaboration,
+				NotePolicy:    app.CollaborationPolicy{AllowBody: mcpAllowNoteBody, AllowWrite: mcpAllowNoteWrite},
+				Manifest:      TransportManifestProjection,
+			},
 		}
 		if mode == output.ModeEvents {
 			return serveAPIEvents(cmd, ctx, options)
@@ -176,6 +193,10 @@ func addAPICommands(root *cobra.Command, ctx commandBuildContext) {
 	serveCmd.Flags().BoolVar(&sessionRecoveryStdin, "session-recovery-stdin", false, "Require a private recovery challenge and one approved lookup grant before ready (requires --session-stdin)")
 	serveCmd.Flags().StringVar(&exposeGroups, "expose", "", "Expose only the specified route groups (comma-separated)")
 	serveCmd.Flags().StringVar(&hideGroups, "hide", "", "Hide the specified route groups (comma-separated)")
+	serveCmd.Flags().BoolVar(&mcpCollaboration, "collaboration", false, "Enable Markdown note interaction tools on /mcp")
+	serveCmd.Flags().BoolVar(&mcpAllowNoteBody, "allow-note-body", false, "Allow explicit single-note body reads through /mcp collaboration tools")
+	serveCmd.Flags().BoolVar(&mcpAllowNoteWrite, "allow-note-write", false, "Allow preview-bound daily note writes through /mcp collaboration tools")
+	serveCmd.Flags().BoolVar(&mcpAllowNoteProposals, "allow-note-proposals", false, "Enable experimental proof-bound note proposals on /mcp; edits still require local owner approval")
 	apiCmd.AddCommand(manifestCmd, routesCmd, statusCmd, newSchemaCmd("pinax api schema export --format openapi --vault ./my-notes --json"), serveCmd)
 	registerRemoteCommand(remoteCommandSpec{CommandPath: "api manifest", Method: "Pinax.Transport.Manifest"})
 	root.AddCommand(apiCmd)

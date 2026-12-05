@@ -234,7 +234,7 @@ func TestReaderComponentE2E(t *testing.T) {
 	mcp := mcpserver.NewServerWithOptions(service, root, mcpserver.ServerOptions{Collaboration: true})
 	response, err := mcp.Handle(ctx, mcpserver.Request{
 		JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call",
-		Params: map[string]any{"name": "pinax.interaction.search", "arguments": map[string]any{"query": "Beta2"}},
+		Params: map[string]any{"name": "pinax_interaction_search", "arguments": map[string]any{"query": "Beta2"}},
 	})
 	if err != nil {
 		t.Fatalf("mcp handle: %v", err)

@@ -71,7 +71,7 @@ func TestAgentMemoryTransportParity(t *testing.T) {
 		ID:     1,
 		Method: "tools/call",
 		Params: map[string]any{
-			"name":      "pinax.agent.context",
+			"name":      "pinax_agent_context",
 			"arguments": map[string]any{"workspace": "default"},
 		},
 	})

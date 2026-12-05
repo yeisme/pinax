@@ -27,7 +27,7 @@ func collaborationServerFixture(t *testing.T) (*Server, string) {
 
 func interactionCall(t *testing.T, s *Server, name string, args map[string]any) map[string]any {
 	t.Helper()
-	r, err := s.Handle(context.Background(), Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax.interaction." + name, "arguments": args}})
+	r, err := s.Handle(context.Background(), Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax_interaction_" + name, "arguments": args}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestCollaborationMCPDiscoveryResourcesAndWorkflow(t *testing.T) {
 	}
 	defs := r.Result["tools"].([]map[string]any)
 	for _, d := range defs {
-		if d["name"] == "pinax.interaction.apply" && d["annotations"].(map[string]any)["readOnlyHint"] != false {
+		if d["name"] == "pinax_interaction_apply" && d["annotations"].(map[string]any)["readOnlyHint"] != false {
 			t.Fatal("write tool advertises readonly")
 		}
 	}
@@ -97,21 +97,21 @@ func TestCollaborationMCPPermissionAndSchemaFallback(t *testing.T) {
 	s, path := collaborationServerFixture(t)
 	ctx := context.Background()
 	legacy := NewServer(s.service, s.vault)
-	if _, err := legacy.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax.interaction.read", "arguments": map[string]any{"note_ref": path}}}); err == nil {
+	if _, err := legacy.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax_interaction_read", "arguments": map[string]any{"note_ref": path}}}); err == nil {
 		t.Fatal("legacy silently enabled")
 	}
 	readonly := NewServerWithOptions(s.service, s.vault, ServerOptions{Collaboration: true})
-	r, err := readonly.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax.interaction.read", "arguments": map[string]any{"note_ref": path, "display": "body", "intent": "read"}}})
+	r, err := readonly.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax_interaction_read", "arguments": map[string]any{"note_ref": path, "display": "body", "intent": "read"}}})
 	if err != nil || r.Result["isError"] != true {
 		t.Fatal("body permission bypass", err)
 	}
 	for _, args := range []map[string]any{{"query": "x", "unknown": true}, {"query": "x", "limit": 21}, {"query": "x", "offset": -1}} {
-		if _, err := s.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax.interaction.search", "arguments": args}}); err == nil {
+		if _, err := s.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax_interaction_search", "arguments": args}}); err == nil {
 			t.Fatal("invalid schema accepted")
 		}
 	}
 	// Adding collaboration permissions never changes the old bounded read surface.
-	r, err = s.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax.note.read", "arguments": map[string]any{"note_id": path}}})
+	r, err = s.Handle(ctx, Request{ID: 1, Method: "tools/call", Params: map[string]any{"name": "pinax_note_read", "arguments": map[string]any{"note_id": path}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestCollaborationMCPModernResourcesAndLargeFrames(t *testing.T) {
 		}
 	}
 	// A valid UTF-8 body can exceed bufio.Scanner's default once JSON escaped.
-	req := Request{JSONRPC: "2.0", ID: 2, Method: "tools/call", Params: map[string]any{"name": "pinax.interaction.preview", "arguments": map[string]any{"change": map[string]any{"action": "create", "title": "Large frame", "body": strings.Repeat("\t", 40000)}}, "_meta": meta}}
+	req := Request{JSONRPC: "2.0", ID: 2, Method: "tools/call", Params: map[string]any{"name": "pinax_interaction_preview", "arguments": map[string]any{"change": map[string]any{"action": "create", "title": "Large frame", "body": strings.Repeat("\t", 40000)}}, "_meta": meta}}
 	raw, _ := json.Marshal(req)
 	var out strings.Builder
 	if err := ServeWithOptions(context.Background(), s.service, s.vault, strings.NewReader(string(raw)+"\n"), &out, ServerOptions{Collaboration: true, NotePolicy: s.notePolicy}); err != nil {

@@ -85,7 +85,7 @@ func TestNoteProposalTransportParity(t *testing.T) {
 	}
 	cli := noteSpecCLI(t, root, "replacement", "agent", "note", "propose", "--kind", "note_edit", "--target", id, "--expected-revision", rev, "--rationale", "Fixture review", "--stdin")
 	server := mcpserver.NewServerWithOptions(svc, root, mcpserver.ServerOptions{NoteProposals: true})
-	mcp := noteSpecMCP(t, server, "pinax.agent.propose_note_edit", map[string]any{"target_object_id": id, "expected_revision": rev, "body": "replacement", "rationale": "Fixture review"})
+	mcp := noteSpecMCP(t, server, "pinax_agent_propose_note_edit", map[string]any{"target_object_id": id, "expected_revision": rev, "body": "replacement", "rationale": "Fixture review"})
 	a := cli["data"].(map[string]any)
 	b := mcp["data"].(map[string]any)
 	for _, key := range []string{"kind", "risk", "status", "target_object_id", "expected_revision", "rationale", "added_lines", "removed_lines", "hunks"} {
@@ -94,7 +94,7 @@ func TestNoteProposalTransportParity(t *testing.T) {
 		}
 	}
 	cliList := noteSpecCLI(t, root, "", "agent", "note", "proposal", "list")
-	mcpList := noteSpecMCP(t, server, "pinax.agent.note_proposals", nil)
+	mcpList := noteSpecMCP(t, server, "pinax_agent_note_proposals", nil)
 	if !reflect.DeepEqual(cliList["data"], mcpList["data"]) {
 		t.Fatal("list transport parity mismatch")
 	}
@@ -114,7 +114,7 @@ func TestRenderedViewTransportParity(t *testing.T) {
 	id := p.Facts["note_id"]
 	cli := noteSpecCLI(t, root, "", "note", "preview", id, "--view", "rendered", "--display", "context")
 	server := mcpserver.NewServer(svc, root)
-	mcp := noteSpecMCP(t, server, "pinax.render_note", map[string]any{"note_ref": id, "display": "context"})
+	mcp := noteSpecMCP(t, server, "pinax_render_note", map[string]any{"note_ref": id, "display": "context"})
 	a := cli["data"].(map[string]any)
 	b := mcp["data"].(map[string]any)
 	delete(a["badge"].(map[string]any), "rendered_at")

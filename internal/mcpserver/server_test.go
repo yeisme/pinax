@@ -26,7 +26,7 @@ func TestReadonlyMCPListsAndCallsTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if !containsTool(tools.Tools, "pinax.search") || containsTool(tools.Tools, "pinax.organize.apply") {
+	if !containsTool(tools.Tools, "pinax_search") || containsTool(tools.Tools, "pinax_organize_apply") {
 		t.Fatalf("tools = %#v", tools.Tools)
 	}
 
@@ -39,7 +39,7 @@ func TestReadonlyMCPListsAndCallsTools(t *testing.T) {
 	}
 
 	writeMCPFixture(t, root, "notes/pinax.md", "# Pinax MCP\n\n只读查询。\n")
-	search, err := server.Handle(ctx, Request{ID: 3, Method: "tools/call", Params: map[string]any{"name": "pinax.search", "arguments": map[string]any{"query": "只读"}}})
+	search, err := server.Handle(ctx, Request{ID: 3, Method: "tools/call", Params: map[string]any{"name": "pinax_search", "arguments": map[string]any{"query": "只读"}}})
 	if err != nil {
 		t.Fatalf("tools/call search: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestReadonlyMCPListsAndCallsTools(t *testing.T) {
 		t.Fatalf("search result = %#v", search.Result)
 	}
 
-	if _, err := server.Handle(ctx, Request{ID: 4, Method: "tools/call", Params: map[string]any{"name": "pinax.organize.apply"}}); err == nil {
+	if _, err := server.Handle(ctx, Request{ID: 4, Method: "tools/call", Params: map[string]any{"name": "pinax_organize_apply"}}); err == nil {
 		t.Fatalf("write tool unexpectedly succeeded")
 	}
 }
@@ -76,10 +76,10 @@ func TestReadonlyMCPProjectBoardTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if !containsTool(tools.Tools, "pinax.project.board") {
+	if !containsTool(tools.Tools, "pinax_project_board") {
 		t.Fatalf("tools = %#v", tools.Tools)
 	}
-	resp, err := server.Handle(ctx, Request{ID: 22, Method: "tools/call", Params: map[string]any{"name": "pinax.project.board", "arguments": map[string]any{"project": "research"}}})
+	resp, err := server.Handle(ctx, Request{ID: 22, Method: "tools/call", Params: map[string]any{"name": "pinax_project_board", "arguments": map[string]any{"project": "research"}}})
 	if err != nil {
 		t.Fatalf("project board tool: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestReadonlyMCPNoteReadUsesBoundedDisplay(t *testing.T) {
 	writeMCPFixture(t, root, "notes/secret.md", "---\nschema_version: pinax.note.v1\nnote_id: note_secret\ntitle: Secret\nkind: task\nstatus: active\n---\n\nsecret body should not leak through MCP note read\n")
 	server := NewServer(svc, root)
 
-	resp, err := server.Handle(ctx, Request{ID: 23, Method: "tools/call", Params: map[string]any{"name": "pinax.note.read", "arguments": map[string]any{"note_id": "note_secret"}}})
+	resp, err := server.Handle(ctx, Request{ID: 23, Method: "tools/call", Params: map[string]any{"name": "pinax_note_read", "arguments": map[string]any{"note_id": "note_secret"}}})
 	if err != nil {
 		t.Fatalf("note read tool: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestReadonlyMCPBrainToolsAreBoundedAndReadonly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	for _, name := range []string{"pinax.brain.context", "pinax.brain.answer", "pinax.brain.sources", "pinax.brain.maintenance_plan"} {
+	for _, name := range []string{"pinax_brain_context", "pinax_brain_answer", "pinax_brain_sources", "pinax_brain_maintenance_plan"} {
 		tool, ok := toolByName(tools.Tools, name)
 		if !ok {
 			t.Fatalf("missing %s in tools: %#v", name, tools.Tools)
@@ -137,7 +137,7 @@ func TestReadonlyMCPBrainToolsAreBoundedAndReadonly(t *testing.T) {
 		}
 	}
 
-	answer, err := server.Handle(ctx, Request{ID: 31, Method: "tools/call", Params: map[string]any{"name": "pinax.brain.answer", "arguments": map[string]any{"question": "Alice roadmap budget", "body_exposure": "full"}}})
+	answer, err := server.Handle(ctx, Request{ID: 31, Method: "tools/call", Params: map[string]any{"name": "pinax_brain_answer", "arguments": map[string]any{"question": "Alice roadmap budget", "body_exposure": "full"}}})
 	if err != nil {
 		t.Fatalf("brain answer tool: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestReadonlyMCPBrainToolsAreBoundedAndReadonly(t *testing.T) {
 		t.Fatalf("brain answer result = %#v", answer.Result)
 	}
 
-	sources, err := server.Handle(ctx, Request{ID: 32, Method: "tools/call", Params: map[string]any{"name": "pinax.brain.sources", "arguments": map[string]any{"question": "Alice roadmap budget"}}})
+	sources, err := server.Handle(ctx, Request{ID: 32, Method: "tools/call", Params: map[string]any{"name": "pinax_brain_sources", "arguments": map[string]any{"question": "Alice roadmap budget"}}})
 	if err != nil {
 		t.Fatalf("brain sources tool: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestReadonlyMCPBrainToolsAreBoundedAndReadonly(t *testing.T) {
 		t.Fatalf("brain sources result = %#v", sources.Result)
 	}
 
-	maintenance, err := server.Handle(ctx, Request{ID: 33, Method: "tools/call", Params: map[string]any{"name": "pinax.brain.maintenance_plan", "arguments": map[string]any{}}})
+	maintenance, err := server.Handle(ctx, Request{ID: 33, Method: "tools/call", Params: map[string]any{"name": "pinax_brain_maintenance_plan", "arguments": map[string]any{}}})
 	if err != nil {
 		t.Fatalf("brain maintenance plan tool: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestGraphContextBounds(t *testing.T) {
 	writeMCPFixture(t, root, "notes/hub.md", body)
 
 	server := NewServer(svc, root)
-	resp, err := server.Handle(ctx, Request{ID: 10, Method: "tools/call", Params: map[string]any{"name": "pinax.note.context", "arguments": map[string]any{"note_ref": "Hub"}}})
+	resp, err := server.Handle(ctx, Request{ID: 10, Method: "tools/call", Params: map[string]any{"name": "pinax_note_context", "arguments": map[string]any{"note_ref": "Hub"}}})
 	if err != nil {
 		t.Fatalf("graph context: %v", err)
 	}
@@ -221,7 +221,7 @@ func TestGraphContextTruncation(t *testing.T) {
 	}
 
 	server := NewServer(svc, root)
-	resp, err := server.Handle(ctx, Request{ID: 11, Method: "tools/call", Params: map[string]any{"name": "pinax.note.context", "arguments": map[string]any{"note_ref": "Source"}}})
+	resp, err := server.Handle(ctx, Request{ID: 11, Method: "tools/call", Params: map[string]any{"name": "pinax_note_context", "arguments": map[string]any{"note_ref": "Source"}}})
 	if err != nil {
 		t.Fatalf("graph context: %v", err)
 	}
@@ -318,24 +318,24 @@ func TestReadonlyMCPQueryAndDatabaseView(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if !containsTool(tools.Tools, "pinax.query.run") || !containsTool(tools.Tools, "pinax.database.view.show") || !containsTool(tools.Tools, "pinax.database.view.render") {
+	if !containsTool(tools.Tools, "pinax_query_run") || !containsTool(tools.Tools, "pinax_database_view_show") || !containsTool(tools.Tools, "pinax_database_view_render") {
 		t.Fatalf("tools missing query/view: %#v", tools.Tools)
 	}
-	query, err := server.Handle(ctx, Request{ID: 21, Method: "tools/call", Params: map[string]any{"name": "pinax.query.run", "arguments": map[string]any{"sql": "SELECT title FROM notes WHERE status = \"active\" LIMIT 5"}}})
+	query, err := server.Handle(ctx, Request{ID: 21, Method: "tools/call", Params: map[string]any{"name": "pinax_query_run", "arguments": map[string]any{"sql": "SELECT title FROM notes WHERE status = \"active\" LIMIT 5"}}})
 	if err != nil {
 		t.Fatalf("query run: %v", err)
 	}
 	if query.Result["status"] != "success" || !strings.Contains(fmt.Sprint(query.Result), "Active") {
 		t.Fatalf("query result = %#v", query.Result)
 	}
-	view, err := server.Handle(ctx, Request{ID: 22, Method: "tools/call", Params: map[string]any{"name": "pinax.database.view.show", "arguments": map[string]any{"name": "active"}}})
+	view, err := server.Handle(ctx, Request{ID: 22, Method: "tools/call", Params: map[string]any{"name": "pinax_database_view_show", "arguments": map[string]any{"name": "active"}}})
 	if err != nil {
 		t.Fatalf("view show: %v", err)
 	}
 	if view.Result["status"] != "success" || !strings.Contains(fmt.Sprint(view.Result), "Active") {
 		t.Fatalf("view result = %#v", view.Result)
 	}
-	rendered, err := server.Handle(ctx, Request{ID: 23, Method: "tools/call", Params: map[string]any{"name": "pinax.database.view.render", "arguments": map[string]any{"name": "active-tab"}}})
+	rendered, err := server.Handle(ctx, Request{ID: 23, Method: "tools/call", Params: map[string]any{"name": "pinax_database_view_render", "arguments": map[string]any{"name": "active-tab"}}})
 	if err != nil {
 		t.Fatalf("database view render: %v", err)
 	}
@@ -364,8 +364,8 @@ func TestMCPReleaseCoreFrame(t *testing.T) {
 	frames := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pinax.search","arguments":{"query":"bounded"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pinax.repair.apply"}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pinax_search","arguments":{"query":"bounded"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pinax_repair_apply"}}`,
 	}
 	var in strings.Builder
 	for _, f := range frames {
@@ -388,11 +388,11 @@ func TestMCPReleaseCoreFrame(t *testing.T) {
 
 	// Frame 2: tools/list only advertises readonly + plan-preview tools.
 	for _, tool := range responses[1].Tools {
-		if strings.Contains(tool.Name, "apply") || strings.Contains(tool.Name, ".write") || strings.Contains(tool.Name, "delete") {
+		if strings.Contains(tool.Name, "apply") || strings.Contains(tool.Name, "_write") || strings.Contains(tool.Name, ".write") || strings.Contains(tool.Name, "delete") {
 			t.Fatalf("release MCP must not advertise write tool %s", tool.Name)
 		}
 	}
-	if !containsTool(responses[1].Tools, "pinax.search") {
+	if !containsTool(responses[1].Tools, "pinax_search") {
 		t.Fatalf("tools/list missing bounded read tool: %#v", responses[1].Tools)
 	}
 
@@ -423,7 +423,7 @@ func TestMCPReleaseCoreExposesNoDirectWriteTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	forbiddenFragments := []string{"apply", ".write", "delete", "capture", "promote", "discard", "sync.push", "sync.pull", "snapshot.create"}
+	forbiddenFragments := []string{"apply", "_write", ".write", "delete", "capture", "promote", "discard", "sync_push", "sync.push", "sync_pull", "sync.pull", "snapshot_create", "snapshot.create"}
 	for _, tool := range toolsResp.Tools {
 		for _, fragment := range forbiddenFragments {
 			if strings.Contains(tool.Name, fragment) {
@@ -431,8 +431,8 @@ func TestMCPReleaseCoreExposesNoDirectWriteTools(t *testing.T) {
 			}
 		}
 	}
-	// pinax.git.snapshot_plan is allowed because it only returns a next command.
-	if !containsTool(toolsResp.Tools, "pinax.git.snapshot_plan") {
+	// pinax_git_snapshot_plan is allowed because it only returns a next command.
+	if !containsTool(toolsResp.Tools, "pinax_git_snapshot_plan") {
 		t.Fatalf("plan-preview tool should be advertised: %#v", toolsResp.Tools)
 	}
 }
@@ -453,7 +453,7 @@ func TestMCPStdioStandardHandshakeKeepsLegacyProjection(t *testing.T) {
 		`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"standard-client","version":"1"}}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pinax.agent.context","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pinax_agent_context","arguments":{}}}`,
 	}
 	var in strings.Builder
 	for _, frame := range frames {
@@ -491,13 +491,13 @@ func TestMCPStdioStandardHandshakeKeepsLegacyProjection(t *testing.T) {
 	var agentContext map[string]any
 	for _, raw := range standardTools {
 		tool, _ := raw.(map[string]any)
-		if tool["name"] == "pinax.agent.context" {
+		if tool["name"] == "pinax_agent_context" {
 			agentContext = tool
 			break
 		}
 	}
 	if agentContext == nil {
-		t.Fatalf("standard tools missing pinax.agent.context")
+		t.Fatalf("standard tools missing pinax_agent_context")
 	}
 	inputSchema, ok := agentContext["inputSchema"].(map[string]any)
 	if !ok {
@@ -598,7 +598,7 @@ func TestMCPModernProtocolDiscoveryAndOperations(t *testing.T) {
 	}
 
 	callParams := map[string]any{
-		"name":      "pinax.git.snapshot_plan",
+		"name":      "pinax_git_snapshot_plan",
 		"arguments": map[string]any{},
 		"_meta":     meta["_meta"],
 	}

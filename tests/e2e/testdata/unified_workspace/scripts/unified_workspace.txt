@@ -72,7 +72,7 @@ validate-json-envelope calendar-render.json
 exec grep -q '"display":"calendar"' calendar-render.json
 
 exec sh -c 'printf "%s\n" "---" "schema_version: pinax.note.v1" "note_id: note_dashboard" "title: Unified Dashboard" "status: active" "---" "" "# Unified Dashboard" "" "\`\`\`pinax-database-view table-active" "\`\`\`" "" "\`\`\`pinax-database-view calendar-due" "\`\`\`" "" "manual dashboard text" > vault/notes/dashboard.md'
-exec sh -c 'pinax note show "Unified Dashboard" --view rendered --vault vault --json > dashboard-rendered.json'
+exec sh -c 'pinax note show "Unified Dashboard" --view rendered --display body --vault vault --json > dashboard-rendered.json'
 validate-json-envelope dashboard-rendered.json
 exec grep -q '"database_tabs":"2"' dashboard-rendered.json
 exec grep -q '"name":"table-active"' dashboard-rendered.json
@@ -111,8 +111,8 @@ exec grep -q 'graph.summary' api-routes.json
 
 # 默认 runtime（官方 SDK）在 stdin EOF 即拆除会话；一次性管道需保持
 # stdin 打开等待响应（真实客户端语义），再关闭触发优雅退出。
-exec sh -c '(printf "%s\n" "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pinax-e2e\",\"version\":\"1\"}}}" "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}" "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"pinax.database.view.render\",\"arguments\":{\"name\":\"table-active\"}}}"; sleep 2) | pinax mcp serve --vault vault > mcp.jsonl'
-exec grep -q 'pinax.database.view.render' mcp.jsonl
+exec sh -c '(printf "%s\n" "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pinax-e2e\",\"version\":\"1\"}}}" "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}" "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"pinax_database_view_render\",\"arguments\":{\"name\":\"table-active\"}}}"; sleep 2) | pinax mcp serve --vault vault > mcp.jsonl'
+exec grep -q 'pinax_database_view_render' mcp.jsonl
 exec grep -q 'database_tab' mcp.jsonl
 
 ! exec pinax --api-url http://127.0.0.1:9 version --json

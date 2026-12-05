@@ -32,7 +32,7 @@ stdout 只输出 MCP JSON-RPC frame；诊断、startup、shutdown 与 redacted e
 | 上传附件、导入本机文稿、保存笔记、执行计划 | 当前 MCP 只读，未提供这些写动作或上传协议；报告能力缺口，由已授权的 owner CLI/application service 完成后再读取 |
 | 服务返回路径或导出建议 | 路径属于 owner，不能当作客户端已有文件或下载 URL；需要实际交付合同 |
 
-不能通过猜测 `pinax.upload`、`note.add` 或发送 base64 绕过只读边界。输入 schema 不包含的字段不要从 CLI flag 推导。目录、附件或笔记正文不能由 MCP 直接写入客户端或绕过 application service 写入 vault。无法取得 schema 时，刷新 discovery 一次后报告具体缺口；不要让无 CLI 客户端重复执行不存在的本机命令。
+不能通过猜测 `pinax_upload`、`note_add` 或发送 base64 绕过只读边界。输入 schema 不包含的字段不要从 CLI flag 推导。目录、附件或笔记正文不能由 MCP 直接写入客户端或绕过 application service 写入 vault。无法取得 schema 时，刷新 discovery 一次后报告具体缺口；不要让无 CLI 客户端重复执行不存在的本机命令。
 
 ## 双生命周期协议
 
@@ -66,7 +66,7 @@ Current client 不发送 `initialize`。每个请求的 `params._meta` 必须包
 
 client 先发送 `initialize`，收到 response 后发送无响应的 `notifications/initialized`，再调用 inventory/read methods。legacy operational request 在 initialize 前返回 `server_not_initialized`；不支持的 initialize version 返回 `-32602`，不会 echo 任意版本假装协商成功。
 
-原有 initialize response 的 `capabilities`、`serverInfo`、`name` 与 `read_only` compatibility fields 均继续保留。现有 MCP tool name 与 resource URI 也未删除或重解释。
+原有 initialize response 的 `capabilities`、`serverInfo`、`name` 与 `read_only` compatibility fields 均继续保留。Resource URI（`pinax://...`）与内部 capability ID 保持不变；`tools/list` 统一发布符合 `^[a-z][a-z0-9_]{0,63}$` 的下划线规范工具名（如 `pinax_search`、`pinax_note_read`），`tools/call` 在一个弃用周期内对已注册工具透明兼容旧点号别名（如 `pinax.search`），未注册名称 fail closed。
 
 显式协议版本的 stdio 响应只在 JSON-RPC 顶层携带 `jsonrpc`、`id`、`result` 或 `error`；列表从 `result.tools` / `result.resources` 读取。顶层 `tools` / `resources` 会被严格 MCP SDK 拒绝，表现为连接成功但列表超时。内部 Go Handle API 保留兼容投影；不带 protocolVersion 的历史私有 initialize 暂时保留旧投影并在 stderr 提示弃用，至少保留一个发布版本，本次不删除。请迁移到显式版本握手与标准 result 字段。
 
@@ -123,7 +123,7 @@ pinax --api-url http://127.0.0.1:8787 \
   inbox capture "Idea" --body "Draft note" --dry-run --json
 ```
 
-没有安装 Pinax CLI 的 MCP 客户端只能读取 schema、resource 和 owner action；客户端路径不等于 vault owner 的文件系统路径，也不能猜测 `pinax.upload` 或 `note.add`。
+没有安装 Pinax CLI 的 MCP 客户端只能读取 schema、resource 和 owner action；客户端路径不等于 vault owner 的文件系统路径，也不能猜测 `pinax_upload` 或 `note_add`。
 
 ## Future sibling MCP 边界
 
@@ -166,4 +166,4 @@ PINAX_MCP_RUNTIME=official-sdk PINAX_TEST_BINARY=dist/pinax PINAX_MCP_SDK_DIR=<s
 
 ## 附件采用合同
 
-显式启用 input 后，`pinax.input.attachment.preview/apply/status/reconcile` 提供固定 note identity、完整 revision、snapshot 和原 operation 回执。公开 Go DTO 与闭合 schema 位于 `pkg/inputcontract`；上传仍走既有临时 HTTP transfer。详细流程和验收矩阵见 [Notebook 后端恢复与附件合同](../interfaces/notebook-backend-recovery-and-attachments.md)。
+显式启用 input 后，`pinax_input_attachment_preview` / `pinax_input_attachment_apply` / `pinax_input_attachment_status` / `pinax_input_attachment_reconcile` 提供固定 note identity、完整 revision、snapshot 和原 operation 回执。公开 Go DTO 与闭合 schema 位于 `pkg/inputcontract`；上传仍走既有临时 HTTP transfer。详细流程和验收矩阵见 [Notebook 后端恢复与附件合同](../interfaces/notebook-backend-recovery-and-attachments.md)。

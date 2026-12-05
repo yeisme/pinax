@@ -19,18 +19,18 @@ func TestSDKNoteProposalCapabilityGateAndRenderCall(t *testing.T) {
 			t.Fatal(err)
 		}
 		names := toolNames(tools.Tools)
-		if !names["pinax.render_note"] || !names["pinax.agent.note_proposals"] || names["pinax.agent.propose_note_draft"] != enabled {
+		if !names["pinax_render_note"] || !names["pinax_agent_note_proposals"] || names["pinax_agent_propose_note_draft"] != enabled {
 			t.Fatal("SDK discovery gate mismatch")
 		}
 		if !enabled {
 			continue
 		}
 		for _, tool := range tools.Tools {
-			if strings.HasPrefix(tool.Name, "pinax.agent.propose_note_") && tool.Annotations.IdempotentHint {
+			if strings.HasPrefix(tool.Name, "pinax_agent_propose_note_") && tool.Annotations.IdempotentHint {
 				t.Fatal("proposal tool invites unsafe automatic replay")
 			}
 		}
-		r, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax.agent.propose_note_draft", Arguments: map[string]any{"title": "Fixture draft", "body": "PRIVATE_BODY_SENTINEL"}})
+		r, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax_agent_propose_note_draft", Arguments: map[string]any{"title": "Fixture draft", "body": "PRIVATE_BODY_SENTINEL"}})
 		if err != nil || r.IsError {
 			t.Fatal("SDK propose failed", err)
 		}
@@ -48,7 +48,7 @@ func TestSDKNoteProposalCapabilityGateAndRenderCall(t *testing.T) {
 		if err := json.Unmarshal(b, &envelope); err != nil || envelope.Data.Data.TargetObjectID == "" {
 			t.Fatal("proposal has no target")
 		}
-		r, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax.render_note", Arguments: map[string]any{"note_ref": envelope.Data.Data.TargetObjectID}})
+		r, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax_render_note", Arguments: map[string]any{"note_ref": envelope.Data.Data.TargetObjectID}})
 		if err != nil || r.IsError {
 			t.Fatal("SDK render failed", err)
 		}

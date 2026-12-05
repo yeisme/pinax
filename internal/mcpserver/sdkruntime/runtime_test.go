@@ -83,25 +83,25 @@ func TestSDKRuntimeDiscoveryMatchesRegistry(t *testing.T) {
 			t.Fatalf("missing tool %s in %#v", want, names)
 		}
 	}
-	for _, want := range []string{"pinax.interaction.search", "pinax.input.prepare"} {
+	for _, want := range []string{"pinax_interaction_search", "pinax_input_prepare"} {
 		if names[want] {
 			t.Fatalf("unexpected tool %s without collaboration/input opt-in", want)
 		}
 	}
 	var search *mcp.Tool
 	for _, tool := range tools.Tools {
-		if tool.Name == "pinax.search" {
+		if tool.Name == "pinax_search" {
 			search = tool
 		}
 	}
 	if search == nil || search.Annotations == nil {
-		t.Fatalf("pinax.search annotations missing")
+		t.Fatalf("pinax_search annotations missing")
 	}
 	if !search.Annotations.ReadOnlyHint || search.Annotations.DestructiveHint == nil || *search.Annotations.DestructiveHint {
-		t.Fatalf("pinax.search annotations = %#v, want readonly/non-destructive", search.Annotations)
+		t.Fatalf("pinax_search annotations = %#v, want readonly/non-destructive", search.Annotations)
 	}
 	if search.OutputSchema == nil {
-		t.Fatalf("pinax.search output schema missing")
+		t.Fatalf("pinax_search output schema missing")
 	}
 
 	resources, err := session.ListResources(context.Background(), nil)
@@ -139,12 +139,12 @@ func TestSDKRuntimeCallToolSearchAndReadResource(t *testing.T) {
 	session, root := startRuntime(t, mcpserver.ServerOptions{})
 	writeFixture(t, root, "notes/pinax.md", "# Pinax MCP\n\n只读查询 fixture。\n")
 
-	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.search", Arguments: map[string]any{"query": "只读"}})
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_search", Arguments: map[string]any{"query": "只读"}})
 	if err != nil {
-		t.Fatalf("call pinax.search: %v", err)
+		t.Fatalf("call pinax_search: %v", err)
 	}
 	if result.IsError {
-		t.Fatalf("pinax.search returned tool error")
+		t.Fatalf("pinax_search returned tool error")
 	}
 	structured, ok := result.StructuredContent.(map[string]any)
 	if !ok || structured["status"] != "success" {
@@ -168,7 +168,7 @@ func TestSDKRuntimeCallToolSearchAndReadResource(t *testing.T) {
 // 该差异已记录在 change design 的差异表，默认切换评审（4.4）需复核。
 func TestSDKRuntimeUnknownToolUsesSDKRejection(t *testing.T) {
 	session, _ := startRuntime(t, mcpserver.ServerOptions{})
-	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.organize.apply"})
+	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_organize_apply"})
 	if err == nil {
 		t.Fatalf("unknown tool unexpectedly succeeded")
 	}
@@ -183,7 +183,7 @@ func TestSDKRuntimeUnknownToolUsesSDKRejection(t *testing.T) {
 
 func TestSDKRuntimeInvalidArgumentsKeepErrorCode(t *testing.T) {
 	session, _ := startRuntime(t, mcpserver.ServerOptions{})
-	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.search", Arguments: map[string]any{"query": 42}})
+	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_search", Arguments: map[string]any{"query": 42}})
 	if err == nil {
 		t.Fatalf("invalid arguments unexpectedly succeeded")
 	}
@@ -205,7 +205,7 @@ func TestSDKRuntimeCollaborationPreviewApplyAndStatus(t *testing.T) {
 		t.Fatalf("list tools: %v", err)
 	}
 	names := toolNames(tools.Tools)
-	for _, want := range []string{"pinax.interaction.search", "pinax.interaction.read", "pinax.interaction.preview", "pinax.interaction.apply", "pinax.interaction.status", "pinax.interaction.version"} {
+	for _, want := range []string{"pinax_interaction_search", "pinax_interaction_read", "pinax_interaction_preview", "pinax_interaction_apply", "pinax_interaction_status", "pinax_interaction_version"} {
 		if !names[want] {
 			t.Fatalf("missing collaboration tool %s", want)
 		}
@@ -219,7 +219,7 @@ func TestSDKRuntimeCollaborationPreviewApplyAndStatus(t *testing.T) {
 		t.Fatalf("collaboration capabilities resource missing")
 	}
 
-	bodyRead, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.interaction.read", Arguments: map[string]any{
+	bodyRead, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_interaction_read", Arguments: map[string]any{
 		"note_ref": "notes/pinax.md", "display": "body", "intent": "edit",
 	}})
 	if err != nil {
@@ -231,7 +231,7 @@ func TestSDKRuntimeCollaborationPreviewApplyAndStatus(t *testing.T) {
 		t.Fatalf("body read missing revision: %#v", bodyData)
 	}
 
-	preview, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.interaction.preview", Arguments: map[string]any{
+	preview, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_interaction_preview", Arguments: map[string]any{
 		"change": map[string]any{"action": "append", "note_ref": "notes/pinax.md", "expected_revision": revision, "body": "\n追加段落。\n"},
 	}})
 	if err != nil {
@@ -246,7 +246,7 @@ func TestSDKRuntimeCollaborationPreviewApplyAndStatus(t *testing.T) {
 	}
 
 	// apply 必须原样使用 preview 返回的规范化 change 与 digest。
-	apply, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.interaction.apply", Arguments: map[string]any{
+	apply, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_interaction_apply", Arguments: map[string]any{
 		"change":         previewChange,
 		"preview_digest": digest,
 		"authorization":  "explicit_instruction",
@@ -264,7 +264,7 @@ func TestSDKRuntimeCollaborationPreviewApplyAndStatus(t *testing.T) {
 	}
 
 	// 持久写入恢复契约：超时/重连后用同一 operation_id 查询，不重放。
-	status, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.interaction.status", Arguments: map[string]any{"operation_id": operationID}})
+	status, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_interaction_status", Arguments: map[string]any{"operation_id": operationID}})
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
@@ -292,7 +292,7 @@ func TestSDKRuntimeConcurrentToolCalls(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax.search", Arguments: map[string]any{"query": "并发"}})
+			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "pinax_search", Arguments: map[string]any{"query": "并发"}})
 			if err != nil {
 				failures <- err
 				return
@@ -313,7 +313,7 @@ func TestSDKRuntimeCancelledRequestReturnsError(t *testing.T) {
 	session, _ := startRuntime(t, mcpserver.ServerOptions{})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax.search", Arguments: map[string]any{"query": "x"}}); err == nil {
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax_search", Arguments: map[string]any{"query": "x"}}); err == nil {
 		t.Fatalf("cancelled call unexpectedly succeeded")
 	}
 }
@@ -344,7 +344,7 @@ func TestSDKRuntimeStdioServeFraming(t *testing.T) {
 	}
 	defer func() { _ = session.Close() }()
 
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax.search", Arguments: map[string]any{"query": "stdio"}})
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "pinax_search", Arguments: map[string]any{"query": "stdio"}})
 	if err != nil {
 		t.Fatalf("call over stdio: %v", err)
 	}
@@ -406,7 +406,7 @@ func TestSDKRuntimeInputIntakeToolsWired(t *testing.T) {
 		t.Fatalf("list tools: %v", err)
 	}
 	names := toolNames(tools.Tools)
-	for _, want := range []string{"pinax.input.prepare", "pinax.input.status", "pinax.input.renew", "pinax.input.abort", "pinax.input.preview", "pinax.input.apply"} {
+	for _, want := range []string{"pinax_input_prepare", "pinax_input_status", "pinax_input_renew", "pinax_input_abort", "pinax_input_preview", "pinax_input_apply"} {
 		if !names[want] {
 			t.Fatalf("missing input tool %s", want)
 		}
@@ -423,7 +423,7 @@ func TestSDKRuntimeInputIntakeToolsWired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read input capabilities: %v", err)
 	}
-	if len(caps.Contents) == 0 || !strings.Contains(caps.Contents[0].Text, "pinax.input.prepare") {
+	if len(caps.Contents) == 0 || !strings.Contains(caps.Contents[0].Text, "pinax_input_prepare") {
 		t.Fatalf("input capabilities content = %#v", caps.Contents)
 	}
 }

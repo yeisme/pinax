@@ -17,7 +17,7 @@ pinax mcp serve --vault ./my-notes --collaboration
 pinax mcp serve --vault ./my-notes --collaboration --allow-note-body --allow-note-write
 ```
 
-写入权限要求同时启用正文读取，以支持真实审阅。服务端 flags 才是权限来源，工具参数不能打开权限。新增开关不改变旧 `pinax.note.read` 的 bounded 行为。撤销开关不删除已经保存的笔记、快照或操作账本。
+写入权限要求同时启用正文读取，以支持真实审阅。服务端 flags 才是权限来源，工具参数不能打开权限。新增开关不改变旧 `pinax_note_read` 的 bounded 行为。撤销开关不删除已经保存的笔记、快照或操作账本。
 
 Codex 可注册本机服务器（将 vault 替换为 host 上的真实绝对路径）：
 
@@ -33,12 +33,12 @@ codex mcp add pinax -- pinax mcp serve --vault /path/to/my-notes --collaboration
 
 | 工具 | 行为 |
 | --- | --- |
-| `pinax.interaction.search` | 摘要检索；query、offset、limit。单页最多 20 条，总浏览窗口 1000 条，结果明确报告截断。 |
-| `pinax.interaction.read` | 默认 card；`display=body` 要求 owner 正文许可及指定 `intent=read|summarize|edit`。 |
-| `pinax.interaction.preview` | 接受 change，返回 before/after、规范化 change、operation_id 和 preview_digest，不写正式笔记或操作账本。 |
-| `pinax.interaction.apply` | 保存原样 change 与 preview_digest；authorization 为调用方声明，不是验证过的人工证明。 |
-| `pinax.interaction.status` | 通过原 operation_id 查询持久结果；即使写入关闭，仍可查询已有操作。 |
-| `pinax.interaction.version` | 通过 operation_id 读取对应保存前快照中的笔记；需要正文许可，不接受任意文件路径。 |
+| `pinax_interaction_search` | 摘要检索；query、offset、limit。单页最多 20 条，总浏览窗口 1000 条，结果明确报告截断。 |
+| `pinax_interaction_read` | 默认 card；`display=body` 要求 owner 正文许可及指定 `intent=read|summarize|edit`。 |
+| `pinax_interaction_preview` | 接受 change，返回 before/after、规范化 change、operation_id 和 preview_digest，不写正式笔记或操作账本。 |
+| `pinax_interaction_apply` | 保存原样 change 与 preview_digest；authorization 为调用方声明，不是验证过的人工证明。 |
+| `pinax_interaction_status` | 通过原 operation_id 查询持久结果；即使写入关闭，仍可查询已有操作。 |
+| `pinax_interaction_version` | 通过 operation_id 读取对应保存前快照中的笔记；需要正文许可，不接受任意文件路径。 |
 
 change 支持 `create|append|replace|tags|archive`。create 默认进入统一 intake 目录 `index`，允许明确指定 dir；target_path 由 preview 规范化并绑定，不能悄悄改变保存位置。已有笔记操作绑定 canonical note_ref 和 expected_revision；tags 使用 add/remove/set。预览和 apply 必须保留返回的完整 change，不自行重组。
 
@@ -63,7 +63,7 @@ Markdown 路径返回相同语义结果，正文放入安全长度的 fenced tex
 - `pinax://interaction/note/{note_ref}`：Markdown card，参数按单个 URI path segment 编码；不通过资源绕过正文授权。
 - `pinax://interaction/operation/{operation_id}`：已确认回执的 Markdown；未确认状态用 status 工具读取结构化恢复信息。
 
-输入复用已有 `pinax.input.*` 与 `pinax://input/capabilities`。需要在 owner 显式配置受限 HTTP 输入服务；仅开启 collaboration 不会虚构上传能力。上传完成只表示 staged，之后仍需 preview/apply，不能把客户端路径当作服务端已有文件。参见 [MCP 输入](../mcp-input-intake.md)。
+输入复用已有 `pinax_input_*` 与 `pinax://input/capabilities`。需要在 owner 显式配置受限 HTTP 输入服务；仅开启 collaboration 不会虚构上传能力。上传完成只表示 staged，之后仍需 preview/apply，不能把客户端路径当作服务端已有文件。参见 [MCP 输入](../mcp-input-intake.md)。
 
 ## 冲突与恢复
 

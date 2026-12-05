@@ -20,14 +20,14 @@ func TestAgentMemoryMCPToolsAreListedAndReadonly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	for _, name := range []string{"pinax.agent.context", "pinax.agent.memory_recall", "pinax.agent.handoff_read"} {
+	for _, name := range []string{"pinax_agent_context", "pinax_agent_memory_recall", "pinax_agent_handoff_read"} {
 		if _, ok := toolByName(tools.Tools, name); !ok {
 			t.Fatalf("missing %s in tools list: %#v", name, tools.Tools)
 		}
 	}
 
 	// Existing brain tools must still be present (compatibility)
-	for _, name := range []string{"pinax.brain.context", "pinax.brain.answer"} {
+	for _, name := range []string{"pinax_brain_context", "pinax_brain_answer"} {
 		if _, ok := toolByName(tools.Tools, name); !ok {
 			t.Fatalf("existing brain tool %s must be preserved", name)
 		}
@@ -47,7 +47,7 @@ func TestAgentMemoryMCPContextToolReturnsBoundedPack(t *testing.T) {
 		ID:     41,
 		Method: "tools/call",
 		Params: map[string]any{
-			"name":      "pinax.agent.context",
+			"name":      "pinax_agent_context",
 			"arguments": map[string]any{"workspace": "default"},
 		},
 	})
@@ -76,7 +76,7 @@ func TestAgentMemoryMCPRecallToolReturnsBoundedResults(t *testing.T) {
 		ID:     42,
 		Method: "tools/call",
 		Params: map[string]any{
-			"name":      "pinax.agent.memory_recall",
+			"name":      "pinax_agent_memory_recall",
 			"arguments": map[string]any{"workspace": "default"},
 		},
 	})
@@ -106,7 +106,7 @@ func TestAgentMemoryMCPWriteToolNotPresentByDefault(t *testing.T) {
 		t.Fatalf("tools/list: %v", err)
 	}
 	// Proposal/feedback write tools must NOT appear by default (capability disabled)
-	for _, name := range []string{"pinax.agent.memory_propose", "pinax.agent.feedback_add"} {
+	for _, name := range []string{"pinax_agent_memory_propose", "pinax_agent_feedback_add"} {
 		if _, ok := toolByName(tools.Tools, name); ok {
 			t.Fatalf("write tool %s should not be listed by default", name)
 		}

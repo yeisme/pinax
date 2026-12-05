@@ -33,7 +33,7 @@ func inputTools() []Tool {
 			props["confirm"] = map[string]any{"type": "boolean", "enum": []any{true}}
 			required = append(required, "preview_digest", "confirm")
 		}
-		result = append(result, Tool{Name: "pinax.input." + op, Description: "Explicitly enabled file input. Upload returns a staged reference; preview and confirm separately before importing a note or attaching a file.", Readonly: op == "status", InputSchema: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}})
+		result = append(result, Tool{Name: "pinax_input_" + op, Description: "Explicitly enabled file input. Upload returns a staged reference; preview and confirm separately before importing a note or attaching a file.", Readonly: op == "status", InputSchema: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}})
 	}
 	return append(result, inputAttachmentTools()...)
 }
@@ -43,7 +43,7 @@ func (s *Server) inputResource(req Request) Response {
 		caps = map[string]any{"schema_version": intake.Schema, "owner": "pinax", "enabled": false, "reason": "input_not_configured"}
 	} else {
 		caps = s.input.Capabilities()
-		caps["actions"] = map[string]string{"prepare": "pinax.input.prepare", "status": "pinax.input.status", "renew": "pinax.input.renew", "abort": "pinax.input.abort", "preview": "pinax.input.preview", "apply": "pinax.input.apply"}
+		caps["actions"] = map[string]string{"prepare": "pinax_input_prepare", "status": "pinax_input_status", "renew": "pinax_input_renew", "abort": "pinax_input_abort", "preview": "pinax_input_preview", "apply": "pinax_input_apply"}
 		caps["tool_schemas"] = inputTools()
 	}
 	raw, _ := json.Marshal(caps)
@@ -87,8 +87,8 @@ func (s *Server) inputCall(ctx context.Context, req Request) (Response, error) {
 	var value any
 	var access intake.Access
 	var err error
-	switch strings.TrimPrefix(name, "pinax.input.") {
-	case "attachment.preview", "attachment.apply", "attachment.status", "attachment.reconcile":
+	switch strings.TrimPrefix(name, "pinax_input_") {
+	case "attachment_preview", "attachment_apply", "attachment_status", "attachment_reconcile":
 		value, err = s.inputAttachmentCall(ctx, name, raw, who)
 	case "prepare":
 		access, err = s.input.Prepare(ctx, who, intake.Prepare{Purpose: input.Purpose, IdempotencyKey: input.Key, File: input.File})
@@ -104,7 +104,7 @@ func (s *Server) inputCall(ctx context.Context, req Request) (Response, error) {
 		if input.Conflict == "" {
 			input.Conflict = "skip"
 		}
-		value, err = s.input.Preview(ctx, who, input.ID, input.Conflict, input.Note, strings.HasSuffix(name, ".apply") && input.Confirm, input.Digest)
+		value, err = s.input.Preview(ctx, who, input.ID, input.Conflict, input.Note, name == "pinax_input_apply" && input.Confirm, input.Digest)
 	}
 	if err != nil {
 		return resp, newMCPError(-32000, "input_rejected", "Input rejected; query the original request, check its metadata or renew through MCP")
