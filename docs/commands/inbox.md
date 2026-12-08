@@ -11,9 +11,9 @@
 | `pinax inbox review [--limit 5] [--after <ref>]` | Preview inbox and unclassified index notes with bounded related-note hints. | Does not write. |
 | `pinax inbox judgment [--note <ref>] [--limit 5] [--dry-run] [--attempt <id>]` | Experimental advisory links/duplicates through the judgment switch; default off. | Does not write the vault (a real run calls an explicitly configured external provider). |
 | `pinax inbox triage <note>` | Organize an inbox note into a project, folder, kind, and status. | Writes note metadata/path. |
-| `pinax inbox describe <note>` | View inbox note content. | Does not write. |
+| `pinax inbox describe <note>` | Read the bounded inbox card. | Does not write. |
 | `pinax inbox promote <note> --to <draft\|active>` | Promote an inbox note to draft or active. | Writes note metadata, optionally moves path. |
-| `pinax inbox discard <note> --yes` | Discard an inbox note (sets status=discarded, does not delete the file). | Writes note metadata. |
+| `pinax inbox discard <note> --yes` | Move an inbox note to the recoverable trash. | Moves the Markdown file and records a tombstone. |
 | `pinax inbox index preview` | Preview the inbox index page (using the index.inbox template). | Does not write. |
 | `pinax inbox index create` | Create the inbox index page (kind: index, status: system). | Writes the system index page. |
 | `pinax inbox index refresh` | Refresh the managed block of the inbox index page. | Writes the system index page. |
@@ -80,6 +80,8 @@ Inbox notes can be promoted to the following statuses:
 - `inbox promote --dry-run`: only previews the status transition plan and does not modify files.
 - `inbox discard --yes`: explicit confirmation is required before discarding.
 - Remote API write operations are constrained by `--allow-write` and `yes=true`.
+
+Use `inbox triage <note> --status discarded --dry-run` to preview the trash path. Use `--yes` to apply it. `pinax trash restore <note_id>` restores the original path and status.
 
 ## Relationship with organize
 

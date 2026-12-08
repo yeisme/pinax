@@ -27,6 +27,8 @@ func TestProjectBoardShowBuildsColumnsWarningsAndCards(t *testing.T) {
 	writeBoardNote(t, root, "blocked.md", "note_blocked", "阻塞项", "research", "blocked", "", "等待接口确认。")
 	writeBoardNote(t, root, "done.md", "note_done", "完成项", "research", "done", "done", "已经完成。")
 	writeBoardNote(t, root, "legacy.md", "note_legacy", "未知列", "research", "active", "later", "未知列应该警告。")
+	writeBoardNote(t, root, "discarded.md", "note_discarded", "Discarded", "research", "discarded", "", "- [ ] obsolete")
+	writeBoardNote(t, root, "discarded-next.md", "note_discarded_next", "Discarded next", "research", "discarded", "next", "obsolete")
 	writeBoardNote(t, root, "other.md", "note_other", "其它项目", "personal", "active", "next", "不属于 research。")
 
 	projection, err := svc.ProjectBoardShow(ctx, ProjectBoardRequest{VaultPath: root, Project: "research", NoteDisplay: string(domain.NoteDisplayCard)})

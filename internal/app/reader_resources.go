@@ -468,15 +468,19 @@ func (s *Service) ReaderLinks(_ context.Context, req ReaderLinksRequest) (domain
 // counts, no shape hints about invisible objects.
 func readerRelationEdges(notes []domain.Note, source domain.Note, direction string) ([]ReaderLinkItem, string) {
 	outgoing, incoming := BuildEnhancedLinkGraph(notes)
-	byID := make(map[string]domain.Note, len(notes))
-	for _, note := range notes {
-		byID[note.ID] = note
-	}
 	var edges []domain.NoteLink
 	if direction == "backlinks" {
 		edges = incoming[source.Path]
 	} else {
 		edges = outgoing[source.Path]
+	}
+	return projectReaderRelationEdges(notes, edges, direction)
+}
+
+func projectReaderRelationEdges(notes []domain.Note, edges []domain.NoteLink, direction string) ([]ReaderLinkItem, string) {
+	byID := make(map[string]domain.Note, len(notes))
+	for _, note := range notes {
+		byID[note.ID] = note
 	}
 	items := make([]ReaderLinkItem, 0, len(edges))
 	watermarkInput := make([]string, 0, len(edges))

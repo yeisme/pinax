@@ -31,8 +31,11 @@ import (
 )
 
 type Deps struct {
-	Service *app.Service
-	Version string
+	Service        *app.Service
+	ServiceFactory func() *app.Service
+	Version        string
+	Commit         string
+	BuiltAt        string
 }
 
 const (
@@ -71,26 +74,175 @@ const pinaxHelpTemplate = `{{with (or .Long .Short)}}Summary
 
 {{end}}{{if .HasSubCommands}}Use "{{.CommandPath}} [command] --help" for more information about a command.
 {{if eq .CommandPath "pinax"}}Run "pinax commands" to see the complete command catalog.
-{{end}}
-{{end}}`
+{{end}}{{end}}
+Docs: pinax docs quickstart | pinax docs search <keyword>
+`
 
 func NewRootCommand(version string) *cobra.Command {
 	return NewRootCommandWithDeps(Deps{Version: version})
 }
 
-func init() {
-	cobra.EnableCommandSorting = false
-}
+var enableCommandSortingOnce sync.Once
 
 func NewRootCommandWithDeps(deps Deps) *cobra.Command {
-	svc := deps.Service
-	if svc == nil {
-		svc = app.NewService()
+	return buildRootCommand(deps, nil, false)
+}
+
+// NewRootCommandForArgs constructs only the root help stubs or the targeted
+// top-level command subtree when args identifies a single command, falling
+// back to the full tree for catalog, completion, or ambiguous invocations.
+func NewRootCommandForArgs(deps Deps, args []string) *cobra.Command {
+	if isRootHelpOnlyArgs(args) {
+		return buildRootCommand(deps, nil, true)
 	}
-	version := deps.Version
-	if version == "" {
-		version = "dev"
+	if target := firstCommandToken(args); target != "" && !isFullTreeCommand(target) {
+		if builder, ok := topLevelCommandBuilders()[target]; ok {
+			return buildRootCommand(deps, builder, false)
+		}
 	}
+	return buildRootCommand(deps, nil, false)
+}
+
+func isRootHelpOnlyArgs(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	return len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "--version" || args[0] == "-v")
+}
+
+func isFullTreeCommand(name string) bool {
+	switch name {
+	case "commands", "help", "completion", "__complete", "__completeNoDesc", "api":
+		return true
+	default:
+		return false
+	}
+}
+
+func firstCommandToken(args []string) string {
+	valueFlags := map[string]bool{
+		"--vault": true, "--api-url": true, "--connection-mode": true,
+		"--api-token": true, "--api-token-file": true, "--color": true,
+		"--output-style": true, "--theme": true, "--width": true,
+		"--markdown-style": true,
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && valueFlags[arg] {
+				i++
+			}
+			continue
+		}
+		return arg
+	}
+	return ""
+}
+
+type commandBuilder func(*cobra.Command, commandBuildContext)
+
+func topLevelCommandBuilders() map[string]commandBuilder {
+	return map[string]commandBuilder{
+		"config":     addConfigCommands,
+		"connection": addConnectionCommands,
+		"operation":  addOperationCommands,
+		"version":    addVersionCommands,
+		"backup":     addBackupCommands,
+		"asset":      addAssetCommands,
+		"prompt":     addPromptCommands,
+		"collection": addCollectionCommands,
+		"graph":      addGraphCommands,
+		"publish":    addPublishCommands,
+		"share":      addShareCommands,
+		"plugin":     addPluginCommands,
+		"vault":      addVaultCommands,
+		"init":       addVaultCommands,
+		"stats":      addVaultCommands,
+		"doctor":     addVaultCommands,
+		"dashboard":  addVaultCommands,
+		"validate":   addVaultCommands,
+		"record":     addRecordCommands,
+		"activity":   addActivityCommands,
+		"monitor":    addMonitorCommands,
+		"journal":    addJournalCommands,
+		"daily":      addJournalCommands,
+		"weekly":     addJournalCommands,
+		"monthly":    addJournalCommands,
+		"inbox":      addInboxCommands,
+		"draft":      addDraftCommands,
+		"tag":        addDimensionRootCommands,
+		"kind":       addDimensionRootCommands,
+		"group":      addDimensionRootCommands,
+		"view":       addViewCommands,
+		"folder":     addFolderCommands,
+		"note":       addNoteCommands,
+		"search":     addSearchCommand,
+		"browse":     addBrowseCommand,
+		"memory":     addMemoryCommands,
+		"brain":      addBrainCommands,
+		"agent":      addAgentCommands,
+		"continue":   addContinueCommands,
+		"review":     addReviewCommands,
+		"query":      addQueryCommands,
+		"dataview":   addDataviewCommands,
+		"database":   addDatabaseCommands,
+		"import":     addImportExportCommands,
+		"export":     addImportExportCommands,
+		"knowledge":  addKnowledgeCommands,
+		"project":    addProjectCommands,
+		"trash":      addTrashCommands,
+		"task":       addTaskCommands,
+		"storage":    addStorageCommands,
+		"schema":     addAPICommands,
+		"profile":    addProfileCommands,
+		"template":   addTemplateCommands,
+		"index":      addIndexCommands,
+		"briefing":   addBriefingCommands,
+		"capsa":      addCapsaCommands,
+		"sync":       addSyncCommands,
+		"metadata":   addMetadataRepairOrganizeCommands,
+		"repair":     addMetadataRepairOrganizeCommands,
+		"organize":   addMetadataRepairOrganizeCommands,
+		"pipeline":   addPipelineCommands,
+		"proof":      addProofCommands,
+		"plan":       addPlanningCommands,
+		"backend":    addBackendCommands,
+		"mcp":        addMCPCommands,
+		"docs":       addDocsCommands,
+		"update":     addUpdateCommands,
+	}
+}
+
+func addRootHelpStubs(cmd *cobra.Command) {
+	stubs := [][2]string{
+		{"backup", "Protect the local vault with versioned backups"},
+		{"vault", "Manage vault-level commands"},
+		{"init", "Initialize a local Pinax Markdown vault"},
+		{"journal", "Manage daily/weekly/monthly journals"},
+		{"inbox", "Manage inbox capture and triage workflows"},
+		{"note", "Manage local Markdown notes"},
+		{"search", "Search local notes"},
+		{"project", "Manage projects in the vault"},
+		{"docs", "Browse and search built-in offline Pinax documentation"},
+		{"commands", "List the complete command catalog"},
+	}
+	noopRun := func(*cobra.Command, []string) error { return nil }
+	for _, s := range stubs {
+		cmd.AddCommand(&cobra.Command{Use: s[0], Short: s[1], RunE: noopRun})
+	}
+}
+
+func newMinimalCommandBuildContext() commandBuildContext {
+	return newCommandBuildContext(nil, "dev")
+}
+
+func newCommandBuildContext(svc *app.Service, version string) commandBuildContext {
 	var jsonMode bool
 	var agentMode bool
 	var eventsMode bool
@@ -233,10 +385,38 @@ func NewRootCommandWithDeps(deps Deps) *cobra.Command {
 	var feishuText string
 	var deliveryDryRun bool
 
-	ctx := commandBuildContext{svc: svc, version: version, jsonMode: &jsonMode, agentMode: &agentMode, eventsMode: &eventsMode, explainMode: &explainMode, vaultPath: &vaultPath, apiURL: &apiURL, connectionMode: &connectionMode, apiToken: &apiToken, apiTokenFile: &apiTokenFile, colorMode: &colorMode, outputStyle: &outputStyle, themeName: &themeName, renderWidth: &renderWidth, markdownStyle: &markdownStyle, configResult: &configResult, renderOptions: &renderOptions, yes: &yes, snapshotMessage: &snapshotMessage, title: &title, projectName: &projectName, projectDescription: &projectDescription, projectNotesPrefix: &projectNotesPrefix, storageRoot: &storageRoot, s3Bucket: &s3Bucket, s3Region: &s3Region, s3Prefix: &s3Prefix, s3Endpoint: &s3Endpoint, s3Profile: &s3Profile, s3AddressingStyle: &s3AddressingStyle, noteProject: &noteProject, noteGroup: &noteGroup, noteFolder: &noteFolder, noteKind: &noteKind, noteTags: &noteTags, noteTemplate: &noteTemplate, noteBody: &noteBody, noteFrom: &noteFrom, noteDir: &noteDir, noteSlug: &noteSlug, noteStatus: &noteStatus, noteUseStdin: &noteUseStdin, noteDryRun: &noteDryRun, noteOpen: &noteOpen, noteView: &noteView, noteDisplay: &noteDisplay, noteRefreshRendered: &noteRefreshRendered, noteSnapshot: &noteSnapshot, noteRuns: &noteRuns, noteListTag: &noteListTag, noteListProject: &noteListProject, noteListStatus: &noteListStatus, noteListSort: &noteListSort, noteListPathPrefix: &noteListPathPrefix, noteListProperties: &noteListProperties, noteVerifyActor: &noteVerifyActor, noteVerifyNote: &noteVerifyNote, metadataTrustFields: &metadataTrustFields, metadataTrustStaleAfter: &metadataTrustStaleAfter, searchTrust: &searchTrust, searchStale: &searchStale, searchFacets: &searchFacets, noteStrictProperties: &noteStrictProperties, noteListCreatedAfter: &noteListCreatedAfter, noteListUpdatedBefore: &noteListUpdatedBefore, noteRecent: &noteRecent, noteLimit: &noteLimit, noteEditor: &noteEditor, noteHard: &noteHard, journalDate: &journalDate, journalPrev: &journalPrev, journalNext: &journalNext, templateSourcePath: &templateSourcePath, templateBody: &templateBody, templateUseStdin: &templateUseStdin, templateOverwrite: &templateOverwrite, templateEngine: &templateEngine, templateSaveRun: &templateSaveRun, templateRun: &templateRun, templateRuns: &templateRuns, renderKeep: &renderKeep, renderDryRun: &renderDryRun, templateVars: &templateVars, queryLazyIndex: &queryLazyIndex, queryCursor: &queryCursor, databaseViewQuery: &databaseViewQuery, databaseViewColumns: &databaseViewColumns, databaseViewLanguage: &databaseViewLanguage, databaseViewDisplay: &databaseViewDisplay, databaseViewGroupBy: &databaseViewGroupBy, databaseViewCalendar: &databaseViewCalendar, databaseViewBoardColumn: &databaseViewBoardColumn, databaseSchemaType: &databaseSchemaType, databaseSchemaValues: &databaseSchemaValues, syncTarget: &syncTarget, syncDryRun: &syncDryRun, syncBaseRevision: &syncBaseRevision, syncRemoteRevision: &syncRemoteRevision, syncPreview: &syncPreview, syncLimit: &syncLimit, syncLimitSet: &syncLimitSet, syncContentDiff: &syncContentDiff, syncProgress: &syncProgress, cloudEndpoint: &cloudEndpoint, cloudWorkspace: &cloudWorkspace, cloudDevice: &cloudDevice, cloudSecretRef: &cloudSecretRef, cloudEncryptionSecretRef: &cloudEncryptionSecretRef, staleAfter: &staleAfter, repairSave: &repairSave, repairPlanID: &repairPlanID, organizeSave: &organizeSave, searchLinkTarget: &searchLinkTarget, searchHasAttachment: &searchHasAttachment, searchCreatedAfter: &searchCreatedAfter, searchUpdatedAfter: &searchUpdatedAfter, searchAllowStale: &searchAllowStale, searchEngine: &searchEngine, searchLazyIndex: &searchLazyIndex, searchAt: &searchAt, searchChangedSince: &searchChangedSince, searchRevision: &searchRevision, searchIncludeDirty: &searchIncludeDirty, importConflict: &importConflict, importDryRun: &importDryRun, dashboardPort: &dashboardPort, backendName: &backendName, backendRoot: &backendRoot, backendRemote: &backendRemote, planFromPeriod: &planFromPeriod, planTaskReview: &planTaskReview, planDryRun: &planDryRun, planSave: &planSave, briefingTopic: &briefingTopic, briefingSource: &briefingSource, briefingLimit: &briefingLimit, briefingDryRun: &briefingDryRun, feishuWebhook: &feishuWebhook, feishuSecretRef: &feishuSecretRef, feishuTitle: &feishuTitle, feishuText: &feishuText, deliveryDryRun: &deliveryDryRun}
+	return commandBuildContext{svc: svc, version: version, jsonMode: &jsonMode, agentMode: &agentMode, eventsMode: &eventsMode, explainMode: &explainMode, vaultPath: &vaultPath, apiURL: &apiURL, connectionMode: &connectionMode, apiToken: &apiToken, apiTokenFile: &apiTokenFile, colorMode: &colorMode, outputStyle: &outputStyle, themeName: &themeName, renderWidth: &renderWidth, markdownStyle: &markdownStyle, configResult: &configResult, renderOptions: &renderOptions, yes: &yes, snapshotMessage: &snapshotMessage, title: &title, projectName: &projectName, projectDescription: &projectDescription, projectNotesPrefix: &projectNotesPrefix, storageRoot: &storageRoot, s3Bucket: &s3Bucket, s3Region: &s3Region, s3Prefix: &s3Prefix, s3Endpoint: &s3Endpoint, s3Profile: &s3Profile, s3AddressingStyle: &s3AddressingStyle, noteProject: &noteProject, noteGroup: &noteGroup, noteFolder: &noteFolder, noteKind: &noteKind, noteTags: &noteTags, noteTemplate: &noteTemplate, noteBody: &noteBody, noteFrom: &noteFrom, noteDir: &noteDir, noteSlug: &noteSlug, noteStatus: &noteStatus, noteUseStdin: &noteUseStdin, noteDryRun: &noteDryRun, noteOpen: &noteOpen, noteView: &noteView, noteDisplay: &noteDisplay, noteRefreshRendered: &noteRefreshRendered, noteSnapshot: &noteSnapshot, noteRuns: &noteRuns, noteListTag: &noteListTag, noteListProject: &noteListProject, noteListStatus: &noteListStatus, noteListSort: &noteListSort, noteListPathPrefix: &noteListPathPrefix, noteListProperties: &noteListProperties, noteVerifyActor: &noteVerifyActor, noteVerifyNote: &noteVerifyNote, metadataTrustFields: &metadataTrustFields, metadataTrustStaleAfter: &metadataTrustStaleAfter, searchTrust: &searchTrust, searchStale: &searchStale, searchFacets: &searchFacets, noteStrictProperties: &noteStrictProperties, noteListCreatedAfter: &noteListCreatedAfter, noteListUpdatedBefore: &noteListUpdatedBefore, noteRecent: &noteRecent, noteLimit: &noteLimit, noteEditor: &noteEditor, noteHard: &noteHard, journalDate: &journalDate, journalPrev: &journalPrev, journalNext: &journalNext, templateSourcePath: &templateSourcePath, templateBody: &templateBody, templateUseStdin: &templateUseStdin, templateOverwrite: &templateOverwrite, templateEngine: &templateEngine, templateSaveRun: &templateSaveRun, templateRun: &templateRun, templateRuns: &templateRuns, renderKeep: &renderKeep, renderDryRun: &renderDryRun, templateVars: &templateVars, queryLazyIndex: &queryLazyIndex, queryCursor: &queryCursor, databaseViewQuery: &databaseViewQuery, databaseViewColumns: &databaseViewColumns, databaseViewLanguage: &databaseViewLanguage, databaseViewDisplay: &databaseViewDisplay, databaseViewGroupBy: &databaseViewGroupBy, databaseViewCalendar: &databaseViewCalendar, databaseViewBoardColumn: &databaseViewBoardColumn, databaseSchemaType: &databaseSchemaType, databaseSchemaValues: &databaseSchemaValues, syncTarget: &syncTarget, syncDryRun: &syncDryRun, syncBaseRevision: &syncBaseRevision, syncRemoteRevision: &syncRemoteRevision, syncPreview: &syncPreview, syncLimit: &syncLimit, syncLimitSet: &syncLimitSet, syncContentDiff: &syncContentDiff, syncProgress: &syncProgress, cloudEndpoint: &cloudEndpoint, cloudWorkspace: &cloudWorkspace, cloudDevice: &cloudDevice, cloudSecretRef: &cloudSecretRef, cloudEncryptionSecretRef: &cloudEncryptionSecretRef, staleAfter: &staleAfter, repairSave: &repairSave, repairPlanID: &repairPlanID, organizeSave: &organizeSave, searchLinkTarget: &searchLinkTarget, searchHasAttachment: &searchHasAttachment, searchCreatedAfter: &searchCreatedAfter, searchUpdatedAfter: &searchUpdatedAfter, searchAllowStale: &searchAllowStale, searchEngine: &searchEngine, searchLazyIndex: &searchLazyIndex, searchAt: &searchAt, searchChangedSince: &searchChangedSince, searchRevision: &searchRevision, searchIncludeDirty: &searchIncludeDirty, importConflict: &importConflict, importDryRun: &importDryRun, dashboardPort: &dashboardPort, backendName: &backendName, backendRoot: &backendRoot, backendRemote: &backendRemote, planFromPeriod: &planFromPeriod, planTaskReview: &planTaskReview, planDryRun: &planDryRun, planSave: &planSave, briefingTopic: &briefingTopic, briefingSource: &briefingSource, briefingLimit: &briefingLimit, briefingDryRun: &briefingDryRun, feishuWebhook: &feishuWebhook, feishuSecretRef: &feishuSecretRef, feishuTitle: &feishuTitle, feishuText: &feishuText, deliveryDryRun: &deliveryDryRun}
+}
+
+func buildRootCommand(deps Deps, singleBuilder commandBuilder, helpOnly bool) *cobra.Command {
+	enableCommandSortingOnce.Do(func() {
+		cobra.EnableCommandSorting = false
+	})
+	svc := deps.Service
+	if !helpOnly && svc == nil {
+		if deps.ServiceFactory != nil {
+			svc = deps.ServiceFactory()
+		} else {
+			svc = app.NewService()
+		}
+	}
+	version := deps.Version
+	if version == "" {
+		version = "dev"
+	}
+	ctx := newCommandBuildContext(svc, version)
+	ctx.commit = deps.Commit
+	if ctx.commit == "" {
+		ctx.commit = "unknown"
+	}
+	ctx.builtAt = deps.BuiltAt
+	if ctx.builtAt == "" {
+		ctx.builtAt = "unknown"
+	}
 
 	cmd := &cobra.Command{
 		Use:           "pinax",
+		Version:       version,
 		Short:         "Personal local knowledge CLI for Markdown",
 		Long:          "Pinax helps one person capture, find, organize, and protect a local Markdown knowledge base. Run pinax commands when you need optional advanced integrations.",
 		SilenceErrors: true,
@@ -249,8 +429,16 @@ func NewRootCommandWithDeps(deps Deps) *cobra.Command {
 			if cmd.Name() == "help" || cmd.CommandPath() == "pinax completion" {
 				return nil
 			}
-			if err := validateOutputMode(cmd, jsonMode, agentMode, eventsMode, explainMode); err != nil {
+			if err := validateOutputMode(cmd, *ctx.jsonMode, *ctx.agentMode, *ctx.eventsMode, *ctx.explainMode); err != nil {
 				return err
+			}
+			if shouldSkipConfigLoad(cmd) {
+				*ctx.renderOptions = output.RenderOptions{
+					Style:      "table",
+					ColorMode:  "auto",
+					IsTerminal: isTerminalIO(cmd),
+				}
+				return nil
 			}
 			return loadCommandConfig(cmd, &ctx)
 		},
@@ -259,21 +447,21 @@ func NewRootCommandWithDeps(deps Deps) *cobra.Command {
 		},
 	}
 	cmd.CompletionOptions.HiddenDefaultCmd = true
-	cmd.PersistentFlags().BoolVar(&jsonMode, "json", false, "Emit a JSON envelope")
-	cmd.PersistentFlags().BoolVar(&agentMode, "agent", false, "Emit agent key=value output")
-	cmd.PersistentFlags().BoolVar(&eventsMode, "events", false, "Emit an NDJSON event stream")
-	cmd.PersistentFlags().BoolVar(&explainMode, "explain", false, "Emit an English reviewable explanation")
-	cmd.PersistentFlags().StringVar(&vaultPath, "vault", ".", "Pinax vault path")
+	cmd.PersistentFlags().BoolVar(ctx.jsonMode, "json", false, "Emit a JSON envelope")
+	cmd.PersistentFlags().BoolVar(ctx.agentMode, "agent", false, "Emit agent key=value output")
+	cmd.PersistentFlags().BoolVar(ctx.eventsMode, "events", false, "Emit an NDJSON event stream")
+	cmd.PersistentFlags().BoolVar(ctx.explainMode, "explain", false, "Emit an English reviewable explanation")
+	cmd.PersistentFlags().StringVar(ctx.vaultPath, "vault", ".", "Pinax vault path")
 	_ = cmd.RegisterFlagCompletionFunc("vault", vaultFlagCompletion)
-	cmd.PersistentFlags().StringVar(&apiURL, "api-url", "", "Remote Pinax API URL; also PINAX_API_URL")
-	cmd.PersistentFlags().StringVar(&connectionMode, "connection-mode", "", "Connection owner mode: local-vault, remote-service, or self-hosted-service")
-	cmd.PersistentFlags().StringVar(&apiToken, "api-token", "", "Remote Pinax API bearer token; prefer PINAX_API_TOKEN or --api-token-file")
-	cmd.PersistentFlags().StringVar(&apiTokenFile, "api-token-file", "", "Read remote Pinax API bearer token from a file")
-	cmd.PersistentFlags().StringVar(&colorMode, "color", "", "Human output color mode: auto, always, or never")
-	cmd.PersistentFlags().StringVar(&outputStyle, "output-style", "", "Human output layout: table or compact")
-	cmd.PersistentFlags().StringVar(&themeName, "theme", "", "Human output theme: pinax, mono, high-contrast, or custom")
-	cmd.PersistentFlags().IntVar(&renderWidth, "width", 0, "Human output width; 0 uses the configured default")
-	cmd.PersistentFlags().StringVar(&markdownStyle, "markdown-style", "", "Markdown render style: auto, ascii, dark, light, or notty")
+	cmd.PersistentFlags().StringVar(ctx.apiURL, "api-url", "", "Remote Pinax API URL; also PINAX_API_URL")
+	cmd.PersistentFlags().StringVar(ctx.connectionMode, "connection-mode", "", "Connection owner mode: local-vault, remote-service, or self-hosted-service")
+	cmd.PersistentFlags().StringVar(ctx.apiToken, "api-token", "", "Remote Pinax API bearer token; prefer PINAX_API_TOKEN or --api-token-file")
+	cmd.PersistentFlags().StringVar(ctx.apiTokenFile, "api-token-file", "", "Read remote Pinax API bearer token from a file")
+	cmd.PersistentFlags().StringVar(ctx.colorMode, "color", "", "Human output color mode: auto, always, or never")
+	cmd.PersistentFlags().StringVar(ctx.outputStyle, "output-style", "", "Human output layout: table or compact")
+	cmd.PersistentFlags().StringVar(ctx.themeName, "theme", "", "Human output theme: pinax, mono, high-contrast, or custom")
+	cmd.PersistentFlags().IntVar(ctx.renderWidth, "width", 0, "Human output width; 0 uses the configured default")
+	cmd.PersistentFlags().StringVar(ctx.markdownStyle, "markdown-style", "", "Markdown render style: auto, ascii, dark, light, or notty")
 	_ = cmd.RegisterFlagCompletionFunc("color", staticCompletion("color", "auto", "always", "never"))
 	_ = cmd.RegisterFlagCompletionFunc("output-style", staticCompletion("output-style", "table", "compact"))
 	_ = cmd.RegisterFlagCompletionFunc("theme", staticCompletion("theme", "pinax", "mono", "high-contrast", "custom"))
@@ -286,8 +474,26 @@ func NewRootCommandWithDeps(deps Deps) *cobra.Command {
 			// not private input) goes to stderr only.
 			return sessionPreRunError(cmd, "flag_error", "The command line arguments could not be parsed", cmd.CommandPath()+" --help", err)
 		}
-		return renderCommandError(cmd, selectedMode(jsonMode, agentMode, eventsMode, explainMode), "cli.flag", "flag_error", err.Error(), cmd.CommandPath()+" --help")
+		return renderCommandError(cmd, selectedMode(*ctx.jsonMode, *ctx.agentMode, *ctx.eventsMode, *ctx.explainMode), "cli.flag", "flag_error", err.Error(), cmd.CommandPath()+" --help")
 	})
+
+	if helpOnly {
+		addRootHelpStubs(cmd)
+		annotateRootHelpGroups(cmd)
+		annotateRootHelpVisibility(cmd)
+		applyHelpTemplate(cmd)
+		return cmd
+	}
+
+	if singleBuilder != nil {
+		singleBuilder(cmd, ctx)
+		registerResourceViews(cmd, ctx)
+		installRemoteMode(cmd, ctx)
+		annotateRootHelpGroups(cmd)
+		annotateRootHelpVisibility(cmd)
+		applyHelpTemplate(cmd)
+		return cmd
+	}
 
 	addConfigCommands(cmd, ctx)
 	addConnectionCommands(cmd, ctx)
@@ -358,6 +564,8 @@ func NewRootCommandWithDeps(deps Deps) *cobra.Command {
 	addBackendCommands(cmd, ctx)
 
 	addMCPCommands(cmd, ctx)
+	addDocsCommands(cmd, ctx)
+	addUpdateCommands(cmd, ctx)
 	addCommandsCommand(cmd, ctx)
 
 	cmd.InitDefaultCompletionCmd()
@@ -446,6 +654,8 @@ func annotateRootHelpGroups(cmd *cobra.Command) {
 		"asset":      "Configuration and maintenance",
 		"backup":     "Local safety",
 		"version":    "Configuration and maintenance",
+		"update":     "Configuration and maintenance",
+		"docs":       "Start here",
 		"commands":   "More commands",
 		"completion": "Configuration and maintenance",
 	}
@@ -459,6 +669,14 @@ func annotateRootHelpGroups(cmd *cobra.Command) {
 		}
 		child.Annotations[rootHelpGroupAnnotation] = group
 	}
+}
+
+func shouldSkipConfigLoad(cmd *cobra.Command) bool {
+	path := cmd.CommandPath()
+	return path == "pinax version" ||
+		path == "pinax docs" || strings.HasPrefix(path, "pinax docs ") ||
+		path == "pinax update" || strings.HasPrefix(path, "pinax update ") ||
+		path == "pinax mcp install" || path == "pinax mcp doctor" || path == "pinax mcp capabilities"
 }
 
 func annotateRootHelpVisibility(cmd *cobra.Command) {
@@ -859,6 +1077,13 @@ var errRemoteTokenConflict = errors.New("remote token source conflict")
 func runRemoteCommand(cmd *cobra.Command, args []string, ctx commandBuildContext) error {
 	if cmd.CommandPath() == "pinax note preview" && (cmd.Flags().Changed("view") || cmd.Flags().Changed("format") || cmd.Flags().Changed("display") || cmd.Flags().Changed("resolved-revision")) {
 		return renderCommandError(cmd, ctx.outputMode(), "note.preview.rendered", "remote_command_unsupported", "Experimental rendered trees require the owner-local CLI or MCP surface", "Run pinax note preview <object-id> --view rendered on the vault owner")
+	}
+	if cmd.CommandPath() == "pinax draft create" {
+		for _, name := range []string{"from", "stdin", "dir", "project", "var"} {
+			if cmd.Flags().Changed(name) {
+				return renderCommandError(cmd, ctx.outputMode(), "draft.create", "remote_command_unsupported", "Remote draft creation does not support --"+name, "Use the local vault for this option or pass --body for remote creation")
+			}
+		}
 	}
 	// Capture 的 stdin 属于客户端输入，必须在发请求前读取，不能被 RPC flag 映射静默忽略。
 	if cmd.CommandPath() == "pinax inbox capture" && boolFlag(cmd, "stdin") {

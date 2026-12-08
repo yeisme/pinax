@@ -9,6 +9,7 @@ import (
 
 	pinaxassets "github.com/yeisme/pinax/internal/assets"
 	"github.com/yeisme/pinax/internal/domain"
+	"github.com/yeisme/pinax/internal/markdownnote"
 	"github.com/yeisme/pinax/internal/notelinks"
 	"github.com/yeisme/pinax/internal/render"
 	pinaxversion "github.com/yeisme/pinax/internal/version"
@@ -23,18 +24,21 @@ import (
 
 // ReaderDocumentRequest serves one page of a note for human reading.
 type ReaderDocumentRequest struct {
-	VaultPath     string
-	Session       ReaderSessionInfo
-	ObjectID      string
-	Revision      string
-	Cursor        string
-	Anchor        string
-	OutlineCursor string
-	CursorSecret  []byte
+	NodeProfile       string
+	workspaceDocument bool
+	VaultPath         string
+	Session           ReaderSessionInfo
+	ObjectID          string
+	Revision          string
+	Cursor            string
+	Anchor            string
+	OutlineCursor     string
+	CursorSecret      []byte
 }
 
 // ReaderDocumentPage is the /v1/reader/notes/{object_id}/document payload.
 type ReaderDocumentPage struct {
+	Stats           *render.ReaderStats         `json:"stats,omitempty"`
 	SchemaVersion   string                      `json:"schema_version"`
 	ObjectID        string                      `json:"object_id"`
 	Revision        string                      `json:"revision"`
@@ -121,6 +125,8 @@ func (s *Service) readerNoteAtRevision(ctx context.Context, root string, live do
 				continue
 			}
 			pinned := parseNote(fact.Path, file.Content)
+			_, body, _ := markdownnote.ParseFrontmatter([]byte(file.Content))
+			retainReaderBody(&pinned, body)
 			pinned.ContentDigest = collaborationRevision(file.Content)
 			if pinned.ID != live.ID || readerNoteRevision(pinned) != revision {
 				continue
@@ -162,6 +168,14 @@ func (s *Service) ReaderDocument(ctx context.Context, req ReaderDocumentRequest)
 	if !found {
 		err := ReaderError("reader_object_not_found", "The requested note is not visible", "")
 		return domain.NewErrorProjection(command, err), err
+	}
+	req.workspaceDocument = true
+	if req.NodeProfile != "" {
+		if req.NodeProfile != "editor" {
+			err := ReaderError("reader_request_invalid", "Unknown document node profile", "")
+			return domain.NewErrorProjection(command, err), err
+		}
+		req.CursorSecret = []byte(readerNavigationDigest([]any{"reader.document.editor", req.CursorSecret, objectID}))
 	}
 	return s.readerDocumentSelected(ctx, req, root, note, notes)
 }
@@ -232,7 +246,7 @@ func (s *Service) readerDocumentSelected(ctx context.Context, req ReaderDocument
 		// Anchors bind to the serving revision: build the index from the
 		// pinned body (which may differ from the live one) so old outlines
 		// resolve on the old content.
-		document, docErr := s.buildReaderDocumentForSession(ctx, root, pinnedNote, notes, req.Session.Scopes)
+		document, docErr := s.buildReaderDocumentForSession(ctx, root, pinnedNote, notes, req)
 		if docErr != nil {
 			servingRevision := revision
 			if servingRevision == "" {
@@ -267,7 +281,7 @@ func (s *Service) readerDocumentSelected(ctx context.Context, req ReaderDocument
 
 // renderReaderDocumentPage parses, budget-checks and paginates one page.
 func (s *Service) renderReaderDocumentPage(ctx context.Context, note domain.Note, notes []domain.Note, liveRevision string, req ReaderDocumentRequest, blockIndex int, path string, droppedBlocks int) (ReaderDocumentPage, error) {
-	document, err := s.buildReaderDocumentForSession(ctx, req.VaultPath, note, notes, req.Session.Scopes)
+	document, err := s.buildReaderDocumentForSession(ctx, req.VaultPath, note, notes, req)
 	if err != nil {
 		if budgetErr, ok := err.(*render.ReaderBudgetError); ok {
 			code := "document_budget_exceeded"
@@ -297,6 +311,10 @@ func (s *Service) renderReaderDocumentPage(ctx context.Context, note domain.Note
 		ObservedAt:      readerObservedAt(s.currentTimeUTC()),
 	}
 
+	if req.workspaceDocument {
+		stats := render.MeasureReaderBody(readerMarkdownBody(note))
+		page.Stats = &stats
+	}
 	rendered := render.PaginateReaderDocument(document, render.ReaderPagePosition{BlockIndex: blockIndex, Path: path, DroppedBlocks: droppedBlocks})
 	page.Nodes = rendered.Nodes
 	if page.Nodes == nil {
@@ -440,8 +458,19 @@ var readerWikiAssetPattern = regexp.MustCompile(`!?\[\[([^]|]+)(?:\|[^\]]*)?\]\]
 // buildReaderDocumentForSession scopes the fence handlers to the session's
 // grants so a body-only reader cannot obtain relations or cross-note
 // metadata projections through fence payloads.
-func (s *Service) buildReaderDocumentForSession(ctx context.Context, root string, note domain.Note, notes []domain.Note, scopes []string) (render.ReaderDocument, error) {
-	document, err := render.BuildReaderDocumentWithFences(note.Body, s.buildScopedFenceHandlers(ctx, root, note, notes, scopes))
+func (s *Service) buildReaderDocumentForSession(ctx context.Context, root string, note domain.Note, notes []domain.Note, req ReaderDocumentRequest) (render.ReaderDocument, error) {
+	fences := s.buildScopedFenceHandlers(ctx, root, note, notes, req.Session.Scopes)
+	var document render.ReaderDocument
+	var err error
+	if req.workspaceDocument {
+		body := note.Body
+		if req.NodeProfile == "editor" {
+			body = readerMarkdownBody(note)
+		}
+		document, err = render.BuildReaderDocumentForWorkspace(body, fences, req.NodeProfile == "editor")
+	} else {
+		document, err = render.BuildReaderDocumentWithFences(note.Body, fences)
+	}
 	if err != nil {
 		return document, err
 	}

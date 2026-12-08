@@ -65,12 +65,4 @@ func addInboxJudgmentCommand(parent *cobra.Command, ctx commandBuildContext) {
 	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm the remote provider dispatch when using --api-url")
 	_ = cmd.RegisterFlagCompletionFunc("note", noteRefCompletion(func() string { return *ctx.vaultPath }))
 	parent.AddCommand(cmd)
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "inbox judgment",
-		Method:      "Pinax.Inbox.Judgment",
-		Flags: []remoteParamSpec{
-			s("note", "note"), i("limit", "limit"), b("dry_run", "dry-run"),
-			s("attempt", "attempt"), s("actor", "actor"), b("yes", "yes"),
-		},
-	})
 }

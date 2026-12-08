@@ -36,12 +36,16 @@ func (s *Service) OperationReconcile(ctx context.Context, request OperationReque
 	if err != nil {
 		return operationErrorProjection("operation.reconcile", err)
 	}
-	if (row.CapabilityID == inputAttachmentCapability || isSyncOperation(row.CapabilityID) || row.CapabilityID == writerDailyApplyCapability || row.CapabilityID == writerDailyEditCapability || row.CapabilityID == writerTagsApplyCapability || row.CapabilityID == "writer.tags.item") && !operation.StatusTerminal(row.Status) {
+	if (row.CapabilityID == inputAttachmentCapability || isSyncOperation(row.CapabilityID) || row.CapabilityID == writerDailyApplyCapability || row.CapabilityID == writerDailyEditCapability || row.CapabilityID == writerTagsApplyCapability || row.CapabilityID == "writer.tags.item" || row.CapabilityID == "writer.apply") && !operation.StatusTerminal(row.Status) {
 		if err := collaborationSafePath(request.VaultPath, ".pinax/sync/operation.lock"); err != nil {
 			return operationErrorProjection("operation.reconcile", err)
 		}
 		lock, err := syncdaemon.AcquireOperationLock(request.VaultPath, "writer.daily.reconcile")
 		if err != nil {
+			var lockErr *domain.CommandError
+			if row.CapabilityID == "writer.apply" && errors.As(err, &lockErr) && lockErr.Code == "lock_held" {
+				return domain.NewErrorProjection("operation.reconcile", lockErr), lockErr
+			}
 			return operationErrorProjection("operation.reconcile", err)
 		}
 		defer lock.Release()
@@ -59,6 +63,9 @@ func (s *Service) OperationReconcile(ctx context.Context, request OperationReque
 	}
 	if err == nil && row.CapabilityID == writerDailyEditCapability {
 		evidence, err = s.dailyEditReconcileEvidence(ctx, request.VaultPath, row)
+	}
+	if err == nil && row.CapabilityID == "writer.apply" {
+		evidence, err = s.editorEditReconcileEvidence(ctx, request.VaultPath, row)
 	}
 	if err == nil && row.CapabilityID == inputAttachmentCapability {
 		var proof attachmentProof

@@ -8,6 +8,8 @@ package transportcatalog
 // until a real adapter registers a backing; flipping one to available without
 // backing_ref fails Compile.
 const (
+	ReaderMetaCapabilityID         = "reader.meta"
+	RestReaderMetaBindingID        = "rest.reader.meta"
 	ReaderSourceCapabilityID       = "reader.source"
 	ReaderNotesCapabilityID        = "reader.notes"
 	ReaderSearchCapabilityID       = "reader.search"
@@ -34,6 +36,14 @@ const (
 // Agent projection surface; the owner grants reader scopes explicitly.
 func ReaderCapabilityDefinitions() []CapabilityDefinition {
 	return append(append(append(append(readerRecoveryCapabilities(), readerComposedCapabilities()...), readerRichCapabilities()...), readerNavigationCapabilities()...), []CapabilityDefinition{
+		{
+			ID: ReaderMetaCapabilityID, Command: ReaderMetaCapabilityID,
+			Readonly: true, UIGroup: "human.reading", BodyExposureDefault: "none", WriteGate: "readonly",
+			RequestSchema:  "pinax.reader.meta.request.v1alpha1",
+			ResponseSchema: "pinax.reader.meta.v1alpha1",
+			Errors:         []string{"reader_request_invalid", "insufficient_scope", "reader_disabled", "reader_object_not_found", "revision_unavailable", "reader_unavailable", "document_too_large", "source_changed", "reader_unsupported"},
+			Stability:      StabilityExperimental,
+		},
 		{
 			ID: ReaderSourceCapabilityID, Command: ReaderSourceCapabilityID,
 			Readonly: true, BodyAllowed: false,
@@ -132,6 +142,7 @@ func ReaderTransportBindings() []TransportBinding {
 		}
 	}
 	return append(append(append(append(readerRecoveryBindings(), readerComposedBindings()...), readerRichBindings()...), readerNavigationBindings()...), []TransportBinding{
+		bound(RestReaderMetaBindingID, ReaderMetaCapabilityID, "GET", "/v1/reader/notes/{object_id}/meta", "pinax.reader.meta.request.v1alpha1", "pinax.reader.meta.v1alpha1"),
 		bound(RestReaderSourceBindingID, ReaderSourceCapabilityID, "GET", "/v1/reader/source",
 			"pinax.reader.source.request.v1alpha1", "pinax.reader.source.v1alpha1"),
 		bound(RestReaderNotesBindingID, ReaderNotesCapabilityID, "GET", "/v1/reader/notes",

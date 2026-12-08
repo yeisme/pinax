@@ -109,6 +109,7 @@ func TestOpenAPISemanticValidationRoundTripAndGoldenDigest(t *testing.T) {
 	if _, err := OpenAPIDigest(document); err != nil {
 		t.Fatal(err)
 	}
+	stripNativeEditorAdditions(t, roundTripped)
 	// pinax-human-reading-write-v1 W01 registers the writer contracts as
 	// schema components, W02 evolves the session bootstrap, and W06 registers
 	// the implemented writer operations. Removing the writer paths, writer

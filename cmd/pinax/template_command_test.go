@@ -143,7 +143,7 @@ func TestPreviewSummaryShowsBodyAndTags(t *testing.T) {
 	}
 
 	runCLI(t, "note", "new", "Tagged Preview", "--tags", "research,client", "--body", "preview body", "--vault", root, "--json")
-	noteSummary := runCLI(t, "note", "preview", "Tagged Preview", "--vault", root)
+	noteSummary := runCLI(t, "note", "preview", "Tagged Preview", "--display", "body", "--vault", root)
 	for _, want := range []string{"preview body"} {
 		if !strings.Contains(noteSummary, want) {
 			t.Fatalf("note preview summary missing %q:\n%s", want, noteSummary)
@@ -265,7 +265,11 @@ func TestRenderRunSnapshotAndPruneCLI(t *testing.T) {
 	if !strings.Contains(refreshOut, `"run_saved":"true"`) || !strings.Contains(refreshOut, `"run_name":"dash"`) {
 		t.Fatalf("refresh save run = %s", refreshOut)
 	}
-	snapshotOut := runCLI(t, "note", "show", "Dashboard", "--view", "rendered", "--snapshot", "latest", "--vault", root, "--json")
+	bounded := runCLI(t, "note", "show", "Dashboard", "--view", "rendered", "--snapshot", "latest", "--vault", root, "--json")
+	if strings.Contains(bounded, "| A | active |") || !strings.Contains(bounded, `"snapshot":"latest"`) {
+		t.Fatalf("snapshot requires explicit body display: %s", bounded)
+	}
+	snapshotOut := runCLI(t, "note", "show", "Dashboard", "--view", "rendered", "--snapshot", "latest", "--display", "body", "--vault", root, "--json")
 	if !strings.Contains(snapshotOut, "| A | active |") || !strings.Contains(snapshotOut, `"snapshot":"latest"`) {
 		t.Fatalf("snapshot out = %s", snapshotOut)
 	}

@@ -19,7 +19,7 @@ func extendNotePreview(cmd *cobra.Command, ctx commandBuildContext) {
 	cmd.Flags().StringVar(&display, "display", "card", "Rendered depth: card, context, or explicit body")
 	cmd.Flags().StringVar(&resolved, "resolved-revision", "", "Previously resolved revision for a floating reference")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		if !cmd.Flags().Changed("view") && !cmd.Flags().Changed("format") && !cmd.Flags().Changed("display") && !cmd.Flags().Changed("resolved-revision") {
+		if !cmd.Flags().Changed("view") && !cmd.Flags().Changed("format") && !cmd.Flags().Changed("resolved-revision") {
 			return legacy(cmd, args)
 		}
 		if view != "rendered" || len(args) != 1 || (format != "tree" && format != "json" && format != "html") {

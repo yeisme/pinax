@@ -74,6 +74,9 @@ func open(root string) (*gorm.DB, error) {
 }
 
 func migrate(db *gorm.DB) error {
+	if metaValue(db, migrationVersionMetaKey) == SchemaVersion && indexSchemaReadyFast(db) {
+		return nil
+	}
 	repaired, err := repairPrimaryKeyDrift(db)
 	if err != nil {
 		return err
@@ -84,13 +87,13 @@ func migrate(db *gorm.DB) error {
 	if err := backfillObjectIdentity(db); err != nil {
 		return err
 	}
+	now := time.Now().UTC().Format(time.RFC3339)
 	if len(repaired) > 0 {
-		now := time.Now().UTC().Format(time.RFC3339)
 		if err := recordSchemaPrimaryKeyRepair(db, repaired, now); err != nil {
 			return err
 		}
 	}
-	return nil
+	return upsertMeta(db, migrationVersionMetaKey, SchemaVersion, now)
 }
 
 // repairPrimaryKeyDrift 修复旧版本索引库的主键漂移：AutoMigrate 只补列，

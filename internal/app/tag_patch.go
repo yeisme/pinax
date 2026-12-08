@@ -10,8 +10,16 @@ import (
 // patchTagMetadata edits only proven single-line fields. It never serializes
 // the document tree: unknown metadata and the body retain their exact bytes.
 func patchTagMetadata(content, tags, updatedAt string) (string, error) {
-	reject := func() (string, error) {
+	patched, err := patchSingleLineMetadata(content, map[string]string{"tags": tags, "updated_at": updatedAt})
+	if err != nil {
 		return "", collaborationError("frontmatter_unsupported", "Tag metadata cannot be changed losslessly; repair it with the owner first")
+	}
+	return patched, nil
+}
+
+func patchSingleLineMetadata(content string, fields map[string]string) (string, error) {
+	reject := func() (string, error) {
+		return "", collaborationError("frontmatter_unsupported", "Editor metadata cannot be changed losslessly")
 	}
 	if !utf8.ValidString(content) || strings.ContainsRune(content, 0) || !strings.HasPrefix(content, "---\n") {
 		return reject()
@@ -47,7 +55,6 @@ func patchTagMetadata(content, tags, updatedAt string) (string, error) {
 	if !safeTagYAML(&doc, 0, &budget) {
 		return reject()
 	}
-	fields := map[string]string{"tags": tags, "updated_at": updatedAt}
 	seen := map[string]bool{}
 	root := doc.Content[0]
 	for i := 0; i < len(root.Content); i += 2 {
@@ -73,7 +80,7 @@ func patchTagMetadata(content, tags, updatedAt string) (string, error) {
 		seen[key.Value] = true
 	}
 	var additions strings.Builder
-	for _, key := range []string{"tags", "updated_at"} {
+	for _, key := range orderedFrontmatterKeys(fields) {
 		if !seen[key] {
 			additions.WriteString(key + ": " + fields[key] + "\n")
 		}

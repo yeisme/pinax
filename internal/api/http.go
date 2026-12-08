@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +15,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/yeisme/agentkit/hotreload"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/domain"
 	"github.com/yeisme/pinax/internal/mcpserver"
@@ -160,6 +160,10 @@ func (s *Server) Handler() http.Handler {
 		group   string
 	}{
 		{"/", s.handleRoot, "capabilities"},
+		{"/healthz", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}, "capabilities"},
 		{"/workbench", s.handleWorkbenchPage, "capabilities"},
 		{"/v1/manifest", s.handleManifest, "capabilities"},
 		{"/v1/readiness", s.handleReadiness, "capabilities"},
@@ -1314,10 +1318,13 @@ func ListenAndServe(ctx context.Context, service *app.Service, vault string, por
 		serverOptions = options[0]
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	listener, err := net.Listen("tcp", addr)
+	listener, err := hotreload.NewGracefulListener(hotreload.GracefulConfig{
+		Addr: addr,
+	})
 	if err != nil {
 		return err
 	}
+	defer func() { _ = listener.Close() }()
 	srv := NewServerWithOptions(service, vault, serverOptions)
 
 	// Init audit logger
@@ -1332,7 +1339,7 @@ func ListenAndServe(ctx context.Context, service *app.Service, vault string, por
 
 	apiURL := fmt.Sprintf("http://%s", listener.Addr().String())
 	if srv.logger != nil {
-		srv.logger.Info("pinax api ready", zap.String("url", apiURL), zap.String("vault", vault), zap.Bool("allow_write", srv.allowWrite), zap.String("auth_mode", authModeLabel(srv.authMode)))
+		srv.logger.Info("pinax api ready", zap.String("url", apiURL), zap.String("vault", vault), zap.Bool("allow_write", srv.allowWrite), zap.String("auth_mode", authModeLabel(srv.authMode)), zap.String("activation", string(listener.ActivationSource())))
 		if srv.tempSecret != "" {
 			// One-shot stderr delivery required by the auth contract. Not a log field.
 			fmt.Fprintf(os.Stderr, "Temp token: %s\n", srv.tempSecret)
@@ -1345,13 +1352,7 @@ func ListenAndServe(ctx context.Context, service *app.Service, vault string, por
 	}
 
 	httpServer := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
-	}()
-	err = httpServer.Serve(listener)
+	err = listener.ServeHTTP(ctx, httpServer)
 	if err == http.ErrServerClosed {
 		return nil
 	}

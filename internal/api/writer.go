@@ -187,6 +187,9 @@ func writerCommandError(err error) (bool, *domain.CommandError) {
 func writeWriterProjection(w http.ResponseWriter, command string, projection domain.Projection, err error) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if err != nil {
+		if writeWriterRevisionConflict(w, command, err) {
+			return
+		}
 		// An app-layer error projection (possibly carrying recovery facts
 		// like applied counts and changed paths) is served through the
 		// frozen-table guard instead of being discarded for a bare envelope.
@@ -350,6 +353,11 @@ func decodeWriterJSON(w http.ResponseWriter, r *http.Request, command, schemaID 
 		return nil, false
 	}
 	document, _ := value.(map[string]any)
+	if _, legacy := document["change"]; !legacy && (command == "writer.propose" || command == "writer.apply") &&
+		(r.URL.ForceQuery || r.URL.RawQuery != "" || !validTagsJSON(raw)) {
+		writeWriterError(w, r, command, &domain.CommandError{Code: "writer_request_invalid", Message: "Desktop writer requires closed JSON without query fields"}, http.StatusBadRequest)
+		return nil, false
+	}
 	return document, true
 }
 
@@ -383,6 +391,10 @@ func (s *Server) handleWriterPropose(w http.ResponseWriter, r *http.Request) {
 	}
 	document, ok := decodeWriterJSON(w, r, command, catalogschema.WriterProposeRequestV1Alpha1)
 	if !ok {
+		return
+	}
+	if _, legacy := document["change"]; !legacy {
+		s.handleWriterEditorEditPropose(w, r, document)
 		return
 	}
 	change, err := writerChangeFromPayload(document)
@@ -431,6 +443,10 @@ func (s *Server) handleWriterApply(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if _, legacy := document["change"]; !legacy {
+		s.handleWriterEditorEditApply(w, r, document)
+		return
+	}
 	change, err := writerChangeFromPayload(document)
 	if err != nil {
 		writeWriterError(w, r, command, &domain.CommandError{Code: "writer_request_invalid", Message: "Writer change could not be decoded"}, http.StatusBadRequest)
@@ -444,6 +460,11 @@ func (s *Server) handleWriterApply(w http.ResponseWriter, r *http.Request) {
 		writeWriterProjection(w, command, domain.Projection{}, err)
 		return
 	}
+	writeWriterApplyReceipt(w, r, view)
+}
+
+func writeWriterApplyReceipt(w http.ResponseWriter, r *http.Request, view operation.View) {
+	const command = "writer.apply"
 	projection := domain.NewProjection(command, "Writer proposal applied.")
 	projection.Facts["operation_id"] = view.OperationID
 	projection.Facts["operation_status"] = string(view.Status)

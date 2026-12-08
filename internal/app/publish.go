@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yeisme/pinax/internal/app/publishops"
@@ -1853,21 +1854,23 @@ func publishDeployRepoIsRemote(repo string) bool {
 	return strings.Contains(repo, "://") || strings.HasPrefix(repo, "git@") || strings.HasPrefix(repo, "ssh://")
 }
 
-var publishCredentialURLPattern = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
-var publishAuthorizationPattern = regexp.MustCompile(`(?i)authorization:\s*bearer\s+[^\s]+`)
-var publishCookiePattern = regexp.MustCompile(`(?i)cookie:\s*[^\r\n]+`)
-var publishTokenPattern = regexp.MustCompile(`(?i)token=[^\s]+`)
-var publishAbsolutePathPattern = regexp.MustCompile(`(?i)(/home|/users)/[^\s'\"]+|[a-z]:\\[^\s'\"]+`)
+var (
+	publishCredentialURLPattern = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`) })
+	publishAuthorizationPattern = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)authorization:\s*bearer\s+[^\s]+`) })
+	publishCookiePattern        = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)cookie:\s*[^\r\n]+`) })
+	publishTokenPattern         = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)token=[^\s]+`) })
+	publishAbsolutePathPattern  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)(/home|/users)/[^\s'\"]+|[a-z]:\\[^\s'\"]+`) })
+)
 
 func publishRedactGitOutput(value, root string) string {
-	value = publishCredentialURLPattern.ReplaceAllString(value, "${1}[REDACTED_URL]@")
-	value = publishAuthorizationPattern.ReplaceAllString(value, "[REDACTED]")
-	value = publishCookiePattern.ReplaceAllString(value, "[REDACTED]")
-	value = publishTokenPattern.ReplaceAllString(value, "token=[REDACTED]")
+	value = publishCredentialURLPattern().ReplaceAllString(value, "${1}[REDACTED_URL]@")
+	value = publishAuthorizationPattern().ReplaceAllString(value, "[REDACTED]")
+	value = publishCookiePattern().ReplaceAllString(value, "[REDACTED]")
+	value = publishTokenPattern().ReplaceAllString(value, "token=[REDACTED]")
 	if strings.TrimSpace(root) != "" {
 		value = strings.ReplaceAll(value, root, "[REDACTED_PATH]")
 	}
-	value = publishAbsolutePathPattern.ReplaceAllString(value, "[REDACTED_PATH]")
+	value = publishAbsolutePathPattern().ReplaceAllString(value, "[REDACTED_PATH]")
 	return value
 }
 
@@ -1956,11 +1959,7 @@ func writeWikiPublishOutput(root, outDir string, profile domain.PublishProfile, 
 		return err
 	}
 	manifest := domain.PublishManifest{SchemaVersion: "pinax.publish_manifest.v1", ProfileName: profile.Name, Target: profile.Target, Renderer: string(profile.Renderer), Items: plan.Selected}
-	body, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePublishFile(filepath.Join(outDir, "pinax-publish-manifest.json"), append(body, '\n'))
+	return writeJSONAsset(filepath.Join(outDir, "pinax-publish-manifest.json"), manifest)
 }
 
 func writeBundlePublishOutput(root, outDir string, profile domain.PublishProfile, plan domain.PublishPlan, notes map[string]domain.Note) error {
@@ -1996,11 +1995,7 @@ func writeBundlePublishOutput(root, outDir string, profile domain.PublishProfile
 		}
 	}
 	manifest := domain.PublishManifest{SchemaVersion: "pinax.publish_manifest.v1", ProfileName: profile.Name, Target: profile.Target, Renderer: string(profile.Renderer), Items: plan.Selected}
-	body, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePublishFile(filepath.Join(outDir, "pinax-publish-manifest.json"), append(body, '\n'))
+	return writeJSONAsset(filepath.Join(outDir, "pinax-publish-manifest.json"), manifest)
 }
 
 func writePinaxWebStaticOutput(ctx context.Context, root, outDir string, profile domain.PublishProfile, plan domain.PublishPlan, notes map[string]domain.Note) error {
@@ -2079,11 +2074,14 @@ func publishWikiNoteBody(note domain.Note, pageByTitle map[string]string) string
 	return body + "\n"
 }
 
-var wikiNoteLinkPattern = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]`)
+var wikiNoteLinkPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]`)
+})
 
 func rewriteWikiNoteLinks(body string, pageByTitle map[string]string) string {
-	return wikiNoteLinkPattern.ReplaceAllStringFunc(body, func(raw string) string {
-		match := wikiNoteLinkPattern.FindStringSubmatch(raw)
+	linkRe := wikiNoteLinkPattern()
+	return linkRe.ReplaceAllStringFunc(body, func(raw string) string {
+		match := linkRe.FindStringSubmatch(raw)
 		if len(match) < 2 {
 			return raw
 		}

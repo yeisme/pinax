@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yeisme/pinax/internal/domain"
 	"github.com/yeisme/pinax/internal/identity"
@@ -803,7 +804,7 @@ func buildProjectBoard(root string, project domain.Project, workspace *domain.Pr
 	counts := domain.ProjectBoardFacts{Engine: engine, IndexStatus: indexStatus, ColumnCounts: emptyBoardColumnCounts(columns)}
 	adoptions := loadTaskAdoptionsForBoard(root, project.Slug)
 	for _, note := range notes {
-		if note.Project != project.Slug {
+		if note.Project != project.Slug || strings.EqualFold(strings.TrimSpace(note.Status), "discarded") {
 			continue
 		}
 		if workspace != nil && note.Subproject != workspace.Subproject {
@@ -1355,16 +1356,8 @@ func loadProjectBoardColumns(root, project, subproject string) ([]domain.BoardCo
 }
 
 func loadProjectBoardConfig(root, project, subproject string) (domain.ProjectBoardConfig, bool, error) {
-	rel := projectBoardConfigRel(project, subproject)
-	payload, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-	if errors.Is(err, os.ErrNotExist) {
-		return domain.ProjectBoardConfig{}, false, nil
-	}
-	if err != nil {
-		return domain.ProjectBoardConfig{}, false, err
-	}
-	var config domain.ProjectBoardConfig
-	if err := json.Unmarshal(payload, &config); err != nil {
+	config, ok, err := readJSONFileOptional(filepath.Join(root, filepath.FromSlash(projectBoardConfigRel(project, subproject))), domain.ProjectBoardConfig{})
+	if err != nil || !ok {
 		return domain.ProjectBoardConfig{}, false, err
 	}
 	if config.SchemaVersion != domain.ProjectBoardSchemaVersion || strings.TrimSpace(config.ProjectSlug) == "" || !boardColumnsValid(config.Columns) {
@@ -1392,11 +1385,16 @@ func boardIndexState(root string, notes []domain.Note) (string, string) {
 }
 
 func noteExcerpt(body string) string {
+	// Keep short bodies bounded too: the excerpt is also used in agent snippets.
 	clean := strings.Join(strings.Fields(body), " ")
-	if len(clean) <= 96 {
-		return clean
+	limit := min(96, len(clean)/2)
+	for limit > 0 && !utf8.RuneStart(clean[limit]) {
+		limit--
 	}
-	return clean[:96]
+	if limit == 0 {
+		return ""
+	}
+	return strings.TrimSpace(clean[:limit]) + "…"
 }
 
 func boardHumanSummary(board domain.ProjectBoard) string {

@@ -2,8 +2,10 @@ package cli
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/yeisme/agentkit/selfupdate"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/domain"
 )
@@ -29,8 +31,30 @@ func addVersionCommands(root *cobra.Command, ctx commandBuildContext) {
 			"pinax version restore notes/a.md --revision rev_1 --plan --vault ./my-notes --json\n" +
 			"pinax version backends --vault ./my-notes --agent",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			binPath, _ := os.Executable()
+			home, _ := os.UserHomeDir()
+			method := string(selfupdate.DetectInstallMethod("pinax", binPath, home))
+			commitVal := ctx.commit
+			if commitVal == "" {
+				commitVal = "unknown"
+			}
+			builtAtVal := ctx.builtAt
+			if builtAtVal == "" {
+				builtAtVal = "unknown"
+			}
 			projection := domain.NewProjection("system.version", fmt.Sprintf("pinax %s", ctx.version))
 			projection.Facts["version"] = ctx.version
+			projection.Facts["commit"] = commitVal
+			projection.Facts["built_at"] = builtAtVal
+			projection.Facts["install_method"] = method
+			projection.Facts["binary_path"] = binPath
+			projection.Data = map[string]any{
+				"version":        ctx.version,
+				"commit":         commitVal,
+				"built_at":       builtAtVal,
+				"install_method": method,
+				"binary_path":    binPath,
+			}
 			return ctx.renderProjection(cmd, projection, nil)
 		},
 	}

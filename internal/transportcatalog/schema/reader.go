@@ -7,6 +7,9 @@ package schema
 // projection schemas above are untouched, and reader bindings must not be
 // marked available before a real adapter exists.
 const (
+	ReaderMetaV1Alpha1          = "pinax.reader.meta.v1alpha1"
+	ReaderMetaRequestV1Alpha1   = "pinax.reader.meta.request.v1alpha1"
+	ReaderStatsV1Alpha1         = "pinax.reader.stats.v1alpha1"
 	ReaderSourceV1Alpha1        = "pinax.reader.source.v1alpha1"
 	ReaderNoteCardV1Alpha1      = "pinax.reader.note_card.v1alpha1"
 	ReaderNoteListV1Alpha1      = "pinax.reader.note_list.v1alpha1"
@@ -158,30 +161,35 @@ func readerDefinitions() []Definition {
 			}, "status"),
 		}, "items", "snippets", "observed_at", "index_watermark", "index_state")),
 		define(ReaderOutlineEntryV1Alpha1, closedObject(map[string]any{
-			"anchor": stringValue(),
-			"title":  stringValue(),
-			"level":  map[string]any{"type": "integer", "minimum": 1, "maximum": 6},
+			"anchor":         stringValue(),
+			"title":          stringValue(),
+			"position_ratio": map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+			"level":          map[string]any{"type": "integer", "minimum": 1, "maximum": 6},
 		}, "anchor", "title", "level")),
 		define(ReaderDocumentNodeV1Alpha1, closedObject(map[string]any{
 			"type": enumValue(
 				"paragraph", "heading", "list", "quote", "code", "table",
-				"image", "link", "continuation", "unsupported", "fence", "fence_failed",
+				"math_block", "math_inline", "image", "link", "continuation", "unsupported", "fence", "fence_failed",
 			),
-			"fence":          stringValue(),
-			"payload":        openObject(),
-			"error_code":     stringValue(),
-			"next_action":    stringValue(),
-			"anchor":         map[string]any{"type": "string", "minLength": 1, "maxLength": ReaderAnchorMaxLength},
-			"text":           stringValue(),
-			"children":       arrayValue(refValue(ReaderDocumentNodeV1Alpha1)),
-			"ref":            stringValue(),
-			"language":       stringValue(),
-			"alt":            stringValue(),
-			"block_anchor":   map[string]any{"type": "string", "minLength": 1, "maxLength": ReaderAnchorMaxLength},
-			"fragment_index": map[string]any{"type": "integer", "minimum": 0},
-			"last_fragment":  boolValue(),
-			"original_type":  enumValue("paragraph", "heading", "list", "quote", "code", "table"),
-			"header":         stringArrayValue(),
+			"fence":             stringValue(),
+			"payload":           openObject(),
+			"error_code":        stringValue(),
+			"next_action":       stringValue(),
+			"anchor":            map[string]any{"type": "string", "minLength": 1, "maxLength": ReaderAnchorMaxLength},
+			"text":              stringValue(),
+			"children":          arrayValue(refValue(ReaderDocumentNodeV1Alpha1)),
+			"ref":               stringValue(),
+			"language":          stringValue(),
+			"inferred_language": stringValue(),
+			"span_start":        map[string]any{"type": "integer", "minimum": 0},
+			"span_end":          map[string]any{"type": "integer", "minimum": 1},
+			"span_header_index": map[string]any{"type": "integer", "minimum": 0},
+			"alt":               stringValue(),
+			"block_anchor":      map[string]any{"type": "string", "minLength": 1, "maxLength": ReaderAnchorMaxLength},
+			"fragment_index":    map[string]any{"type": "integer", "minimum": 0},
+			"last_fragment":     boolValue(),
+			"original_type":     enumValue("math_block", "paragraph", "heading", "list", "quote", "code", "table"),
+			"header":            stringArrayValue(),
 		}, "type", "anchor")),
 		define(ReaderDocumentV1Alpha1, closedObject(map[string]any{
 			"schema_version":   constString(ReaderDocumentV1Alpha1),
@@ -189,6 +197,7 @@ func readerDefinitions() []Definition {
 			"revision":         stringValue(),
 			"current_revision": stringValue(),
 			"uri":              stringValue(),
+			"stats":            refValue(ReaderStatsV1Alpha1),
 			"nodes":            arrayValue(refValue(ReaderDocumentNodeV1Alpha1)),
 			"outline":          arrayValue(refValue(ReaderOutlineEntryV1Alpha1)),
 			"outline_cursor":   readerCursorValue(),
@@ -236,7 +245,7 @@ func readerDefinitions() []Definition {
 			"cursor":     readerCursorValue(),
 		}),
 		request(ReaderSearchRequestV1Alpha1, map[string]any{
-			"q":          map[string]any{"type": "string", "minLength": 1, "maxLength": ReaderQueryMaxChars, "description": "Trimmed before validation; keyword search only, never logged."},
+			"q":          map[string]any{"type": "string", "minLength": 1, "maxLength": ReaderQueryMaxChars, "description": "Keywords and whitespace-delimited $tag:, $in:, $updated:, $words:, $has: and $task: filters combine with AND. Never logged."},
 			"project_id": stringValue(),
 			"tag":        map[string]any{"type": "array", "items": stringValue(), "maxItems": 16},
 			"status":     stringValue(),
@@ -245,6 +254,7 @@ func readerDefinitions() []Definition {
 			"cursor":     readerCursorValue(),
 		}, "q"),
 		request(ReaderDocumentRequestV1Alpha1, map[string]any{
+			"node_profile":   enumValue("editor"),
 			"object_id":      stringValue(),
 			"revision":       map[string]any{"type": "string", "maxLength": ReaderRevisionMaxLength},
 			"cursor":         readerCursorValue(),

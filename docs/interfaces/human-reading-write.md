@@ -66,6 +66,26 @@
 
 证据 `20261006T015715Z-3970939`：真实HTTP创建→源码→提案→确认apply→原receipt→新source，旧revision/篡改日期/三scope缺一/撤权/闭query与未知写字段拒。catalog为11个writer binding；OpenAPI新摘要 `sha256:6f173eb3…`，删除三个path与四个schema精确恢复上一版 `sha256:43c4c9cf…`。typed client新增 `WriterDailyEditorSource`、`WriterDailyEditPropose`、`WriterDailyEditApply`，复用无损source校验。提案核日期/对象/原operation/revision/安全相对路径/after=request body；apply校回执外层HMAC、原revision、object ID资源引用、source digest、snapshot与record身份。无自动重发；歧义返回携原operation的unknown，显式原提案回放才查回原结果。正常日记成功回执resource_ref统一为 `pinax://note/<object-id>`，与reconcile一致，旧普通writer不变。SDK真实提交后代理丢响应→unknown→显式原回执→新source回读证据 `20261006T020617Z-238970`；普通editor回归 `020621Z-243617`。不是DriveBridge/Electron实机或跨会话恢复完成证明。
 
+### 2.4 普通笔记桌面编辑（M2）
+
+桌面宿主沿同一条受监督流程读取固定版本、展示差异、确认写入。三步均要求当前会话具有 `writer.editor` 和 `reader.body`。请求与响应使用现有 `/v1/writer` 路径。
+
+| 方法与路径 | 请求 | 响应 |
+| --- | --- | --- |
+| `GET /v1/writer/notes/{object_id}/editor-source` | 单值 query `revision` | 现有 `pinax.writer.editor_source.v1alpha1` |
+| `POST /v1/writer/proposals` | `{object_id, expected_revision, idempotency_key, body}`，四项均必填。正文可以为空 | `pinax.writer.editor_edit_proposal.v1alpha1`，对象含 `schema_version`、`object_id`、`expected_revision`、`idempotency_key`、`path`、`before`、`after`、`preview_digest`。预览不写盘 |
+| `POST /v1/writer/proposals:apply` | `{proposal, authorization}`，原样提交完整提案及已有确认枚举 | 现有 `pinax.writer.apply_receipt.v1alpha1`。成功时 `revision_after` 是新完整文件 SHA-256，`receipt` 含 `operation_id`、`snapshot`、`record_event_id` |
+
+`object_id` 取自 reader，`expected_revision` 取自 editor-source，二者与 `idempotency_key` 均参与 HMAC。每次新编辑由宿主产生唯一键（1–128 个 ASCII 字符，首字符为字母或数字，其余可含 `._:-`）。该键即回执的 `operation_id`。审批断言仍由宿主负责。同一 vault、session、binding 和 scope 下，对同一提案的重放在检查当前 revision 前命中原操作。已被旧 CLI 记录占用的键也会在保存前拒绝，成功回执须匹配同一操作的记录。用同一键提交不同提案返回 `409 idempotency_conflict`。两个 POST 校验闭 JSON、拒绝重复键和 query。请求上限 128 KiB，原文件及保存后文件各限 64 KiB。旧 `{change,...}` 请求形状仍可独立使用。
+
+编辑器只替换正文，逐字节保留空白及换行。成功内容变更只更新受保护 frontmatter 中的 `updated_at`。无法无损更新的 frontmatter 返回 `422 frontmatter_unsupported`。同内容重新保存保持文件 bytes、mtime、updated_at 和 revision。回执的 `receipt_ref` 以 `snapshot:` 开头，`resource_ref` 为 `pinax://note/<object_id>`，`result` 包含 `note_id`、`path`、`content_digest`、`record_digest`。
+
+Revision 漂移返回 HTTP 409、`error.code=revision_conflict` 和 `facts.current_revision`。当冲突还保留原操作的恢复材料时，同时返回 `facts.operation_id` 和 `facts.reconcile_required="true"`。宿主保留未保存的草稿，重新取得授权版本并提示用户处理差异。进行中的同 vault apply 可返回 `409 lock_held`。成功响应也须检查 `data.status=succeeded`。
+
+Apply 使用既有 vault operation lock 与 snapshot、record、operation ledger，核对快照可读取原始字节后才发布。发布要求源路径与私有恢复目录在同一支持硬链接的文件系统。服务先持久化待发布的内容和记录摘要，将当前文件移入 `.pinax/editor-recovery/<SHA-256(idempotency_key)>/previous`，检查移出的实际版本，再用禁止覆盖的链接发布新正文。并发进程重建目标时保留其内容。恢复链接遇到已存在的目标，或进程在移动与发布之间中断时，原字节仍可由 owner 在恢复目录和快照中检查，原 operation 保持待核对。这个过程允许目标路径短暂缺失。已持有旧文件描述符的进程仍可写旧 inode，服务会在发布后再核对并在确认回执前保留恢复文件。暂存文件在各平台刷新，目录同步在支持的平台执行。Windows 的目录句柄不支持该刷新，突然掉电时目录项的持久性由文件系统决定。不能证明已保存时，SDK 保留原操作，不自动重发。
+
+Go 宿主使用 `WriterEditorEditPropose(ctx, WriterEditorEditRequest)` 和 `WriterEditorEditApply(ctx, proposal, authorization)`。同会话可明确重交原提案查回回执。跨会话使用既有 owner-local operation 查询或受信宿主的私有恢复授权，仍使用 `writer.apply` / `rest.writer.apply` 身份。owner reconcile 仅在原快照、当前文件和原 record 证据匹配且没有未处理的位移源文件时确认成功。待核对操作不授予再次写入的权限。
+
 ## 3. 受监督写会话
 
 bootstrap 帧（`pinax.local_session.bootstrap.v1alpha1`）扩展位自 W02 开放：scopes 枚举含 writer scopes，`readonly` 变为布尔；**readonly ⇔ writer scope 关联由 bootstrap 读取器强制**——writer 会话必须声明 `readonly=false`（ready 事件如实上报并暴露 writer 路由组），reader-only 会话保持 readonly。canonical note_id 之外的整理选择 → `organize_identity_required`（先 `pinax record adopt`，规划不越权收养）。

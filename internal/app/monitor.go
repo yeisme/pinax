@@ -169,7 +169,7 @@ func (r *monitorRecorder) BeginStep(name string, facts map[string]string) func(e
 	if r == nil {
 		return func(error) {}
 	}
-	start := captureMonitorResource(time.Now().UTC())
+	start := monitorResourceSnapshot{time: time.Now().UTC(), heapAllocBytes: r.start.heapAllocBytes, goroutines: runtime.NumGoroutine()}
 	r.mu.Lock()
 	r.current = &monitorStepTracker{name: syncops.SanitizeString(name), facts: sanitizeMonitorFacts(facts), start: start, peak: start}
 	r.mu.Unlock()
@@ -180,7 +180,7 @@ func (r *monitorRecorder) endStep(err error) {
 	if r == nil {
 		return
 	}
-	end := captureMonitorResource(time.Now().UTC())
+	end := monitorResourceSnapshot{time: time.Now().UTC(), heapAllocBytes: r.start.heapAllocBytes, goroutines: runtime.NumGoroutine()}
 	r.mu.Lock()
 	tracker := r.current
 	r.current = nil

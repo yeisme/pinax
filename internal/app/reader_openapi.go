@@ -55,6 +55,7 @@ func readerRESTContracts() []RemoteRESTContract {
 		readerContract("rest.reader.source", "reader.source", "reader.source", "/v1/reader/source", []HTTPParameterSchema{}, catalogschema.ReaderSourceV1Alpha1),
 		readerContract("rest.reader.notes", "reader.notes", "reader.notes", "/v1/reader/notes", readerListParameters(false), catalogschema.ReaderNoteListV1Alpha1),
 		readerContract("rest.reader.search", "reader.search", "reader.search", "/v1/reader/search", readerListParameters(true), catalogschema.ReaderSearchResultsV1Alpha1),
+		readerContract("rest.reader.meta", "reader.meta", "reader.meta", "/v1/reader/notes/{object_id}/meta", []HTTPParameterSchema{pathString("object_id"), queryBoundedString("revision", 1, catalogschema.ReaderRevisionMaxLength)}, catalogschema.ReaderMetaV1Alpha1),
 		readerContract("rest.reader.document", "reader.document", "reader.document", "/v1/reader/notes/{object_id}/document", readerDocumentParameters(), catalogschema.ReaderDocumentV1Alpha1),
 		readerContract("rest.reader.links", "reader.links", "reader.links", "/v1/reader/notes/{object_id}/links", readerLinksParameters(), catalogschema.ReaderLinkPageV1Alpha1),
 		// Byte endpoints: success responses are raw byte windows (200 full
@@ -88,6 +89,8 @@ func readerRequestSchemaID(capabilityID string) string {
 		return catalogschema.ReaderNotesRequestV1Alpha1
 	case "reader.search":
 		return catalogschema.ReaderSearchRequestV1Alpha1
+	case "reader.meta":
+		return catalogschema.ReaderMetaRequestV1Alpha1
 	case "reader.document":
 		return catalogschema.ReaderDocumentRequestV1Alpha1
 	case "reader.links":
@@ -127,6 +130,7 @@ func readerListParameters(withQuery bool) []HTTPParameterSchema {
 
 func readerDocumentParameters() []HTTPParameterSchema {
 	return []HTTPParameterSchema{
+		queryEnum("node_profile", "editor"),
 		pathString("object_id"),
 		queryBoundedString("revision", 1, catalogschema.ReaderRevisionMaxLength),
 		queryBoundedString("cursor", 1, catalogschema.ReaderCursorMaxLength),

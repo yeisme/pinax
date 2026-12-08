@@ -132,26 +132,40 @@ func uniqueTags(note domain.Note) []string {
 	return tags
 }
 
-func noteAttachments(root string, note domain.Note) []AttachmentRecord {
+func noteAttachmentsAndAssetLinks(root string, note domain.Note, statCache map[string]bool) ([]AttachmentRecord, []AssetLinkRecord) {
 	links := pinaxassets.ExtractLinks(pinaxassets.LinkExtractionRequest{SourceNoteID: note.ID, SourcePath: note.Path, Body: note.Body})
-	attachments := make([]AttachmentRecord, 0, len(links))
-	for _, link := range links {
-		_, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(link.AssetPath)))
-		attachments = append(attachments, AttachmentRecord{ObjectID: note.ID, NotePath: note.Path, ReferenceText: link.RawReference, TargetPath: link.AssetPath, MediaType: mediaType(link.AssetPath), Exists: statErr == nil})
+	if len(links) == 0 {
+		return nil, nil
 	}
+	attachments := make([]AttachmentRecord, 0, len(links))
+	records := make([]AssetLinkRecord, 0, len(links))
+	for _, link := range links {
+		exists, cached := statCache[link.AssetPath]
+		if !cached {
+			_, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(link.AssetPath)))
+			exists = statErr == nil
+			if statCache != nil {
+				statCache[link.AssetPath] = exists
+			}
+		}
+		mtype := mediaType(link.AssetPath)
+		attachments = append(attachments, AttachmentRecord{ObjectID: note.ID, NotePath: note.Path, ReferenceText: link.RawReference, TargetPath: link.AssetPath, MediaType: mtype, Exists: exists})
+		status := "resolved"
+		if !exists {
+			status = "missing"
+		}
+		records = append(records, AssetLinkRecord{SourceObjectID: link.SourceNoteID, AssetPath: link.AssetPath, SourceNoteID: link.SourceNoteID, SourcePath: link.SourcePath, RawReference: link.RawReference, LinkStyle: link.LinkStyle, LinkKind: link.LinkKind, Line: link.Line, Status: status, MediaType: mtype})
+	}
+	return attachments, records
+}
+
+func noteAttachments(root string, note domain.Note) []AttachmentRecord {
+	attachments, _ := noteAttachmentsAndAssetLinks(root, note, nil)
 	return attachments
 }
 
 func noteAssetLinks(root string, note domain.Note) []AssetLinkRecord {
-	links := pinaxassets.ExtractLinks(pinaxassets.LinkExtractionRequest{SourceNoteID: note.ID, SourcePath: note.Path, Body: note.Body})
-	records := make([]AssetLinkRecord, 0, len(links))
-	for _, link := range links {
-		status := "resolved"
-		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(link.AssetPath))); err != nil {
-			status = "missing"
-		}
-		records = append(records, AssetLinkRecord{SourceObjectID: link.SourceNoteID, AssetPath: link.AssetPath, SourceNoteID: link.SourceNoteID, SourcePath: link.SourcePath, RawReference: link.RawReference, LinkStyle: link.LinkStyle, LinkKind: link.LinkKind, Line: link.Line, Status: status, MediaType: mediaType(link.AssetPath)})
-	}
+	_, records := noteAttachmentsAndAssetLinks(root, note, nil)
 	return records
 }
 

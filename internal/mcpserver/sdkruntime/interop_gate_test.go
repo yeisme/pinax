@@ -11,6 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/yeisme/agentkit/mcpux"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/inputrequests"
 	"github.com/yeisme/pinax/internal/mcpserver"
@@ -347,5 +348,49 @@ func assertSDKUnknownToolError(t *testing.T, name string, err error) {
 	}
 	if wire.Code != -32602 || !strings.Contains(wire.Message, "unknown tool") {
 		t.Fatalf("tool %q error = code %d (%q), want -32602 unknown tool", name, wire.Code, wire.Message)
+	}
+}
+
+func TestMCPInteroperabilityGateWithAgentkitValidateToolsAndDocs(t *testing.T) {
+	t.Parallel()
+	session, _ := startRuntimeWithInput(t, mcpserver.ServerOptions{
+		NoteProposals: true,
+		Collaboration: true,
+		NotePolicy:    app.CollaborationPolicy{AllowBody: true, AllowWrite: true},
+	})
+	ctx := context.Background()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+	if violations := mcpux.ValidateTools(listed.Tools); len(violations) > 0 {
+		t.Fatalf("mcpux.ValidateTools failed: %v", mcpux.FormatViolations(violations))
+	}
+
+	resources, err := session.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("list resources: %v", err)
+	}
+	uris := resourceURIs(resources.Resources)
+	for _, want := range []string{
+		"pinax://docs/index",
+		"pinax://docs/quickstart",
+		"pinax://docs/workflows",
+		"pinax://docs/mcp-guide",
+		"pinax://docs/auth-and-keys",
+		"pinax://docs/troubleshooting",
+		"pinax://docs/hot-reload",
+	} {
+		if !uris[want] {
+			t.Fatalf("missing embedded doc resource %s in %#v", want, uris)
+		}
+	}
+
+	readRes, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "pinax://docs/quickstart"})
+	if err != nil {
+		t.Fatalf("read pinax://docs/quickstart: %v", err)
+	}
+	if len(readRes.Contents) == 0 || !strings.Contains(readRes.Contents[0].Text, "Pinax Quickstart") {
+		t.Fatalf("unexpected pinax://docs/quickstart contents: %#v", readRes.Contents)
 	}
 }

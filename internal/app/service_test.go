@@ -1870,7 +1870,7 @@ func TestNoteShowRenderedSourceAndRefreshManagedBlock(t *testing.T) {
 		t.Fatalf("create dashboard note: %v", err)
 	}
 
-	source, err := svc.ShowNoteProjection(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Dashboard", View: "source"})
+	source, err := svc.ShowNoteProjection(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Dashboard", Display: "body", View: "source"})
 	if err != nil {
 		t.Fatalf("show source: %v", err)
 	}
@@ -1878,7 +1878,7 @@ func TestNoteShowRenderedSourceAndRefreshManagedBlock(t *testing.T) {
 		t.Fatalf("source projection = %#v", source)
 	}
 
-	rendered, err := svc.ShowNoteProjection(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Dashboard", View: "rendered"})
+	rendered, err := svc.ShowNoteProjection(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Dashboard", Display: "body", View: "rendered"})
 	if err != nil {
 		t.Fatalf("show rendered: %v", err)
 	}

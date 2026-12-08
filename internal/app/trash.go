@@ -107,9 +107,12 @@ func (s *Service) TrashRestore(ctx context.Context, req TrashRequest) (domain.Pr
 		err := &domain.CommandError{Code: "unsupported_trash_object", Message: "Trash object kind is not restorable yet", Hint: "Run pinax trash list --json"}
 		return domain.NewErrorProjection("trash.restore", err), err
 	}
-	delete(tombstones, objectID)
-	if err := saveTrashTombstones(root, tombstones); err != nil {
-		return errorProjection("trash.restore", err), err
+	// A note restore event already materializes the updated tombstone file.
+	if trashObjectKind(tombstone) != "note" {
+		delete(tombstones, objectID)
+		if err := saveTrashTombstones(root, tombstones); err != nil {
+			return errorProjection("trash.restore", err), err
+		}
 	}
 	appendEventWarned(root, "trash.restore", "success", map[string]string{"object_id": objectID})
 	projection := domain.NewProjection("trash.restore", "Trash object restored.")
@@ -120,6 +123,9 @@ func (s *Service) TrashRestore(ctx context.Context, req TrashRequest) (domain.Pr
 	projection.Facts["trash_path"] = tombstone.TrashPath
 	projection.Evidence = []string{tombstonesRel, tombstone.TrashPath}
 	projection.Data = map[string]any{"tombstone": tombstone}
+	if trashObjectKind(tombstone) == "note" {
+		return finalizeNoteMutationIndex(root, projection), nil
+	}
 	return projection, nil
 }
 
@@ -348,7 +354,9 @@ func restoreNoteFromTrash(ctx context.Context, root string, tombstone domain.Tom
 	if note.ID == "" {
 		note.ID = trashObjectID(tombstone)
 	}
-	_, err = appendNoteRecordEvent(ctx, root, domain.RecordEventNoteRestored, "trash.restore:"+note.ID+":"+targetRel, note, tombstone.OldPath)
+	_, err = recordLifecycleChange(ctx, root, "trash.restore", domain.RecordEventNoteRestored, note, tombstone.OldPath, "", func() error {
+		return os.Rename(target, trashPath)
+	})
 	return err
 }
 

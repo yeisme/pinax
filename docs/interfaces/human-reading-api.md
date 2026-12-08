@@ -178,3 +178,51 @@ P01 已把本合同冻结为 owner 机器合同并登记全部证据 profile；P
 - **固定 digest**：本切片 transport manifest `sha256:77272867fa7a801b34482dee5917937200b58a67ee49bfdb50a84e0eded4bde8`（`pinax api manifest --json` 的 `digest`）；OpenAPI `sha256:07458efaaffb4473eee6eb2582b61948584510f3e9b10a044dc83d21f54811ed`（`pinax api schema export --format openapi --vault <vault> --json` 的 `schema_digest`）。manifest 中 7 个 reader capability 均为 `available_surfaces=["rest"]`、`availability=available`、readiness `ready/exploratory`。
 - **已验**（Pinax 本机、合成 fixture 证据）：七端点只读全链（source/notes/search/document/links/asset/source-export）；256KiB/512节点页按 UTF-8 字节计（含嵌套子树）、8MiB/65536 总预算与 320 字符片段；continuation 按精确字节偏移续读、页中长块字节级无损重组、超页块显式 warning 且不宣称 complete；固定 revision：变更后的 pinned revision 从既有 snapshot 续读（current_revision 提示 live 内容），不可读才 409 revision_unavailable；cursor 绑定 session/查询/内容指纹水位——同数量内容变更亦过期（400/410），outline cursor 签名绑定 session+revision；`private, no-store`+nosniff+Range 206/416（asset 8MiB、export 1MiB 窗口），asset 读取以打开描述符全量 SHA256 校验内容身份（同长度替换/检查后符号链接替换均拒绝）；受监督会话单帧引导/ready/shutdown/EOF 等待排空完成后才发 shutdown（超时强制关闭自有连接）/10s 首帧时限；旧 token 不升级、reader bearer 不进旧面；CLI/MCP 同 vault 并发；pkg/pinaxclient typed calls（大小上限、拒绝 redirect、未知版本安全失败、无 local fallback、显式 Range 窗口可在 1MiB/8MiB 上限之上分窗读取并在首窗 Content-Range 发现总大小，字节端点描述符携带资源总量与 ETag 内容 digest）。索引门只读（noteindex.InspectReadOnly：mode=ro 打开，无迁移/AutoMigrate/身份回填/任何持久化写入；异常索引报告 stale/partial 而非被修复，读取前后索引文件字节不变）；notes/search 响应与 typed 结果显式携带 index_state（fresh→ready、漂移→stale、投影不一致→partial 均成功返回带水位，绝不转为错误）；只读检查一次性释放连接池与文件句柄（长会话翻页/搜索句柄有界）。
 - **未验**（不冒称）：DriveBridge UI/三平台整机、真实长时间自然阅读、云同步 workspace 当本地身份、任何写入门/收藏/进度。上述均不在本 change 勾选范围。（snapshot 续读已实现并测试：显式 pinned revision 与分页 cursor 均从既有 snapshot 继续；本面从不创建 snapshot。）
+
+## 原生笔记工作台 M1
+
+以下普通笔记接口沿用受监督 loopback 会话及 `Cache-Control: private, no-store`。打开文档、查询文稿信息、翻页及查看关系时，笔记的 `updated_at`、原文件 mtime 和完整文件 revision 保持一致。`last_viewed_at` 由消费端本地管理。
+
+### 文稿信息
+
+`GET /v1/reader/notes/{object_id}/meta` 接受可选 `revision`。需要 `reader.metadata`、`reader.body`、`reader.relations` 的交集。传入已过期版本返回 409 `revision_unavailable`；超过交互源文件预算返回 413。成功为 `pinax.projection.v1`，负载位于 `data.meta`。
+
+| 字段 | 类型及含义 |
+| --- | --- |
+| `schema_version` | `pinax.reader.meta.v1alpha1` |
+| `object_id`、`revision`、`title` | 字符串；revision 为完整文件的 `sha256:<64 hex>` |
+| `created_at`、`updated_at` | owner metadata 时间字符串，旧笔记缺失时为空串 |
+| `project_id`、`tags` | 项目标识字符串或 null，标签为字符串数组 |
+| `outgoing_count`、`backlink_count` | 非负整数。按 `/links` 的可见边计数，同一对端和锚点去重 |
+| `stats` | 六个非负整数字段 `word_count`、`cjk_char_count`、`latin_word_count`、`char_count`、`code_line_count`、`estimated_read_minutes` |
+
+普通 `GET /v1/reader/notes/{object_id}/document` 在 `data.document.stats` 返回同样的全文统计，取请求所服务的 revision，包含从已有快照恢复的分页。SDK 的 `ReaderDocumentPage.Stats` 为可选指针，兼容旧服务。`Client.ReaderMeta(ctx, objectID, revision)` 中 `revision=""` 读取当前版。统计针对阅读投影中的 Markdown 正文。`word_count` 使用 UAX #29 默认词边界，计入至少含一个字母或数字的词段；`latin_word_count` 是其中含拉丁字母的词段数。`char_count` 按非空白扩展字素簇计数（含标点与 emoji），`cjk_char_count` 计含汉字、平假名、片假名、韩文或注音字母的字素簇。计入链接标签和图片替代文本，排除 frontmatter、链接目的地、已识别的公式、代码和 Markdown 标记。`code_line_count` 统计缩进或围栏代码的实际行，含内部空行。`estimated_read_minutes` 为 `ceil(word_count / 200)`，空文稿为 0。
+
+### 目录与公式节点
+
+普通文档 `outline[]` 保留固定 revision 的 `anchor`、`title`、`level`（1–6），增加 `position_ratio`。该值为标题行起始 UTF-8 字节偏移除以整篇阅读正文的 UTF-8 字节长度，首行取 0。客户端在全篇共用同一比例尺。
+
+请求 `GET /v1/reader/notes/{object_id}/document?node_profile=editor` 或设置 SDK `ReaderDocumentRequest.NodeProfile="editor"` 后，`nodes[]` 增加下列语义。后续分页需继续传递同一 `node_profile`、`revision` 与原游标。
+
+| 节点 | 消费方式 |
+| --- | --- |
+| `math_inline` | 子节点 `text` 是单行 `$…$` 定界符内的原始 TeX，`language="tex"`。`[span_start, span_end)` 是含定界符的 UTF-8 字节区间，相对于完整父块的投影 `text`。分页时按 `block_anchor` 和 `fragment_index` 重组原块再套用区间。若有 `span_header_index`，则区间相对于 `header[span_header_index]`。直接在区间内绘制公式，避免重复追加 |
+| `math_block` | 完整顶层 `$$…$$` 段落及 `math/tex/latex/typst` 围栏的 `text` 保存公式源码，`language` 为 `tex` 或 `typst`。超过单页预算按 `continuation.original_type="math_block"` 重组 |
+| `code` | `language` 是显式围栏标签。未标注且确定性词法匹配成功时，`inferred_language` 为字符串；证据不足时省略。长代码片段沿用相同的语言信息 |
+
+公式和代码只作数据传输。单行数学定界符遵循金额消歧，扫描上限为 64 KiB；语言推断最多检查 2048 字节。不执行源码或访问外链。默认节点词汇继续用于既有普通读者；rich/composed 的注释协议各自独立。
+
+### 结构化检索
+
+`GET /v1/reader/search?q=...` 与 `Client.ReaderSearch` 返回原有 `data.search`。过滤器以空白分隔，可在普通关键词前后组合。所有过滤条件取交集，关键词沿用原有相关性规则，同分按 `object_id` 稳定排序。向 HTTP 传参时对整个 `q` 值作 URL 编码。
+
+| 过滤器 | 匹配语义 |
+| --- | --- |
+| `$tag:设计` | 对既有标签进行精确过滤 |
+| `$in:项目或目录` | 匹配项目或目录树，目录支持相对于 `notes/` 的路径 |
+| `$updated:7d`、`30d`、`YYYY-MM`、`YYYY-MM-DD` | UTC 滚动窗口或 UTC 自然月/日，依据笔记编辑时间 |
+| `$words:>10`、`$words:<100`、`$words:>=10` | 与文稿 `stats.word_count` 相同的整篇正文统计 |
+| `$has:image`、`code`、`formula`、`table` | 匹配对应 Markdown 结构 |
+| `$task:open`、`$task:done` | 匹配未勾选、已勾选的任务项 |
+
+例如 `$tag:设计 $in:notes/specs $has:code $words:>=20 分页`。已知前缀的非法值返回 400 `reader_request_invalid`；未知前缀作为自由文本。查询仅读取本地索引，索引缺失、陈旧和部分可用状态沿用原有字段。

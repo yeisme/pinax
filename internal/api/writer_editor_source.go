@@ -36,6 +36,9 @@ func (s *Server) handleWriterEditorSource(w http.ResponseWriter, r *http.Request
 		VaultPath: s.vault, ObjectID: parts[0], Revision: query.Get("revision"), Session: s.readerSessionInfo(r),
 	})
 	if err != nil {
+		if writeWriterRevisionConflict(w, command, err) {
+			return
+		}
 		if known, commandErr := writerCommandError(err); known {
 			status := writerErrorStatus(commandErr.Code)
 			switch commandErr.Code {

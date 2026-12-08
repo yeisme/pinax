@@ -6,6 +6,7 @@
 package render
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	goldmarkast "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 // Reader budget defaults mirror the frozen schema constants.
@@ -33,20 +35,24 @@ const (
 // ReaderDocumentNode is the human-reading node shape; JSON tags match the
 // pinax.reader.document_node.v1alpha1 machine schema.
 type ReaderDocumentNode struct {
-	Type          string               `json:"type"`
-	Anchor        string               `json:"anchor"`
-	Text          string               `json:"text,omitempty"`
-	Children      []ReaderDocumentNode `json:"children,omitempty"`
-	Ref           string               `json:"ref,omitempty"`
-	Language      string               `json:"language,omitempty"`
-	Alt           string               `json:"alt,omitempty"`
-	BlockAnchor   string               `json:"block_anchor,omitempty"`
-	FragmentIndex int                  `json:"fragment_index,omitempty"`
-	LastFragment  bool                 `json:"last_fragment,omitempty"`
-	OriginalType  string               `json:"original_type,omitempty"`
-	Header        []string             `json:"header,omitempty"`
+	Type             string               `json:"type"`
+	Anchor           string               `json:"anchor"`
+	Text             string               `json:"text,omitempty"`
+	Children         []ReaderDocumentNode `json:"children,omitempty"`
+	Ref              string               `json:"ref,omitempty"`
+	Language         string               `json:"language,omitempty"`
+	InferredLanguage string               `json:"inferred_language,omitempty"`
+	SpanStart        *int                 `json:"span_start,omitempty"`
+	SpanEnd          *int                 `json:"span_end,omitempty"`
+	SpanHeaderIndex  *int                 `json:"span_header_index,omitempty"`
+	Alt              string               `json:"alt,omitempty"`
+	BlockAnchor      string               `json:"block_anchor,omitempty"`
+	FragmentIndex    int                  `json:"fragment_index,omitempty"`
+	LastFragment     bool                 `json:"last_fragment,omitempty"`
+	OriginalType     string               `json:"original_type,omitempty"`
+	Header           []string             `json:"header,omitempty"`
 	// Tokens records [start, end) byte ranges of indivisible inline tokens
-	// (code spans) inside Text so pagination never splits them. Transport
+	// (code and math spans) inside Text so pagination never splits them. Transport
 	// only; never serialized.
 	Tokens [][2]int `json:"-"`
 	// Fence semantics (owner-registered read-only handlers): fence name,
@@ -63,9 +69,10 @@ type ReaderDocumentNode struct {
 
 // ReaderOutlineEntry is one outline row.
 type ReaderOutlineEntry struct {
-	Anchor string `json:"anchor"`
-	Title  string `json:"title"`
-	Level  int    `json:"level"`
+	Anchor        string   `json:"anchor"`
+	Title         string   `json:"title"`
+	Level         int      `json:"level"`
+	PositionRatio *float64 `json:"position_ratio,omitempty"`
 }
 
 // ReaderDocument is the parsed, budget-checked full document.
@@ -171,6 +178,11 @@ var readerMarkdown = goldmark.New(
 	goldmark.WithParserOptions(parser.WithAutoHeadingID()),
 )
 
+var workspaceMarkdown = goldmark.New(
+	goldmark.WithExtensions(extension.Table, extension.TaskList),
+	goldmark.WithParserOptions(parser.WithAutoHeadingID(), parser.WithInlineParsers(util.Prioritized(ReaderMathParser(), 0))),
+)
+
 // BuildReaderDocument parses body into bounded human-reading blocks with a
 // stable outline. It never mutates or redacts user text: paths, code and
 // terminology survive verbatim while consumers treat text as inert.
@@ -185,16 +197,32 @@ func BuildReaderDocument(body string) (ReaderDocument, error) {
 // a fence (or fence_failed) node with an independently bounded payload and
 // explicit error fields; registered handlers never execute note code.
 func BuildReaderDocumentWithFences(body string, fences map[string]func(string) FenceResult) (ReaderDocument, error) {
-	return buildReaderDocument(body, fences, nil, nil)
+	return buildReaderDocument(body, fences, nil, nil, readerDocumentOptions{})
 }
 
-func buildReaderDocument(body string, fences map[string]func(string) FenceResult, annotations *[]ReaderRichAnnotation, embeds *[]ReaderEmbedCandidate) (ReaderDocument, error) {
+// BuildReaderDocumentForWorkspace adds the source-relative outline used by
+// the notes workspace. Editor node kinds are independently opt-in.
+func BuildReaderDocumentForWorkspace(body string, fences map[string]func(string) FenceResult, editorNodes bool) (ReaderDocument, error) {
+	return buildReaderDocument(body, fences, nil, nil, readerDocumentOptions{outlineRatio: true, editorNodes: editorNodes})
+}
+
+type readerDocumentOptions struct {
+	outlineRatio bool
+	editorNodes  bool
+}
+
+func buildReaderDocument(body string, fences map[string]func(string) FenceResult, annotations *[]ReaderRichAnnotation, embeds *[]ReaderEmbedCandidate, opts readerDocumentOptions) (ReaderDocument, error) {
 	if len(body) > ReaderSourceMaxBytes {
 		return ReaderDocument{}, &ReaderBudgetError{Code: "document_too_large"}
 	}
 	document := ReaderDocument{AnchorIndex: map[string]int{}, BlockRefs: map[string]string{}, Warnings: []string{}}
 	source := []byte(body)
-	parsed := readerMarkdown.Parser().Parse(text.NewReader(source))
+	markdown := readerMarkdown
+	if opts.editorNodes {
+		markdown = workspaceMarkdown
+	}
+	parsed := markdown.Parser().Parse(text.NewReader(source))
+	var legacyHeadingTitles map[int]string
 
 	var build func(parent ast.Node, depth int) []ReaderDocumentNode
 	build = func(parent ast.Node, depth int) []ReaderDocumentNode {
@@ -204,13 +232,29 @@ func buildReaderDocument(body string, fences map[string]func(string) FenceResult
 				return nodes
 			}
 			node := ReaderDocumentNode{}
+			var mathSpans map[*readerInlineMath][2]int
 			switch t := child.(type) {
 			case *ast.Heading:
 				node.Type = "heading"
-				node.Text, node.Tokens = readerNodeTextTokens(t, source)
-				node.Anchor = headingAnchor(t, source, &document)
+				node.Text, node.Tokens, mathSpans = readerNodeTextTokens(t, source)
+				anchorTitle := node.Text
+				if opts.editorNodes && readerHeadingContainsMath(t) {
+					if legacyHeadingTitles == nil {
+						legacyHeadingTitles = readerHeadingTitles(source)
+					}
+					if legacyTitle, ok := legacyHeadingTitles[t.Lines().At(0).Start]; ok {
+						anchorTitle = legacyTitle
+					}
+				}
+				node.Anchor = headingAnchor(anchorTitle, &document)
 				if t.Level >= 1 && t.Level <= 6 && node.Text != "" {
-					document.Outline = append(document.Outline, ReaderOutlineEntry{Anchor: node.Anchor, Title: node.Text, Level: t.Level})
+					entry := ReaderOutlineEntry{Anchor: node.Anchor, Title: node.Text, Level: t.Level}
+					if opts.outlineRatio && t.Lines().Len() > 0 {
+						start := bytes.LastIndexByte(source[:t.Lines().At(0).Start], '\n') + 1
+						ratio := float64(start) / float64(len(source))
+						entry.PositionRatio = &ratio
+					}
+					document.Outline = append(document.Outline, entry)
 				}
 			case *ast.FencedCodeBlock:
 				node.Type = "code"
@@ -220,11 +264,17 @@ func buildReaderDocument(body string, fences map[string]func(string) FenceResult
 					node.Language = fenceName
 				}
 				node.Anchor = document.reserveAnchor("code")
-				node.Text = string(t.Lines().Value(source))
-				if run, registered := fences[fenceName]; registered && fenceName != "" {
+				mathLanguage := ""
+				if opts.editorNodes {
+					mathLanguage = readerFencedMathLanguage(fenceName)
+				}
+				if mathLanguage != "" {
+					node.Type, node.Language = "math_block", mathLanguage
+					node.Text = readerFencedMathSource(t, source)
+				} else if run, registered := fences[fenceName]; registered && fenceName != "" {
 					arg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(t.Info.Value(source))), fenceName))
 					if arg == "" {
-						arg = strings.TrimSpace(node.Text)
+						arg = strings.TrimSpace(string(t.Lines().Value(source)))
 					}
 					result := run(arg)
 					dropped := 0
@@ -242,16 +292,20 @@ func buildReaderDocument(body string, fences map[string]func(string) FenceResult
 							document.Warnings = append(document.Warnings, "fence_payload_truncated")
 						}
 					}
-					// Handler output replaces the raw source in the reading
-					// surface; the payload keeps the contract's independent
-					// budget, and fence payloads never fragment.
-					node.Text = ""
-					node.Tokens = nil
+					// Only the owner's bounded payload replaces source text.
+				} else {
+					node.Text = string(t.Lines().Value(source))
+					if opts.editorNodes && node.Language == "" {
+						node.InferredLanguage = inferReaderCodeLanguage(node.Text)
+					}
 				}
 			case *ast.CodeBlock:
 				node.Type = "code"
 				node.Anchor = document.reserveAnchor("code")
 				node.Text = string(t.Lines().Value(source))
+				if opts.editorNodes {
+					node.InferredLanguage = inferReaderCodeLanguage(node.Text)
+				}
 			case *ast.List:
 				node.Type = "list"
 				node.Anchor = document.reserveAnchor("list")
@@ -274,6 +328,7 @@ func buildReaderDocument(body string, fences map[string]func(string) FenceResult
 						shifted[i] = [2]int{tok[0] + shift, tok[1] + shift}
 					}
 					node.Children[0].Tokens = shifted
+					shiftMathSpans(node.Children[0].Children, shift, nil)
 				}
 			case *ast.Blockquote:
 				node.Type = "quote"
@@ -297,7 +352,12 @@ func buildReaderDocument(body string, fences map[string]func(string) FenceResult
 			default:
 				node.Type = "paragraph"
 				node.Anchor = document.reserveAnchor("block")
-				node.Text, node.Tokens = readerNodeTextTokens(child, source)
+				node.Text, node.Tokens, mathSpans = readerNodeTextTokens(child, source)
+				if paragraph, ok := child.(*ast.Paragraph); opts.editorNodes && ok {
+					if math, ok := readerDisplayMath(paragraph, source); ok {
+						node.Type, node.Language, node.Text, node.Tokens = "math_block", "tex", math, nil
+					}
+				}
 			}
 			// Inline links and images become typed child refs (no fetching).
 			// Only nodes whose children were NOT built recursively collect
@@ -308,7 +368,7 @@ func buildReaderDocument(body string, fences map[string]func(string) FenceResult
 			// collected at ANY nesting depth (no silent depth cap).
 			if node.Children == nil && (node.Type == "paragraph" || node.Type == "heading") {
 				before := len(node.Children)
-				node.Children = append(node.Children, inlineRefs(child, source, node.Anchor, &document)...)
+				node.Children = append(node.Children, inlineRefs(child, source, node.Anchor, mathSpans)...)
 				// Generated ref nodes bypass the build loop; count the delta.
 				document.NodeCount += len(node.Children) - before
 			}
@@ -381,7 +441,7 @@ func normalizeChildAnchors(document *ReaderDocument) {
 	walkRefs = func(nodes []ReaderDocumentNode, topIndex int) {
 		for index := range nodes {
 			node := &nodes[index]
-			if node.Type == "link" || node.Type == "image" {
+			if node.Type == "link" || node.Type == "image" || node.Type == "math_inline" {
 				node.Anchor = claim(node.Anchor, topIndex)
 			} else if node.Anchor != "" {
 				// Structural children (nested headings, list items, quote
@@ -474,7 +534,7 @@ func fragmentable(block ReaderDocumentNode) bool {
 		return false
 	}
 	for _, child := range block.Children {
-		if (child.Type != "link" && child.Type != "image") || len(child.Children) > 0 {
+		if (child.Type != "link" && child.Type != "image" && child.Type != "math_inline") || len(child.Children) > 0 {
 			return false
 		}
 	}
@@ -771,16 +831,17 @@ func (e *pageEmitter) emitFragmentingLeaf(node ReaderDocumentNode, state resumeS
 
 func (e *pageEmitter) emitFragmentNode(node ReaderDocumentNode, textPart string, batch []ReaderDocumentNode, state resumeState, headerBytes, refBytes int, lastFragment bool) {
 	fragment := ReaderDocumentNode{
-		Type:          "continuation",
-		Anchor:        e.document.uniqueFragmentAnchor(fmt.Sprintf("%s-f%d", node.Anchor, state.frag+1)),
-		BlockAnchor:   node.Anchor,
-		OriginalType:  node.Type,
-		Language:      node.Language,
-		Header:        node.Header,
-		FragmentIndex: state.frag + 1,
-		LastFragment:  lastFragment,
-		Text:          textPart,
-		Children:      batch,
+		Type:             "continuation",
+		Anchor:           e.document.uniqueFragmentAnchor(fmt.Sprintf("%s-f%d", node.Anchor, state.frag+1)),
+		BlockAnchor:      node.Anchor,
+		OriginalType:     node.Type,
+		Language:         node.Language,
+		InferredLanguage: node.InferredLanguage,
+		Header:           node.Header,
+		FragmentIndex:    state.frag + 1,
+		LastFragment:     lastFragment,
+		Text:             textPart,
+		Children:         batch,
 	}
 	e.page.Nodes = append(e.page.Nodes, fragment)
 	e.page.ContentBytes += len(textPart) + headerBytes + refBytes
@@ -924,17 +985,20 @@ func readerNodeText(node ast.Node, source []byte) string {
 			builder.Write(t.Segments.Value(source))
 		case *ast.AutoLink:
 			builder.Write(t.URL(source))
+		case *readerInlineMath:
+			builder.Write(t.segment.Value(source))
 		}
 		return ast.WalkContinue, nil
 	})
 	return builder.String()
 }
 
-// readerNodeTextTokens mirrors readerNodeText but also records the byte
-// ranges of inline code spans in the produced text.
-func readerNodeTextTokens(node ast.Node, source []byte) (string, [][2]int) {
+// readerNodeTextTokens also records the byte ranges of indivisible tokens
+// and maps math AST nodes to their exact occurrences in the projected text.
+func readerNodeTextTokens(node ast.Node, source []byte) (string, [][2]int, map[*readerInlineMath][2]int) {
 	var builder strings.Builder
 	tokens := [][2]int{}
+	var mathSpans map[*readerInlineMath][2]int
 	var spanStack []int
 	_ = ast.Walk(node, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if span, ok := n.(*ast.CodeSpan); ok {
@@ -963,10 +1027,19 @@ func readerNodeTextTokens(node ast.Node, source []byte) (string, [][2]int) {
 			builder.Write(t.Segments.Value(source))
 		case *ast.AutoLink:
 			builder.Write(t.URL(source))
+		case *readerInlineMath:
+			start := builder.Len()
+			builder.Write(t.segment.Value(source))
+			span := [2]int{start, builder.Len()}
+			tokens = append(tokens, span)
+			if mathSpans == nil {
+				mathSpans = make(map[*readerInlineMath][2]int)
+			}
+			mathSpans[t] = span
 		}
 		return ast.WalkContinue, nil
 	})
-	return builder.String(), tokens
+	return builder.String(), tokens, mathSpans
 }
 
 // taskCheckBoxPrefix reports the GFM task state of a list item: "[x] " for
@@ -1022,19 +1095,20 @@ func fragmentReaderBlockTokens(block ReaderDocumentNode, startByte, fragmentInde
 	}
 	original := "paragraph"
 	switch block.Type {
-	case "heading", "paragraph", "code", "table":
+	case "heading", "paragraph", "code", "table", "math_block":
 		original = block.Type
 	}
 	fragment := ReaderDocumentNode{
-		Type:          "continuation",
-		Anchor:        fmt.Sprintf("%s-f%d", block.Anchor, fragmentIndex+1),
-		BlockAnchor:   block.Anchor,
-		OriginalType:  original,
-		Language:      block.Language,
-		Header:        block.Header,
-		FragmentIndex: fragmentIndex + 1,
-		LastFragment:  end >= len(text),
-		Text:          text[startByte:end],
+		Type:             "continuation",
+		Anchor:           fmt.Sprintf("%s-f%d", block.Anchor, fragmentIndex+1),
+		BlockAnchor:      block.Anchor,
+		OriginalType:     original,
+		Language:         block.Language,
+		InferredLanguage: block.InferredLanguage,
+		Header:           block.Header,
+		FragmentIndex:    fragmentIndex + 1,
+		LastFragment:     end >= len(text),
+		Text:             text[startByte:end],
 	}
 	return fragment, end, end >= len(text)
 }
@@ -1153,7 +1227,7 @@ func backToRuneStart(text string, start, end int) int {
 	return end
 }
 
-func inlineRefs(parent ast.Node, source []byte, blockAnchor string, document *ReaderDocument) []ReaderDocumentNode {
+func inlineRefs(parent ast.Node, source []byte, blockAnchor string, mathSpans map[*readerInlineMath][2]int) []ReaderDocumentNode {
 	children := make([]ReaderDocumentNode, 0)
 	_ = ast.Walk(parent, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
@@ -1182,32 +1256,55 @@ func inlineRefs(parent ast.Node, source []byte, blockAnchor string, document *Re
 				Alt:    readerNodeText(t, source),
 				Ref:    string(t.Destination),
 			})
+		case *readerInlineMath:
+			span := mathSpans[t]
+			children = append(children, ReaderDocumentNode{
+				Type:      "math_inline",
+				Anchor:    fmt.Sprintf("%s-math-%d", blockAnchor, len(children)+1),
+				Text:      t.source(source),
+				Language:  "tex",
+				SpanStart: &span[0],
+				SpanEnd:   &span[1],
+			})
 		}
 		return ast.WalkContinue, nil
 	})
 	return children
 }
 
+func shiftMathSpans(children []ReaderDocumentNode, textOffset int, headerIndex *int) {
+	for i := range children {
+		child := &children[i]
+		if child.Type == "math_inline" {
+			start, end := *child.SpanStart+textOffset, *child.SpanEnd+textOffset
+			child.SpanStart, child.SpanEnd, child.SpanHeaderIndex = &start, &end, headerIndex
+		}
+	}
+}
+
 func tableContent(table *goldmarkast.Table, source []byte, blockAnchor string) (header []string, body string, children []ReaderDocumentNode, tokens [][2]int) {
 	header = []string{}
-	rows := make([]string, 0)
-	rowTokens := make([][][2]int, 0)
 	children = []ReaderDocumentNode{}
+	tokens = [][2]int{}
+	var text strings.Builder
 	// One running sequence across every cell (header included) so child
 	// anchors stay unique no matter how many cells carry refs.
-	appendCellRefs := func(cell ast.Node) {
-		for _, ref := range inlineRefs(cell, source, blockAnchor, nil) {
+	appendCellRefs := func(cell ast.Node, spans map[*readerInlineMath][2]int, textOffset int, headerIndex *int) {
+		refs := inlineRefs(cell, source, blockAnchor, spans)
+		shiftMathSpans(refs, textOffset, headerIndex)
+		for _, ref := range refs {
 			ref.Anchor = fmt.Sprintf("%s-cell-%d", blockAnchor, len(children)+1)
 			children = append(children, ref)
 		}
 	}
+	rowIndex := 0
 	for child := table.FirstChild(); child != nil; child = child.NextSibling() {
 		if head, isHead := child.(*goldmarkast.TableHeader); isHead {
 			for cell := head.FirstChild(); cell != nil; cell = cell.NextSibling() {
-				header = append(header, readerNodeText(cell, source))
-				// Header cells carry refs too: an attachment referenced from
-				// the header row must not silently disappear.
-				appendCellRefs(cell)
+				cellText, _, spans := readerNodeTextTokens(cell, source)
+				columnIndex := len(header)
+				appendCellRefs(cell, spans, 0, &columnIndex)
+				header = append(header, cellText)
 			}
 			continue
 		}
@@ -1215,42 +1312,24 @@ func tableContent(table *goldmarkast.Table, source []byte, blockAnchor string) (
 		if !ok {
 			continue
 		}
-		cells := make([]string, 0)
-		cellsTokens := [][2]int{}
+		if rowIndex > 0 {
+			text.WriteByte('\n')
+		}
+		rowIndex++
 		for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
-			if len(cells) > 0 {
-				// Cell separator contributes one byte to later offsets.
-				cells = append(cells, "\t")
+			if cell != row.FirstChild() {
+				text.WriteByte('\t')
 			}
-			offset := 0
-			for _, c := range cells {
-				offset += len(c)
-			}
-			cellText, cellTokens := readerNodeTextTokens(cell, source)
+			offset := text.Len()
+			cellText, cellTokens, spans := readerNodeTextTokens(cell, source)
 			for _, tok := range cellTokens {
-				cellsTokens = append(cellsTokens, [2]int{tok[0] + offset, tok[1] + offset})
+				tokens = append(tokens, [2]int{tok[0] + offset, tok[1] + offset})
 			}
-			cells = append(cells, cellText)
-			// Images and links inside cells keep their refs as children;
-			// table text alone would silently drop them.
-			appendCellRefs(cell)
+			appendCellRefs(cell, spans, offset, nil)
+			text.WriteString(cellText)
 		}
-		rows = append(rows, strings.Join(cells, ""))
-		rowTokens = append(rowTokens, cellsTokens)
 	}
-	var builder strings.Builder
-	tokens = [][2]int{}
-	for index, row := range rows {
-		if index > 0 {
-			builder.WriteByte('\n')
-		}
-		offset := builder.Len()
-		for _, tok := range rowTokens[index] {
-			tokens = append(tokens, [2]int{tok[0] + offset, tok[1] + offset})
-		}
-		builder.WriteString(row)
-	}
-	return header, builder.String(), children, tokens
+	return header, text.String(), children, tokens
 }
 
 func htmlBlockText(block *ast.HTMLBlock, source []byte) string {
@@ -1269,8 +1348,7 @@ func htmlBlockText(block *ast.HTMLBlock, source []byte) string {
 	return builder.String()
 }
 
-func headingAnchor(heading *ast.Heading, source []byte, document *ReaderDocument) string {
-	title := readerNodeText(heading, source)
+func headingAnchor(title string, document *ReaderDocument) string {
 	slug := strings.Map(func(r rune) rune {
 		if unicode.IsLetter(r) || unicode.IsNumber(r) || r == '-' {
 			return unicode.ToLower(r)
@@ -1290,6 +1368,34 @@ func headingAnchor(heading *ast.Heading, source []byte, document *ReaderDocument
 	// Claim a unique name in the shared anchor registry so headings cannot
 	// collide with each other (foo, foo, foo-2) nor with block anchors.
 	return document.claimAnchor(slug)
+}
+
+func readerHeadingContainsMath(heading *ast.Heading) bool {
+	found := false
+	_ = ast.Walk(heading, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if _, ok := node.(*readerInlineMath); entering && ok {
+			found = true
+			return ast.WalkStop, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	return found
+}
+
+// Parsing a formula as one token changes how punctuation is flattened. Use
+// the legacy heading titles for anchor generation when a formula occurs in
+// a heading, so revision-pinned links work under either node vocabulary.
+func readerHeadingTitles(source []byte) map[int]string {
+	titles := map[int]string{}
+	legacy := readerMarkdown.Parser().Parse(text.NewReader(source))
+	_ = ast.Walk(legacy, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if heading, ok := node.(*ast.Heading); entering && ok && heading.Lines().Len() > 0 {
+			titles[heading.Lines().At(0).Start] = readerNodeText(heading, source)
+			return ast.WalkSkipChildren, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	return titles
 }
 
 func firstField(value string) string {

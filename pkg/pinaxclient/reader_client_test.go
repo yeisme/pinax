@@ -405,17 +405,17 @@ func TestReaderClientDiscoversRealBindingDigest(t *testing.T) {
 	if !strings.HasPrefix(manifest.Digest, "sha256:") || manifest.SchemaVersion != TransportManifestSchemaV1 {
 		t.Fatalf("manifest identity = %#v", manifest)
 	}
-	available := 0
+	available := map[string]bool{}
 	for _, capability := range manifest.Capabilities {
 		if !strings.HasPrefix(capability.ID, "reader.") {
 			continue
 		}
 		if len(capability.AvailableSurfaces) == 1 && capability.AvailableSurfaces[0] == "rest" {
-			available++
+			available[capability.ID] = true
 		}
 	}
-	if available != 14 {
-		t.Fatalf("reader capabilities with REST availability = %d, want 14", available)
+	if len(available) != 15 || !available["reader.meta"] {
+		t.Fatalf("expected 15 available REST reader capabilities including reader.meta, got %v", available)
 	}
 }
 

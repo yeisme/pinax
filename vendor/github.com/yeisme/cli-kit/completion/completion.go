@@ -41,6 +41,10 @@ type Options struct {
 	// DirectoryMode is used when the completion directory must be created.
 	// Zero means 0o755. Owners that keep completions private pass 0o700.
 	DirectoryMode os.FileMode
+	// FileName overrides the per-shell file name derived from Program. Owners
+	// that already shipped a different convention pass it so existing installs
+	// are updated in place instead of being orphaned at the old path.
+	FileName string
 }
 
 // Action is the requested operation.
@@ -80,6 +84,15 @@ func Marker(program string) string {
 
 // TargetPath resolves the completion file name for a shell.
 func TargetPath(directory, program, shell string) string {
+	return TargetPathNamed(directory, program, shell, "")
+}
+
+// TargetPathNamed is TargetPath with an explicit file-name override. An empty
+// override keeps the per-shell default derived from program.
+func TargetPathNamed(directory, program, shell, fileName string) string {
+	if fileName != "" {
+		return filepath.Join(directory, fileName)
+	}
 	switch shell {
 	case "zsh":
 		return filepath.Join(directory, "_"+program)
@@ -191,7 +204,7 @@ func payloadOf(program, shell, body string) (string, bool) {
 
 // Run executes the requested action.
 func Run(action Action, opts Options) (Report, error) {
-	report := Report{Shell: opts.Shell, TargetPath: TargetPath(opts.Directory, opts.Program, opts.Shell)}
+	report := Report{Shell: opts.Shell, TargetPath: TargetPathNamed(opts.Directory, opts.Program, opts.Shell, opts.FileName)}
 	if err := readState(&report, opts); err != nil {
 		return report, err
 	}

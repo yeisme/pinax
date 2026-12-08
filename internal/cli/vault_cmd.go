@@ -2,10 +2,12 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/yeisme/agentkit/selfupdate"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/dashboard"
 	"github.com/yeisme/pinax/internal/domain"
@@ -34,6 +36,9 @@ func addVaultCommands(root *cobra.Command, ctx commandBuildContext) {
 				return renderCommandError(cmd, ctx.outputMode(), "vault.doctor", "invalid_stale_after", parseErr.Error(), "Use a value such as 90d or 2160h")
 			}
 			projection, err := ctx.svc.VaultDoctor(cmd.Context(), app.VaultDoctorRequest{VaultPath: *ctx.vaultPath, StaleAfter: duration})
+			if err == nil {
+				enrichDoctorWithPathShadows(&projection)
+			}
 			return ctx.renderProjection(cmd, projection, err)
 		},
 	}
@@ -255,4 +260,21 @@ func localVaultAliasCompletion(cmd *cobra.Command, args []string, toComplete str
 	}
 	sort.Strings(items)
 	return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
+}
+
+func enrichDoctorWithPathShadows(projection *domain.Projection) {
+	if projection == nil {
+		return
+	}
+	shadows, _ := selfupdate.DetectPathShadows("pinax", os.Getenv("PATH"))
+	if shadows == nil {
+		shadows = []selfupdate.PathShadow{}
+	}
+	if projection.Facts == nil {
+		projection.Facts = map[string]string{}
+	}
+	projection.Facts["path_shadows"] = fmt.Sprint(len(shadows))
+	if dataMap, ok := projection.Data.(map[string]any); ok {
+		dataMap["path_shadows"] = shadows
+	}
 }

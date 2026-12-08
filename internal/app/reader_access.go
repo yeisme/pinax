@@ -134,11 +134,12 @@ func readerScanNotes(root string) ([]domain.Note, error) {
 		if readErr != nil {
 			return readErr
 		}
-		meta, _, _ := markdownnote.ParseFrontmatter(content)
+		meta, body, _ := markdownnote.ParseFrontmatter(content)
 		if !isPinaxNoteFrontmatter(meta) {
 			return nil
 		}
 		note := parseNote(filepath.ToSlash(rel), string(content))
+		retainReaderBody(&note, body)
 		note.ContentDigest = collaborationRevision(string(content))
 		note.RawSizeBytes = int64(len(content))
 		if isSystemIndexNote(note) {
@@ -463,14 +464,21 @@ func readerIndexGate(root string, notes []domain.Note) (noteindex.Status, error)
 	if err != nil {
 		return status, ReaderError("index_unavailable", "Reader requests require a readable local index", "Run pinax index refresh --vault <vault> as the owner")
 	}
+	if statusErr := readerIndexStatusError(status); statusErr != nil {
+		return status, statusErr
+	}
+	return status, nil
+}
+
+func readerIndexStatusError(status noteindex.Status) *domain.CommandError {
 	switch status.Status {
 	case "fresh", "stale", "partial":
 		// partial = readable index with non-blocking inconsistencies (e.g.
 		// a missing text projection row): the response surfaces
 		// index_state=partial with the watermark instead of failing.
-		return status, nil
+		return nil
 	default:
-		return status, ReaderError("index_unavailable", "Reader requests require an existing local index", "Run pinax index refresh --vault <vault> as the owner")
+		return ReaderError("index_unavailable", "Reader requests require an existing local index", "Run pinax index refresh --vault <vault> as the owner")
 	}
 }
 
@@ -654,9 +662,9 @@ func (s *Service) ReaderNotes(_ context.Context, req ReaderNotesRequest) (domain
 	return projection, nil
 }
 
-// ReaderSearch runs keyword search against the loaded notes. No model, no
-// lazy rebuild, and the query text never enters facts or evidence.
-func (s *Service) ReaderSearch(_ context.Context, req ReaderSearchRequest) (domain.Projection, error) {
+// ReaderSearch combines keyword matching with optional local index filters.
+// No model, no lazy rebuild, and the query text never enters facts or evidence.
+func (s *Service) ReaderSearch(ctx context.Context, req ReaderSearchRequest) (domain.Projection, error) {
 	command := "reader.search"
 	root, err := cleanVaultPath(req.VaultPath)
 	if err != nil {
@@ -671,6 +679,11 @@ func (s *Service) ReaderSearch(_ context.Context, req ReaderSearchRequest) (doma
 		err := ReaderError("reader_request_invalid", "search query must be 1-512 characters after trimming", "")
 		return domain.NewErrorProjection(command, err), err
 	}
+	now := s.currentTimeUTC()
+	dsl, dslErr := parseReaderSearchDSL(queryText, now)
+	if dslErr != nil {
+		return domain.NewErrorProjection(command, dslErr), dslErr
+	}
 	req.Query.Sort = "relevance_desc"
 	query, queryErr := NormalizeReaderPageQuery(req.Query, []string{"relevance_desc"}, "relevance_desc")
 	if queryErr != nil {
@@ -684,50 +697,74 @@ func (s *Service) ReaderSearch(_ context.Context, req ReaderSearchRequest) (doma
 		return errorProjection(command, err), err
 	}
 	notes = ordinaryNotes(notes)
-	status, err := readerIndexGate(root, notes)
-	if err != nil {
-		return domain.NewErrorProjection(command, err.(*domain.CommandError)), err
-	}
-	watermark := readerWatermark(status, notes)
-	notes = filterReaderNotes(notes, query)
-
-	// Keyword match over title/tags/body with stable relevance ordering; no
-	// model calls, no external service, no fallback scanning beyond the
-	// already-loaded readonly note set.
-	hits := readerKeywordMatch(notes, queryText)
-
 	queryDigest := readerQueryDigest(query, "search", queryText)
+	var status noteindex.Status
+	var watermark string
+	var cursorWatermark string
+	if dsl.hasFilters() {
+		var indexed map[string]noteindex.ReaderSearchProjection
+		status, indexed = noteindex.ReadReaderSearchProjections(ctx, root, notes, len(dsl.tags) != 0, dsl.needsText())
+		if gateErr := readerIndexStatusError(status); gateErr != nil {
+			return domain.NewErrorProjection(command, gateErr), gateErr
+		}
+		watermark = readerWatermark(status, notes)
+		notes, err = dsl.filter(ctx, filterReaderNotes(notes, query), indexed)
+		if err != nil {
+			return errorProjection(command, err), err
+		}
+		// A rolling date filter can cross a result boundary without any
+		// vault edits. Bind the cursor to the actual eligible revisions.
+		cursorWatermark = readerNavigationDigest([]string{watermark, readerWatermark(status, notes)})
+		queryDigest = readerNavigationDigest([]string{queryDigest, queryText})
+	} else {
+		status, err = readerIndexGate(root, notes)
+		if err != nil {
+			return domain.NewErrorProjection(command, err.(*domain.CommandError)), err
+		}
+		watermark = readerWatermark(status, notes)
+		cursorWatermark = watermark
+		notes = filterReaderNotes(notes, query)
+	}
+
+	// Keyword relevance remains title > tags > body, including when a
+	// caller combines a phrase with one or more filters.
+	hits := readerKeywordMatch(notes, dsl.text)
+
 	var cursor readerCursor
 	if query.Cursor != "" {
-		cursor, err = decodeReaderCursor(query.Cursor, req.CursorSecret, req.Session, queryDigest, watermark)
+		cursor, err = decodeReaderCursor(query.Cursor, req.CursorSecret, req.Session, queryDigest, cursorWatermark)
 		if err != nil {
 			return domain.NewErrorProjection(command, err.(*domain.CommandError)), err
 		}
 	}
-	page := readerHitsPage(hits, cursor, query.Limit)
+	page := readerHitsPage(hits, cursor, query.Limit+1)
+	more := len(page) > query.Limit
+	if more {
+		page = page[:query.Limit]
+	}
 	items := make([]ReaderNoteCard, 0, len(page))
 	snippets := make([]ReaderSearchSnippet, 0, len(page))
 	for _, hit := range page {
 		items = append(items, readerNoteCard(hit.note))
 		snippets = append(snippets, ReaderSearchSnippet{
 			ObjectID: hit.note.ID,
-			Snippet:  readerSnippet(hit.note, queryText),
+			Snippet:  readerSnippet(hit.note, dsl.text),
 		})
 	}
 	results := ReaderSearchResults{
 		Items:          items,
 		Snippets:       snippets,
-		ObservedAt:     readerObservedAt(s.currentTimeUTC()),
+		ObservedAt:     readerObservedAt(now),
 		IndexWatermark: watermark,
 		IndexState:     ReaderIndexState{Status: readerIndexStateStatus(status.Status), Watermark: watermark, Generation: int64(status.Notes)},
 	}
-	if len(page) == query.Limit && len(hits) > 0 {
+	if more {
 		last := page[len(page)-1]
 		next, err := encodeReaderCursor(readerCursor{
 			Version:       1,
 			SessionDigest: req.Session.scopeDigest(),
 			QueryDigest:   queryDigest,
-			Watermark:     watermark,
+			Watermark:     cursorWatermark,
 			LastSortValue: strconv.Itoa(last.score),
 			LastObjectID:  last.note.ID,
 		}, req.CursorSecret, req.Session)
@@ -991,6 +1028,10 @@ func readerKeywordMatch(notes []domain.Note, query string) []readerSearchHit {
 	needle := strings.ToLower(query)
 	hits := make([]readerSearchHit, 0)
 	for _, note := range notes {
+		if needle == "" {
+			hits = append(hits, readerSearchHit{note: note})
+			continue
+		}
 		score := 0
 		if strings.Contains(strings.ToLower(note.Title), needle) {
 			score += 10

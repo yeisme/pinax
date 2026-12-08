@@ -180,7 +180,10 @@ func (s *Service) InboxList(ctx context.Context, req VaultRequest) (domain.Proje
 	return projection, err
 }
 
-func (s *Service) InboxTriage(_ context.Context, req InboxTriageRequest) (domain.Projection, error) {
+func (s *Service) InboxTriage(ctx context.Context, req InboxTriageRequest) (domain.Projection, error) {
+	if strings.EqualFold(strings.TrimSpace(req.Status), "discarded") {
+		return s.transitionNoteLifecycle(ctx, req.VaultPath, req.NoteRef, "discarded", "", "", "", req.Yes, req.DryRun, "inbox.triage", "Inbox note discarded.")
+	}
 	root, note, path, content, meta, _, err := loadMutableNote(req.VaultPath, req.NoteRef)
 	if err != nil {
 		return errorProjection("inbox.triage", err), err
@@ -189,6 +192,9 @@ func (s *Service) InboxTriage(_ context.Context, req InboxTriageRequest) (domain
 	if group == "" {
 		err := &domain.CommandError{Code: "group_required", Message: "inbox triage requires --group", Hint: "pinax inbox triage <note> --group <group> --vault <vault>"}
 		return domain.NewErrorProjection("inbox.triage", err), err
+	}
+	if err := validateProjectSlug(group); err != nil {
+		return errorProjection("inbox.triage", err), err
 	}
 	folder, err := validateOptionalNoteFolder(req.Folder)
 	if err != nil {
@@ -212,6 +218,13 @@ func (s *Service) InboxTriage(_ context.Context, req InboxTriageRequest) (domain
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errorProjection("inbox.triage", err), err
 	}
+	if req.DryRun {
+		projection := domain.NewProjection("inbox.triage", "Inbox triage planned.")
+		projection.Facts["writes"] = "false"
+		projection.Facts["path"] = note.Path
+		projection.Facts["planned_path"] = targetRel
+		return projection, nil
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	meta["project"] = group
 	meta["folder"] = folder
@@ -226,18 +239,21 @@ func (s *Service) InboxTriage(_ context.Context, req InboxTriageRequest) (domain
 	if err := commitNoteContent(path, target, updated); err != nil {
 		return errorProjection("inbox.triage", err), err
 	}
-	if err := refreshIndex(root); err != nil {
+	event, err := recordLifecycleChange(ctx, root, "inbox.triage", domain.RecordEventNoteMoved, parseNote(targetRel, updated), note.Path, "", func() error {
+		return commitNoteContent(target, path, content)
+	})
+	if err != nil {
 		return errorProjection("inbox.triage", err), err
 	}
 	appendEventWarned(root, "inbox.triage", "success", map[string]string{"from": note.Path, "to": targetRel})
 	projection := noteMutationProjection("inbox.triage", "Inbox note triaged.", targetRel, meta)
 	projection.Facts["path"] = targetRel
+	applyRecordEventFacts(&projection, event)
 	projection.Facts["group"] = group
 	projection.Facts["project"] = group
 	projection.Facts["folder"] = folder
 	projection.Facts["kind"] = meta["kind"]
 	projection.Facts["status"] = meta["status"]
-	projection.Facts["index_updated"] = "true"
 	projection.Evidence = []string{targetRel, filepath.ToSlash(filepath.Join(".pinax", "index.sqlite"))}
-	return projection, nil
+	return finalizeNoteMutationIndex(root, projection), nil
 }

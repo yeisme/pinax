@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -236,6 +238,22 @@ func appendNoteRecordEvent(ctx context.Context, root string, kind domain.RecordE
 		return domain.RecordEvent{}, ensureErr
 	}
 	return svc.AppendEvent(ctx, event)
+}
+
+// Lifecycle operations can recur after a restore. Give each actual mutation its
+// own key. If only writing a derived ledger file failed, replay the committed
+// event; if the event never landed, put the Markdown back.
+func recordLifecycleChange(ctx context.Context, root, command string, kind domain.RecordEventKind, note domain.Note, oldPath, trashPath string, undo func() error) (domain.RecordEvent, error) {
+	key := command + ":" + rand.Text()
+	event, err := appendNoteRecordEvent(ctx, root, kind, key, note, oldPath, func(e *domain.RecordEvent) { e.TrashPath = trashPath })
+	if err == nil {
+		return event, nil
+	}
+	if event.Seq == 0 {
+		return domain.RecordEvent{}, errors.Join(err, undo())
+	}
+	_, replayErr := records.NewService(root).Replay(context.WithoutCancel(ctx))
+	return event, replayErr
 }
 
 func applyRecordEventFacts(projection *domain.Projection, event domain.RecordEvent) {

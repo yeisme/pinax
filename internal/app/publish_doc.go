@@ -829,24 +829,12 @@ func stripPublishDocDuplicateTitle(body, title string) string {
 
 func readPublishDocFolderMapping(root string, target domain.PublishDocTarget, remotePath string) (domain.PublishDocFolderMapping, error) {
 	path := filepath.Join(publishDocRoot(root), "folders", string(target), sanitizePublishDocID(remotePath)+".json")
-	body, err := os.ReadFile(path)
-	if err != nil {
-		return domain.PublishDocFolderMapping{}, err
-	}
-	var mapping domain.PublishDocFolderMapping
-	if err := json.Unmarshal(body, &mapping); err != nil {
-		return domain.PublishDocFolderMapping{}, err
-	}
-	return mapping, nil
+	return readJSONFile[domain.PublishDocFolderMapping](path, nil)
 }
 
 func writePublishDocFolderMapping(root string, mapping domain.PublishDocFolderMapping) error {
-	body, err := json.MarshalIndent(mapping, "", "  ")
-	if err != nil {
-		return err
-	}
 	path := filepath.Join(publishDocRoot(root), "folders", string(mapping.Target), sanitizePublishDocID(mapping.RemotePath)+".json")
-	return writePublishFile(path, append(body, '\n'))
+	return writeJSONAsset(path, mapping)
 }
 
 func ensurePublishDocLarkFolder(ctx context.Context, root string, profile domain.PublishDocProfile, remotePath string) (string, *domain.CommandError) {
@@ -1218,79 +1206,36 @@ func readPublishDocProfile(root string, target domain.PublishDocTarget) (domain.
 }
 
 func writePublishDocPackage(root string, pkg domain.PublishDocPackage) error {
-	body, err := json.MarshalIndent(pkg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePublishFile(filepath.Join(publishDocRoot(root), "packages", pkg.ID+".json"), append(body, '\n'))
+	return writeJSONAsset(filepath.Join(publishDocRoot(root), "packages", pkg.ID+".json"), pkg)
 }
 
 func readPublishDocPackage(root, id string) (domain.PublishDocPackage, error) {
 	if strings.TrimSpace(id) == "" {
 		return domain.PublishDocPackage{}, &domain.CommandError{Code: "publish_package_required", Message: "Publish package is required", Hint: "Use --package <package-id>"}
 	}
-	body, err := os.ReadFile(filepath.Join(publishDocRoot(root), "packages", id+".json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return domain.PublishDocPackage{}, &domain.CommandError{Code: "publish_package_not_found", Message: "Publish package not found", Hint: "Run pinax publish doc prepare first"}
-	}
-	if err != nil {
-		return domain.PublishDocPackage{}, err
-	}
-	var pkg domain.PublishDocPackage
-	if err := json.Unmarshal(body, &pkg); err != nil {
-		return domain.PublishDocPackage{}, err
-	}
-	return pkg, nil
+	return readJSONFile[domain.PublishDocPackage](
+		filepath.Join(publishDocRoot(root), "packages", id+".json"),
+		&domain.CommandError{Code: "publish_package_not_found", Message: "Publish package not found", Hint: "Run pinax publish doc prepare first"},
+	)
 }
 
 func writePublishDocMapping(root string, mapping domain.PublishDocMapping) error {
-	body, err := json.MarshalIndent(mapping, "", "  ")
-	if err != nil {
-		return err
-	}
 	path := filepath.Join(publishDocRoot(root), "mappings", sanitizePublishDocID(mapping.NoteID), string(mapping.Target)+".json")
-	return writePublishFile(path, append(body, '\n'))
+	return writeJSONAsset(path, mapping)
 }
 
 func readPublishDocMapping(root, noteID string, target domain.PublishDocTarget) (domain.PublishDocMapping, error) {
-	body, err := os.ReadFile(filepath.Join(publishDocRoot(root), "mappings", sanitizePublishDocID(noteID), string(target)+".json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return domain.PublishDocMapping{}, &domain.CommandError{Code: "publish_mapping_not_found", Message: "Document publish mapping was not found", Hint: "Run pinax publish doc push first"}
-	}
-	if err != nil {
-		return domain.PublishDocMapping{}, err
-	}
-	var mapping domain.PublishDocMapping
-	if err := json.Unmarshal(body, &mapping); err != nil {
-		return domain.PublishDocMapping{}, err
-	}
-	return mapping, nil
+	path := filepath.Join(publishDocRoot(root), "mappings", sanitizePublishDocID(noteID), string(target)+".json")
+	return readJSONFile[domain.PublishDocMapping](
+		path,
+		&domain.CommandError{Code: "publish_mapping_not_found", Message: "Document publish mapping was not found", Hint: "Run pinax publish doc push first"},
+	)
 }
 
 func listPublishDocMappings(root, target string) ([]domain.PublishDocMapping, error) {
-	dir := filepath.Join(publishDocRoot(root), "mappings")
-	var mappings []domain.PublishDocMapping
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		return mappings, nil
-	}
-	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			return err
-		}
-		body, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		var mapping domain.PublishDocMapping
-		if err := json.Unmarshal(body, &mapping); err != nil {
-			return err
-		}
-		if target == "" || string(mapping.Target) == target {
-			mappings = append(mappings, mapping)
-		}
-		return nil
+	return readJSONFilesInDir(filepath.Join(publishDocRoot(root), "mappings"), func(mapping domain.PublishDocMapping) bool {
+		return target == "" || string(mapping.Target) == target
 	})
-	return mappings, err
 }
 
 func writePublishDocReceipt(root, command, noteID, packageID string, target domain.PublishDocTarget, status, externalURL string) error {

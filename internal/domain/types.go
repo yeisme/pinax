@@ -390,6 +390,9 @@ type Note struct {
 	// pinax://note URIs interop across reader and legacy surfaces.
 	// Transport only; never serialized.
 	ContentDigest string `json:"-"`
+	// ReaderSourceBody retains significant Markdown whitespace for the human
+	// reader. The legacy Body and index projection trim surrounding whitespace.
+	ReaderSourceBody string `json:"-"`
 	// RawSizeBytes is the raw source file size; OversizedSource marks a
 	// source beyond the interactive reading budget that was never fully
 	// loaded or parsed by the reader. Transport only; never serialized.

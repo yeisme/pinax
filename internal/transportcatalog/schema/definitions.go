@@ -1,5 +1,7 @@
 package schema
 
+import "sync"
+
 const (
 	actionV1               = "pinax.action.v1"
 	projectionWarningV1    = "pinax.projection_warning.v1"
@@ -10,7 +12,9 @@ const (
 	ownerActionV1          = "pinax.owner_action.v1"
 )
 
-var defaultRegistry = mustRegistry(defaultDefinitions())
+var getDefaultRegistry = sync.OnceValue(func() *Registry {
+	return mustRegistry(defaultDefinitions())
+})
 
 func mustRegistry(definitions []Definition) *Registry {
 	registry, err := New(definitions...)
@@ -24,7 +28,9 @@ func defaultDefinitions() []Definition {
 	definitions := coreDefinitions()
 	definitions = append(definitions, mcpRequestDefinitions()...)
 	definitions = append(definitions, readerDefinitions()...)
+	definitions = append(definitions, readerMetaDefinitions()...)
 	definitions = append(definitions, writerDefinitions()...)
+	definitions = append(definitions, writerEditorEditDefinitions()...)
 	definitions = append(definitions, writerEditorSourceDefinitions()...)
 	definitions = append(definitions, readerNavigationDefinitions()...)
 	definitions = append(definitions, writerDailyDefinitions()...)

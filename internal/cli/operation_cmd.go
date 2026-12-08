@@ -31,6 +31,4 @@ func addOperationCommands(root *cobra.Command, ctx commandBuildContext) {
 	}
 	operationCmd.AddCommand(showCmd, reconcileCmd)
 	root.AddCommand(operationCmd)
-	registerRemoteCommand(remoteCommandSpec{CommandPath: "operation show", Method: "Pinax.Operation.Get", ArgParams: []string{"operation_id"}})
-	registerRemoteCommand(remoteCommandSpec{CommandPath: "operation reconcile", Method: "Pinax.Operation.Reconcile", ArgParams: []string{"operation_id"}})
 }

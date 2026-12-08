@@ -17,7 +17,11 @@ import (
 	"github.com/yeisme/pinax/internal/sqlitedsn"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = "unknown"
+	builtAt = "unknown"
+)
 
 func main() {
 	root := newRootCommand()
@@ -37,7 +41,12 @@ func main() {
 }
 
 func newRootCommand() *cobra.Command {
-	return cli.NewRootCommandWithDeps(cli.Deps{Version: version, Service: newRootService()})
+	return cli.NewRootCommandForArgs(cli.Deps{
+		Version:        version,
+		Commit:         commit,
+		BuiltAt:        builtAt,
+		ServiceFactory: newRootService,
+	}, os.Args[1:])
 }
 
 // newRootService applies a deterministic frozen clock only inside the test

@@ -154,6 +154,8 @@ func (s *Server) handleReaderNoteItem(w http.ResponseWriter, r *http.Request) {
 		s.handleReaderRichPage(w, r, objectID, true)
 	case "rich-document":
 		s.handleReaderRichDocument(w, r, objectID)
+	case "meta":
+		s.handleReaderMeta(w, r, objectID)
 	case "document":
 		s.handleReaderDocument(w, r, objectID)
 	case "links":
@@ -175,7 +177,12 @@ func (s *Server) handleReaderDocument(w http.ResponseWriter, r *http.Request, ob
 		return
 	}
 	query := r.URL.Query()
+	if profiles, ok := query["node_profile"]; ok && (len(profiles) != 1 || profiles[0] != "editor") {
+		writeReaderError(w, r, "reader.document", app.ReaderError("reader_request_invalid", "Unknown or repeated document node profile", ""), http.StatusBadRequest)
+		return
+	}
 	projection, err := s.service.ReaderDocument(r.Context(), app.ReaderDocumentRequest{
+		NodeProfile:   query.Get("node_profile"),
 		VaultPath:     s.vault,
 		Session:       s.readerSessionInfo(r),
 		ObjectID:      objectID,

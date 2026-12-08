@@ -95,24 +95,29 @@ type ReaderSearchResults struct {
 }
 
 type ReaderOutlineEntry struct {
-	Anchor string `json:"anchor"`
-	Title  string `json:"title"`
-	Level  int    `json:"level"`
+	PositionRatio *float64 `json:"position_ratio,omitempty"`
+	Anchor        string   `json:"anchor"`
+	Title         string   `json:"title"`
+	Level         int      `json:"level"`
 }
 
 type ReaderDocumentNode struct {
-	Type          string               `json:"type"`
-	Anchor        string               `json:"anchor"`
-	Text          string               `json:"text,omitempty"`
-	Children      []ReaderDocumentNode `json:"children,omitempty"`
-	Ref           string               `json:"ref,omitempty"`
-	Language      string               `json:"language,omitempty"`
-	Alt           string               `json:"alt,omitempty"`
-	BlockAnchor   string               `json:"block_anchor,omitempty"`
-	FragmentIndex int                  `json:"fragment_index,omitempty"`
-	LastFragment  bool                 `json:"last_fragment,omitempty"`
-	OriginalType  string               `json:"original_type,omitempty"`
-	Header        []string             `json:"header,omitempty"`
+	SpanStart        *int                 `json:"span_start,omitempty"`
+	SpanEnd          *int                 `json:"span_end,omitempty"`
+	SpanHeaderIndex  *int                 `json:"span_header_index,omitempty"`
+	Type             string               `json:"type"`
+	InferredLanguage string               `json:"inferred_language,omitempty"`
+	Anchor           string               `json:"anchor"`
+	Text             string               `json:"text,omitempty"`
+	Children         []ReaderDocumentNode `json:"children,omitempty"`
+	Ref              string               `json:"ref,omitempty"`
+	Language         string               `json:"language,omitempty"`
+	Alt              string               `json:"alt,omitempty"`
+	BlockAnchor      string               `json:"block_anchor,omitempty"`
+	FragmentIndex    int                  `json:"fragment_index,omitempty"`
+	LastFragment     bool                 `json:"last_fragment,omitempty"`
+	OriginalType     string               `json:"original_type,omitempty"`
+	Header           []string             `json:"header,omitempty"`
 	// Fence semantics (owner-registered read-only handlers): the fence
 	// name, its bounded payload, and explicit failure diagnostics.
 	Fence      string          `json:"fence,omitempty"`
@@ -128,6 +133,7 @@ type ReaderDocumentWarning struct {
 }
 
 type ReaderDocumentPage struct {
+	Stats           *ReaderStats            `json:"stats,omitempty"`
 	SchemaVersion   string                  `json:"schema_version"`
 	ObjectID        string                  `json:"object_id"`
 	Revision        string                  `json:"revision"`
@@ -243,6 +249,7 @@ func (c *Client) ReaderSearch(ctx context.Context, queryText string, query Reade
 
 // ReaderDocumentRequest selects one page of the human reading projection.
 type ReaderDocumentRequest struct {
+	NodeProfile   string
 	ObjectID      string
 	Revision      string
 	Cursor        string
@@ -258,7 +265,11 @@ func (c *Client) ReaderDocument(ctx context.Context, request ReaderDocumentReque
 	if request.Cursor != "" && request.Anchor != "" {
 		return ReaderDocumentPage{}, newError(CodeRequestInvalid, "Pinax reader document cursor and anchor are mutually exclusive", nil)
 	}
+	if request.NodeProfile != "" && request.NodeProfile != "editor" {
+		return ReaderDocumentPage{}, newError(CodeRequestInvalid, "Unknown document node profile", nil)
+	}
 	values := url.Values{}
+	readerSetIfPresent(values, "node_profile", request.NodeProfile)
 	readerSetIfPresent(values, "revision", request.Revision)
 	readerSetIfPresent(values, "cursor", request.Cursor)
 	readerSetIfPresent(values, "anchor", request.Anchor)

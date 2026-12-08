@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -244,11 +243,7 @@ func saveRenderRun(scope string, receipt renderRunReceipt, body string) (renderR
 	if err := os.WriteFile(filepath.Join(dir, "rendered.md"), []byte(body), 0o644); err != nil {
 		return renderRunReceipt{}, err
 	}
-	b, err := json.MarshalIndent(receipt, "", "  ")
-	if err != nil {
-		return renderRunReceipt{}, err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "receipt.json"), append(b, '\n'), 0o644); err != nil {
+	if err := writeJSONAsset(filepath.Join(dir, "receipt.json"), receipt); err != nil {
 		return renderRunReceipt{}, err
 	}
 	idx, _ := loadRenderRunIndex(scope)
@@ -307,38 +302,15 @@ func noteRenderRunScope(root, notePath string) (string, error) {
 }
 
 func loadRenderRunIndex(scope string) (renderRunIndex, error) {
-	b, err := os.ReadFile(filepath.Join(scope, "index.json"))
-	if err != nil {
-		return renderRunIndex{}, err
-	}
-	var idx renderRunIndex
-	if err := json.Unmarshal(b, &idx); err != nil {
-		return renderRunIndex{}, err
-	}
-	return idx, nil
+	return readJSONFile[renderRunIndex](filepath.Join(scope, "index.json"), nil)
 }
 
 func saveRenderRunIndex(scope string, idx renderRunIndex) error {
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(idx, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(scope, "index.json"), append(b, '\n'), 0o644)
+	return writeJSONAsset(filepath.Join(scope, "index.json"), idx)
 }
 
 func readRenderRunReceipt(path string) (renderRunReceipt, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return renderRunReceipt{}, err
-	}
-	var receipt renderRunReceipt
-	if err := json.Unmarshal(b, &receipt); err != nil {
-		return renderRunReceipt{}, err
-	}
-	return receipt, nil
+	return readJSONFile[renderRunReceipt](path, nil)
 }
 
 func templateRunArgs(req TemplateRequest) map[string]string {

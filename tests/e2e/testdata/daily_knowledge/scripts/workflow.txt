@@ -14,7 +14,7 @@ exec pinax inbox review --limit 1 --vault vault --agent
 stdout 'fact.returned=1'
 exec pinax search show compiled --vault vault --json
 stdout '"name":"open"'
-exec pinax note preview compiled --vault vault
+exec pinax note preview compiled --display body --vault vault
 stdout 'original-word'
 exec pinax note attachments compiled --vault vault --json
 exec pinax note links compiled --vault vault --json

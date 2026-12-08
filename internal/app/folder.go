@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -694,16 +693,10 @@ func collectFolders(root string, includeEmpty bool, maxDepth int) ([]domain.Fold
 }
 
 func loadFolderRegistry(root string) (domain.FolderRegistry, error) {
-	registry := domain.FolderRegistry{SchemaVersion: folderRegistrySchemaVersion, Folders: []domain.FolderRecord{}}
-	b, err := os.ReadFile(folderRegistryPath(root))
-	if errors.Is(err, os.ErrNotExist) {
-		return registry, nil
-	}
-	if err != nil {
-		return registry, err
-	}
-	if err := json.Unmarshal(b, &registry); err != nil {
-		return registry, err
+	fallback := domain.FolderRegistry{SchemaVersion: folderRegistrySchemaVersion, Folders: []domain.FolderRecord{}}
+	registry, ok, err := readJSONFileOptional(folderRegistryPath(root), fallback)
+	if err != nil || !ok {
+		return fallback, err
 	}
 	if registry.SchemaVersion == "" {
 		registry.SchemaVersion = folderRegistrySchemaVersion
@@ -732,15 +725,7 @@ func loadFolderRegistry(root string) (domain.FolderRegistry, error) {
 func saveFolderRegistry(root string, registry domain.FolderRegistry) error {
 	registry.SchemaVersion = folderRegistrySchemaVersion
 	sort.Slice(registry.Folders, func(i, j int) bool { return registry.Folders[i].Path < registry.Folders[j].Path })
-	if err := os.MkdirAll(filepath.Dir(folderRegistryPath(root)), 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(registry, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	return os.WriteFile(folderRegistryPath(root), b, 0o644)
+	return writeJSONAsset(folderRegistryPath(root), registry)
 }
 
 func folderRegistryPath(root string) string {

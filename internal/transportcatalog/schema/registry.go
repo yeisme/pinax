@@ -73,7 +73,7 @@ func New(definitions ...Definition) (*Registry, error) {
 }
 
 func Default() *Registry {
-	return defaultRegistry.clone()
+	return getDefaultRegistry().clone()
 }
 
 func (r *Registry) Lookup(id string) (map[string]any, bool) {

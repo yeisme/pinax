@@ -202,7 +202,11 @@ func TestRenderedNoteAttachmentPreviewCLI(t *testing.T) {
 	writeCLIFixture(t, filepath.Join(root, "notes", "diagram.png"), "png-bytes")
 	writeCLIFixture(t, filepath.Join(root, "notes", "alpha.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_alpha\ntitle: Alpha\n---\n\n# Alpha\n\n![[spec.md]]\n![[transcript.txt]]\n![[diagram.png]]\n")
 
-	renderedOut := runCLI(t, "note", "show", "Alpha", "--view", "rendered", "--embed-attachments", "markdown", "--vault", root, "--json")
+	bounded := runCLI(t, "note", "show", "Alpha", "--view", "rendered", "--embed-attachments", "markdown", "--vault", root, "--json")
+	if strings.Contains(bounded, "Inline spec body") || !strings.Contains(bounded, "embedded_assets") {
+		t.Fatalf("default rendered projection should expose only attachment metadata: %s", bounded)
+	}
+	renderedOut := runCLI(t, "note", "show", "Alpha", "--view", "rendered", "--embed-attachments", "markdown", "--display", "body", "--vault", root, "--json")
 	if !strings.Contains(renderedOut, "Inline spec body") || !strings.Contains(renderedOut, "pinax asset show diagram.png") || !strings.Contains(renderedOut, "embedded_assets") {
 		t.Fatalf("rendered attachment preview:\n%s", renderedOut)
 	}
@@ -214,7 +218,7 @@ func TestRenderedNoteAttachmentPreviewCLI(t *testing.T) {
 	if !strings.Contains(textOut, "truncated") {
 		t.Fatalf("text attachment bounded preview:\n%s", textOut)
 	}
-	previewOut := runCLI(t, "note", "preview", "Alpha", "--embed-attachments", "markdown", "--vault", root, "--json")
+	previewOut := runCLI(t, "note", "preview", "Alpha", "--embed-attachments", "markdown", "--display", "body", "--vault", root, "--json")
 	if !strings.Contains(previewOut, "\"command\":\"note.preview\"") || !strings.Contains(previewOut, "Inline spec body") {
 		t.Fatalf("note preview output:\n%s", previewOut)
 	}

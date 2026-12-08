@@ -55,7 +55,7 @@ exec grep -q '"display":"calendar"' calendar-render.json
 exec grep -q '"calendar_events":"' calendar-render.json
 
 exec sh -c 'printf "%s\n" "---" "schema_version: pinax.note.v1" "note_id: note_dashboard" "title: Dashboard" "status: active" "---" "" "# Dashboard" "" "\`\`\`pinax-dataview active" "TABLE title, status FROM #pinax LIMIT 5" "\`\`\`" "" "<!-- pinax:managed name=active -->" "DATAVIEW_DATABASE_BODY_SENTINEL" "<!-- /pinax:managed -->" "" "user text" > vault/dashboard.md'
-exec sh -c 'pinax note preview Dashboard --vault vault --json > preview.json'
+exec sh -c 'pinax note preview Dashboard --display body --vault vault --json > preview.json'
 validate-json-envelope preview.json
 exec grep -q '| Active | active |' preview.json
 exec grep -q 'DATAVIEW_DATABASE_BODY_SENTINEL' vault/dashboard.md

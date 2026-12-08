@@ -32,7 +32,7 @@ const readerRichTotalPayloadBytes = 256 * 1024
 // inert base builder. No fence-handler registry is accepted at this boundary.
 func BuildReaderRichDocument(body string) (ReaderRichDocument, error) {
 	result := ReaderRichDocument{Annotations: []ReaderRichAnnotation{}, Embeds: []ReaderEmbedCandidate{}}
-	document, err := buildReaderDocument(body, nil, &result.Annotations, &result.Embeds)
+	document, err := buildReaderDocument(body, nil, &result.Annotations, &result.Embeds, readerDocumentOptions{})
 	if err != nil {
 		return ReaderRichDocument{}, err
 	}

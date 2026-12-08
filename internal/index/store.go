@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yeisme/pinax/internal/domain"
@@ -23,6 +25,7 @@ const SchemaVersion = "pinax.index.v2"
 const PropertySchemaVersion = "pinax.properties.v1"
 
 const defaultIndexBatchSize = 500
+const defaultIndexInsertBatchSize = 1000
 
 type (
 	IndexMetaRecord            = model.IndexMetaRecord
@@ -236,41 +239,8 @@ func Rebuild(root string, notes []domain.Note) (Counts, error) {
 			return err
 		}
 		linkResolver := notelinks.BuildResolverSnapshot(notes)
-		noteRecords := make([]*model.NoteRecord, 0, len(notes))
-		textRecords := make([]*model.NoteTextRecord, 0, len(notes))
-		tagRecords := make([]*model.TagRecord, 0)
-		tokenRecords := make([]*model.SearchTokenRecord, 0)
-		linkRecords := make([]*model.LinkRecord, 0)
-		attachmentRecords := make([]*model.AttachmentRecord, 0)
-		assetLinkRecords := make([]*model.AssetLinkRecord, 0)
-		for _, note := range notes {
-			record := noteRecordFromDomain(note, 0, 0)
-			noteRecords = append(noteRecords, &record)
-			counts.Notes++
-			textRecords = append(textRecords, &model.NoteTextRecord{ObjectID: note.ID, NotePath: note.Path, TitleText: note.Title, BodyText: note.Body, Excerpt: excerpt(note.Body), WordCount: len(tokens(note.Body))})
-			for _, tag := range uniqueTags(note) {
-				tagRecords = append(tagRecords, &model.TagRecord{ObjectID: note.ID, NotePath: note.Path, Tag: tag})
-				counts.Tags++
-			}
-			for _, token := range noteTokens(note) {
-				tokenRecords = append(tokenRecords, &model.SearchTokenRecord{ObjectID: note.ID, NotePath: note.Path, Token: token.Token, Field: token.Field, Count: token.Count, Weight: token.Weight})
-				counts.Tokens++
-			}
-			for _, link := range noteLinks(note, linkResolver) {
-				linkRecord := link
-				linkRecords = append(linkRecords, &linkRecord)
-				counts.Links++
-			}
-			for _, attachment := range noteAttachments(root, note) {
-				attachmentRecord := attachment
-				attachmentRecords = append(attachmentRecords, &attachmentRecord)
-				counts.Attachments++
-			}
-			for _, assetLink := range noteAssetLinks(root, note) {
-				assetLinkRecord := assetLink
-				assetLinkRecords = append(assetLinkRecords, &assetLinkRecord)
-			}
-		}
+		noteRecords, textRecords, tagRecords, tokenRecords, linkRecords, attachmentRecords, assetLinkRecords, builtCounts := buildRebuildRecords(root, notes, linkResolver)
+		counts = builtCounts
 		if err := createIndexProjectionBatches(q, ctx, noteRecords, textRecords, tagRecords, tokenRecords, linkRecords, attachmentRecords, assetLinkRecords); err != nil {
 			return err
 		}
@@ -285,10 +255,11 @@ func Rebuild(root string, notes []domain.Note) (Counts, error) {
 			}
 			counts.Dimensions = len(dimensionRecords)
 		}
-		if err := rebuildVaultObjectProjection(tx, root, notes); err != nil {
+		vaultFiles, err := rebuildVaultObjectProjectionReturningFiles(tx, root, notes)
+		if err != nil {
 			return err
 		}
-		folders, err := rebuildFolderProjection(tx, root, notes)
+		folders, err := rebuildFolderProjectionWithFiles(tx, root, notes, vaultFiles)
 		if err != nil {
 			return err
 		}
@@ -296,7 +267,7 @@ func Rebuild(root string, notes []domain.Note) (Counts, error) {
 		if err := rebuildPropertyProjection(tx, notes); err != nil {
 			return err
 		}
-		return nil
+		return updateVaultFingerprintMeta(tx, root, now)
 	})
 	if err != nil {
 		return Counts{}, err
@@ -353,13 +324,17 @@ func Refresh(root string, notes []domain.Note, opts RefreshOptions) (RefreshResu
 					return err
 				}
 			}
-			if err := rebuildVaultObjectProjection(tx, root, notes); err != nil {
+			vaultFiles, err := rebuildVaultObjectProjectionReturningFiles(tx, root, notes)
+			if err != nil {
 				return err
 			}
-			if _, err := rebuildFolderProjection(tx, root, notes); err != nil {
+			if _, err := rebuildFolderProjectionWithFiles(tx, root, notes, vaultFiles); err != nil {
 				return err
 			}
-			return rebuildPropertyProjection(tx, notes)
+			if err := rebuildPropertyProjection(tx, notes); err != nil {
+				return err
+			}
+			return updateVaultFingerprintMeta(tx, root, now)
 		}); rebuildErr != nil {
 			return result, rebuildErr
 		}
@@ -367,39 +342,141 @@ func Refresh(root string, notes []domain.Note, opts RefreshOptions) (RefreshResu
 	return result, err
 }
 
+func buildRebuildRecords(root string, notes []domain.Note, linkResolver notelinks.ResolverSnapshot) (
+	[]*model.NoteRecord, []*model.NoteTextRecord, []*model.TagRecord, []*model.SearchTokenRecord,
+	[]*model.LinkRecord, []*model.AttachmentRecord, []*model.AssetLinkRecord, Counts,
+) {
+	n := len(notes)
+	noteRecords := make([]*model.NoteRecord, n)
+	textRecords := make([]*model.NoteTextRecord, n)
+	type perNoteLists struct {
+		tags        []model.TagRecord
+		tokens      []model.SearchTokenRecord
+		links       []model.LinkRecord
+		attachments []model.AttachmentRecord
+		assetLinks  []model.AssetLinkRecord
+	}
+	perNote := make([]perNoteLists, n)
+	buildOne := func(i int, statCache map[string]bool) {
+		note := notes[i]
+		rec := noteRecordFromDomain(note, 0, 0)
+		noteRecords[i] = &rec
+		textRecords[i] = &model.NoteTextRecord{ObjectID: note.ID, NotePath: note.Path, TitleText: note.Title, BodyText: note.Body, Excerpt: excerpt(note.Body), WordCount: len(tokens(note.Body))}
+		utags := uniqueTags(note)
+		tags := make([]model.TagRecord, len(utags))
+		for j, tag := range utags {
+			tags[j] = model.TagRecord{ObjectID: note.ID, NotePath: note.Path, Tag: tag}
+		}
+		ntokens := noteTokens(note)
+		toks := make([]model.SearchTokenRecord, len(ntokens))
+		for j, tk := range ntokens {
+			toks[j] = model.SearchTokenRecord{ObjectID: note.ID, NotePath: note.Path, Token: tk.Token, Field: tk.Field, Count: tk.Count, Weight: tk.Weight}
+		}
+		nlinks := noteLinks(note, linkResolver)
+		atts, alinks := noteAttachmentsAndAssetLinks(root, note, statCache)
+		perNote[i] = perNoteLists{tags: tags, tokens: toks, links: nlinks, attachments: atts, assetLinks: alinks}
+	}
+	if n <= 32 {
+		statCache := make(map[string]bool, n)
+		for i := range notes {
+			buildOne(i, statCache)
+		}
+	} else {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 8 {
+			workers = 8
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		var wg sync.WaitGroup
+		chunk := (n + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			start := w * chunk
+			if start >= n {
+				break
+			}
+			end := start + chunk
+			if end > n {
+				end = n
+			}
+			wg.Add(1)
+			go func(lo, hi int) {
+				defer wg.Done()
+				statCache := make(map[string]bool, hi-lo)
+				for i := lo; i < hi; i++ {
+					buildOne(i, statCache)
+				}
+			}(start, end)
+		}
+		wg.Wait()
+	}
+	var counts Counts
+	counts.Notes = n
+	for i := range perNote {
+		counts.Tags += len(perNote[i].tags)
+		counts.Tokens += len(perNote[i].tokens)
+		counts.Links += len(perNote[i].links)
+		counts.Attachments += len(perNote[i].attachments)
+	}
+	tagRecords := make([]*model.TagRecord, 0, counts.Tags)
+	tokenRecords := make([]*model.SearchTokenRecord, 0, counts.Tokens)
+	linkRecords := make([]*model.LinkRecord, 0, counts.Links)
+	attachmentRecords := make([]*model.AttachmentRecord, 0, counts.Attachments)
+	assetLinkRecords := make([]*model.AssetLinkRecord, 0)
+	for i := range perNote {
+		for j := range perNote[i].tags {
+			tagRecords = append(tagRecords, &perNote[i].tags[j])
+		}
+		for j := range perNote[i].tokens {
+			tokenRecords = append(tokenRecords, &perNote[i].tokens[j])
+		}
+		for j := range perNote[i].links {
+			linkRecords = append(linkRecords, &perNote[i].links[j])
+		}
+		for j := range perNote[i].attachments {
+			attachmentRecords = append(attachmentRecords, &perNote[i].attachments[j])
+		}
+		for j := range perNote[i].assetLinks {
+			assetLinkRecords = append(assetLinkRecords, &perNote[i].assetLinks[j])
+		}
+	}
+	return noteRecords, textRecords, tagRecords, tokenRecords, linkRecords, attachmentRecords, assetLinkRecords, counts
+}
+
 func createIndexProjectionBatches(q *query.Query, ctx context.Context, notes []*model.NoteRecord, texts []*model.NoteTextRecord, tags []*model.TagRecord, tokens []*model.SearchTokenRecord, links []*model.LinkRecord, attachments []*model.AttachmentRecord, assetLinks []*model.AssetLinkRecord) error {
 	if len(notes) > 0 {
-		if err := q.NoteRecord.WithContext(ctx).CreateInBatches(notes, defaultIndexBatchSize); err != nil {
+		if err := q.NoteRecord.WithContext(ctx).CreateInBatches(notes, defaultIndexInsertBatchSize); err != nil {
 			return err
 		}
 	}
 	if len(texts) > 0 {
-		if err := q.NoteTextRecord.WithContext(ctx).CreateInBatches(texts, defaultIndexBatchSize); err != nil {
+		if err := q.NoteTextRecord.WithContext(ctx).CreateInBatches(texts, defaultIndexInsertBatchSize); err != nil {
 			return err
 		}
 	}
 	if len(tags) > 0 {
-		if err := q.TagRecord.WithContext(ctx).CreateInBatches(tags, defaultIndexBatchSize); err != nil {
+		if err := q.TagRecord.WithContext(ctx).CreateInBatches(tags, defaultIndexInsertBatchSize); err != nil {
 			return err
 		}
 	}
 	if len(tokens) > 0 {
-		if err := q.SearchTokenRecord.WithContext(ctx).CreateInBatches(tokens, defaultIndexBatchSize); err != nil {
+		if err := q.SearchTokenRecord.WithContext(ctx).CreateInBatches(tokens, defaultIndexInsertBatchSize); err != nil {
 			return err
 		}
 	}
 	if len(links) > 0 {
-		if err := q.LinkRecord.WithContext(ctx).CreateInBatches(links, defaultIndexBatchSize); err != nil {
+		if err := q.LinkRecord.WithContext(ctx).CreateInBatches(links, defaultIndexInsertBatchSize); err != nil {
 			return err
 		}
 	}
 	if len(attachments) > 0 {
-		if err := q.AttachmentRecord.WithContext(ctx).CreateInBatches(attachments, defaultIndexBatchSize); err != nil {
+		if err := q.AttachmentRecord.WithContext(ctx).CreateInBatches(attachments, defaultIndexInsertBatchSize); err != nil {
 			return err
 		}
 	}
 	if len(assetLinks) > 0 {
-		if err := q.AssetLinkRecord.WithContext(ctx).CreateInBatches(assetLinks, defaultIndexBatchSize); err != nil {
+		if err := q.AssetLinkRecord.WithContext(ctx).CreateInBatches(assetLinks, defaultIndexInsertBatchSize); err != nil {
 			return err
 		}
 	}
@@ -464,7 +541,12 @@ func RefreshChanged(root string, notes []domain.Note, changed []domain.ChangedPa
 		result.Changed++
 		result.Indexed++
 	}
-	if err := db.Transaction(func(tx *gorm.DB) error { return rebuildVaultObjectProjection(tx, root, notes) }); err != nil {
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := rebuildVaultObjectProjection(tx, root, notes); err != nil {
+			return err
+		}
+		return updateVaultFingerprintMeta(tx, root, now)
+	}); err != nil {
 		return result, err
 	}
 	result.DurationMillis = time.Since(started).Milliseconds()
@@ -485,19 +567,24 @@ func rebuildPropertyProjection(tx *gorm.DB, notes []domain.Note) error {
 	ctx := context.Background()
 	q := query.Use(tx)
 	rows := ExtractPropertyRows(notes)
-	for _, def := range InferPropertyDefinitions(rows) {
-		record := PropertyDefinitionRecord{Name: def.Name, Type: string(def.Type), Source: def.Source, Count: def.Count, Samples: strings.Join(def.Samples, "\n")}
-		if err := q.PropertyDefinitionRecord.WithContext(ctx).Create(&record); err != nil {
+	defs := InferPropertyDefinitions(rows)
+	if len(defs) > 0 {
+		defRecords := make([]*PropertyDefinitionRecord, 0, len(defs))
+		for _, def := range defs {
+			defRecords = append(defRecords, &PropertyDefinitionRecord{Name: def.Name, Type: string(def.Type), Source: def.Source, Count: def.Count, Samples: strings.Join(def.Samples, "\n")})
+		}
+		if err := q.PropertyDefinitionRecord.WithContext(ctx).CreateInBatches(defRecords, defaultIndexBatchSize); err != nil {
 			return err
 		}
 	}
+	valRecords := make([]*PropertyValueRecord, 0, len(rows)*4)
 	for _, row := range rows {
 		for _, value := range row.Values {
-			record := PropertyValueRecord{ObjectID: row.Note.ID, NotePath: row.Note.Path, Name: value.Name, Type: string(value.Type), Raw: value.Raw, Value: value.String(), Source: value.Source}
-			if err := q.PropertyValueRecord.WithContext(ctx).Create(&record); err != nil {
-				return err
-			}
+			valRecords = append(valRecords, &PropertyValueRecord{ObjectID: row.Note.ID, NotePath: row.Note.Path, Name: value.Name, Type: string(value.Type), Raw: value.Raw, Value: value.String(), Source: value.Source})
 		}
+	}
+	if len(valRecords) > 0 {
+		return q.PropertyValueRecord.WithContext(ctx).CreateInBatches(valRecords, defaultIndexBatchSize)
 	}
 	return nil
 }
@@ -568,6 +655,7 @@ func Sync(root string, notes []domain.Note) (SyncResult, error) {
 		}
 		result.Deleted++
 	}
+	_ = updateVaultFingerprintMeta(db, root, "")
 	return result, nil
 }
 
@@ -625,6 +713,7 @@ func updateNoteWithDB(db *gorm.DB, root string, update NoteUpdate) (IncrementalR
 	if err != nil {
 		return IncrementalResult{}, err
 	}
+	_ = updateVaultFingerprintMeta(db, root, "")
 	result.Parsed = 1
 	result.Indexed = 1
 	return result, nil
@@ -638,7 +727,11 @@ func DeleteNote(root string, del NoteDelete) (IncrementalResult, error) {
 	if err := migrate(db); err != nil {
 		return IncrementalResult{}, err
 	}
-	return deleteNoteWithDB(db, del.Path)
+	res, err := deleteNoteWithDB(db, del.Path)
+	if err == nil {
+		_ = updateVaultFingerprintMeta(db, root, "")
+	}
+	return res, err
 }
 
 func deleteNoteWithDB(db *gorm.DB, path string) (IncrementalResult, error) {
@@ -841,52 +934,69 @@ func ListFolders(root string) ([]FolderRecord, Status, error) {
 }
 
 func rebuildVaultObjectProjection(tx *gorm.DB, root string, notes []domain.Note) error {
+	_, err := rebuildVaultObjectProjectionReturningFiles(tx, root, notes)
+	return err
+}
+
+func rebuildVaultObjectProjectionReturningFiles(tx *gorm.DB, root string, notes []domain.Note) ([]VaultFileRecord, error) {
 	ctx := context.Background()
 	q := query.Use(tx)
 	if _, err := q.VaultFileRecord.WithContext(ctx).Session(globalUpdate()).Delete(); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := q.AssetRecord.WithContext(ctx).Session(globalUpdate()).Delete(); err != nil {
-		return err
+		return nil, err
 	}
 	registeredPaths := registeredNotePaths(notes)
 	files, err := scanVaultFiles(root, registeredPaths)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, file := range files {
-		if err := q.VaultFileRecord.WithContext(ctx).Create(&file); err != nil {
-			return err
-		}
-		if file.ObjectKind == string(domain.VaultObjectKindAsset) {
-			asset := vaultFileAssetRecord(file)
-			if err := q.AssetRecord.WithContext(ctx).Create(&asset); err != nil {
-				return err
-			}
+	filePtrs := make([]*VaultFileRecord, 0, len(files))
+	assetPtrs := make([]*AssetRecord, 0)
+	for i := range files {
+		filePtrs = append(filePtrs, &files[i])
+		if files[i].ObjectKind == string(domain.VaultObjectKindAsset) {
+			asset := vaultFileAssetRecord(files[i])
+			assetPtrs = append(assetPtrs, &asset)
 		}
 	}
-	return nil
+	if len(filePtrs) > 0 {
+		if err := q.VaultFileRecord.WithContext(ctx).CreateInBatches(filePtrs, defaultIndexBatchSize); err != nil {
+			return nil, err
+		}
+	}
+	if len(assetPtrs) > 0 {
+		if err := q.AssetRecord.WithContext(ctx).CreateInBatches(assetPtrs, defaultIndexBatchSize); err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
 }
 
-func rebuildFolderProjection(tx *gorm.DB, root string, notes []domain.Note) (int, error) {
+func rebuildFolderProjectionWithFiles(tx *gorm.DB, root string, notes []domain.Note, files []VaultFileRecord) (int, error) {
 	ctx := context.Background()
 	q := query.Use(tx)
 	if _, err := q.FolderRecord.WithContext(ctx).Session(globalUpdate()).Delete(); err != nil {
 		return 0, err
 	}
-	folders, err := scanFolderRecords(root, notes)
+	folders, err := scanFolderRecordsWithFiles(root, notes, files)
 	if err != nil {
 		return 0, err
 	}
-	for _, folder := range folders {
-		if err := q.FolderRecord.WithContext(ctx).Create(&folder); err != nil {
+	if len(folders) > 0 {
+		folderPtrs := make([]*FolderRecord, 0, len(folders))
+		for i := range folders {
+			folderPtrs = append(folderPtrs, &folders[i])
+		}
+		if err := q.FolderRecord.WithContext(ctx).CreateInBatches(folderPtrs, defaultIndexBatchSize); err != nil {
 			return 0, err
 		}
 	}
 	return len(folders), nil
 }
 
-func scanFolderRecords(root string, notes []domain.Note) ([]FolderRecord, error) {
+func scanFolderRecordsWithFiles(root string, notes []domain.Note, files []VaultFileRecord) ([]FolderRecord, error) {
 	folders, err := loadRegisteredFolderRecords(root)
 	if err != nil {
 		return nil, err
@@ -922,10 +1032,12 @@ func scanFolderRecords(root string, notes []domain.Note) ([]FolderRecord, error)
 	}); err != nil {
 		return nil, err
 	}
-	registeredPaths := registeredNotePaths(notes)
-	files, err := scanVaultFiles(root, registeredPaths)
-	if err != nil {
-		return nil, err
+	if files == nil {
+		registeredPaths := registeredNotePaths(notes)
+		files, err = scanVaultFiles(root, registeredPaths)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, note := range notes {
 		for path, record := range folders {
@@ -1094,9 +1206,15 @@ func Search(root string, req SearchRequest) (SearchResult, error) {
 	if err != nil {
 		return SearchResult{}, err
 	}
-	if err := migrate(db); err != nil {
-		return SearchResult{}, err
+	if !indexSchemaReadyFast(db) {
+		if err := migrate(db); err != nil {
+			return SearchResult{}, err
+		}
 	}
+	return searchWithDB(db, req)
+}
+
+func searchWithDB(db *gorm.DB, req SearchRequest) (SearchResult, error) {
 	q := query.Use(db)
 	ctx := context.Background()
 	queryTokens := searchTokens(req.Query)
@@ -1269,8 +1387,12 @@ func rebuildDimensionCountsFromIndex(tx *gorm.DB) error {
 		}
 		return dimensions[i].Dimension < dimensions[j].Dimension
 	})
-	for _, dimension := range dimensions {
-		if err := q.DimensionCountRecord.WithContext(ctx).Create(&dimension); err != nil {
+	if len(dimensions) > 0 {
+		dimPtrs := make([]*DimensionCountRecord, 0, len(dimensions))
+		for i := range dimensions {
+			dimPtrs = append(dimPtrs, &dimensions[i])
+		}
+		if err := q.DimensionCountRecord.WithContext(ctx).CreateInBatches(dimPtrs, defaultIndexBatchSize); err != nil {
 			return err
 		}
 	}

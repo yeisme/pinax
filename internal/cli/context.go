@@ -9,6 +9,8 @@ import (
 type commandBuildContext struct {
 	svc     *app.Service
 	version string
+	commit  string
+	builtAt string
 
 	jsonMode                 *bool
 	agentMode                *bool

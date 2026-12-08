@@ -120,6 +120,8 @@ type DailyRequest struct {
 }
 
 type InboxTriageRequest struct {
+	Yes          bool
+	DryRun       bool
 	VaultPath    string
 	NoteRef      string
 	PathStyle    string

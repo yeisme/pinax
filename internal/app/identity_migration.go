@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -335,12 +334,11 @@ func loadIdentityMigrationPlan(root, planRef string) (domain.IdentityMigrationPl
 	if err != nil {
 		return domain.IdentityMigrationPlan{}, err
 	}
-	payload, err := os.ReadFile(path)
+	plan, err := readJSONFile[domain.IdentityMigrationPlan](
+		path,
+		&domain.CommandError{Code: "identity_migration_plan_not_found", Message: "saved identity migration plan was not found", Hint: "Run pinax record identity plan --save"},
+	)
 	if err != nil {
-		return domain.IdentityMigrationPlan{}, &domain.CommandError{Code: "identity_migration_plan_not_found", Message: "saved identity migration plan was not found", Hint: "Run pinax record identity plan --save"}
-	}
-	var plan domain.IdentityMigrationPlan
-	if err := json.Unmarshal(payload, &plan); err != nil {
 		return domain.IdentityMigrationPlan{}, err
 	}
 	if plan.SchemaVersion != domain.IdentityMigrationPlanSchemaVersion {
@@ -358,12 +356,8 @@ func loadIdentityMigrationReceipt(root, planID string) (domain.IdentityMigration
 	if err != nil {
 		return domain.IdentityMigrationReceipt{}, false
 	}
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		return domain.IdentityMigrationReceipt{}, false
-	}
-	var receipt domain.IdentityMigrationReceipt
-	if json.Unmarshal(payload, &receipt) != nil || receipt.SchemaVersion != domain.IdentityMigrationReceiptSchemaVersion {
+	receipt, err := readJSONFile[domain.IdentityMigrationReceipt](path, nil)
+	if err != nil || receipt.SchemaVersion != domain.IdentityMigrationReceiptSchemaVersion {
 		return domain.IdentityMigrationReceipt{}, false
 	}
 	return receipt, true

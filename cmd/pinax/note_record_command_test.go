@@ -127,11 +127,11 @@ func TestNoteShowRenderedAndRefreshCLI(t *testing.T) {
 	}
 	path := dashboardEnvelope["facts"].(map[string]any)["path"].(string)
 
-	sourceJSON := runCLI(t, "note", "show", "Dashboard", "--view", "source", "--vault", root, "--json")
+	sourceJSON := runCLI(t, "note", "show", "Dashboard", "--view", "source", "--display", "body", "--vault", root, "--json")
 	if !strings.Contains(sourceJSON, "```pinax-sql active") || !strings.Contains(sourceJSON, `"query_count":"0"`) {
 		t.Fatalf("source json = %s", sourceJSON)
 	}
-	renderedJSON := runCLI(t, "note", "show", "Dashboard", "--view", "rendered", "--vault", root, "--json")
+	renderedJSON := runCLI(t, "note", "show", "Dashboard", "--view", "rendered", "--display", "body", "--vault", root, "--json")
 	if !strings.Contains(renderedJSON, "| A | active |") || strings.Contains(renderedJSON, "| B | done |") || !strings.Contains(renderedJSON, `"view":"rendered"`) {
 		t.Fatalf("rendered json = %s", renderedJSON)
 	}
@@ -174,7 +174,7 @@ func TestDataviewManagedBlockPreviewAndRefreshCLI(t *testing.T) {
 		"",
 		"user text",
 	}, "\n"))
-	preview := runCLI(t, "note", "preview", "Dashboard", "--vault", root, "--json")
+	preview := runCLI(t, "note", "preview", "Dashboard", "--display", "body", "--vault", root, "--json")
 	if !strings.Contains(preview, "| Active | active |") || strings.Contains(readCLIFile(t, filepath.Join(root, "dashboard.md")), "| Active | active |") {
 		t.Fatalf("preview should render read-only:\n%s", preview)
 	}

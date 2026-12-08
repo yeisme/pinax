@@ -28,6 +28,9 @@ func addDraftCommands(root *cobra.Command, ctx commandBuildContext) {
 			}
 			stdinBody := ""
 			if *ctx.noteUseStdin {
+				if cmd.Flags().Changed("body") || cmd.Flags().Changed("from") {
+					return renderCommandError(cmd, ctx.outputMode(), "draft.create", "note_source_conflict", "Choose one draft body source", "Use only one of --body, --from, or --stdin")
+				}
 				b, err := io.ReadAll(cmd.InOrStdin())
 				if err != nil {
 					return renderCommandError(cmd, ctx.outputMode(), "draft.create", "stdin_read_failed", err.Error(), "Check stdin input and retry")
@@ -54,6 +57,12 @@ func addDraftCommands(root *cobra.Command, ctx commandBuildContext) {
 		},
 	}
 	draftCreateCmd.Flags().StringVar(ctx.noteBody, "body", "", "Note body")
+	draftCreateCmd.Flags().StringVar(ctx.noteFrom, "from", "", "Read the body from a Markdown file")
+	draftCreateCmd.Flags().BoolVar(ctx.noteUseStdin, "stdin", false, "Read the body from stdin")
+	draftCreateCmd.Flags().StringVar(ctx.noteDir, "dir", "", "Target directory under notes/")
+	draftCreateCmd.Flags().StringVar(ctx.noteProject, "project", "", "Project slug")
+	draftCreateCmd.Flags().StringArrayVar(ctx.templateVars, "var", nil, "Template variable in key=value format; repeatable")
+	_ = draftCreateCmd.RegisterFlagCompletionFunc("project", projectSlugCompletion(func() string { return *ctx.vaultPath }))
 	draftCreateCmd.Flags().StringVar(ctx.noteTags, "tags", "", "Comma-separated tags")
 	draftCreateCmd.Flags().StringVar(ctx.noteSlug, "slug", "", "Filename slug")
 	draftCreateCmd.Flags().StringVar(ctx.noteFolder, "folder", "", "Relative folder path")
@@ -246,41 +255,4 @@ func addDraftCommands(root *cobra.Command, ctx commandBuildContext) {
 	draftCmd.AddCommand(draftIndexCmd)
 
 	root.AddCommand(draftCmd)
-}
-
-func init() {
-	registerRemoteCommand(remoteCommandSpec{CommandPath: "draft list", Method: "Pinax.Draft.List"})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "draft show",
-		Method:      "Pinax.Draft.Show",
-		ArgParams:   []string{"ref"},
-		Flags:       []remoteParamSpec{s("display", "display")},
-	})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "draft create",
-		Method:      "Pinax.Draft.Create",
-		ArgParams:   []string{"title"},
-		Flags:       []remoteParamSpec{s("body", "body"), b("dry_run", "dry-run"), b("yes", "yes")},
-	})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "draft promote",
-		Method:      "Pinax.Draft.Promote",
-		ArgParams:   []string{"ref"},
-		Flags: []remoteParamSpec{
-			s("status", "status"), s("folder", "folder"), s("kind", "kind"),
-			b("dry_run", "dry-run"), b("yes", "yes"),
-		},
-	})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "draft archive",
-		Method:      "Pinax.Draft.Archive",
-		ArgParams:   []string{"ref"},
-		Flags:       []remoteParamSpec{b("dry_run", "dry-run"), b("yes", "yes")},
-	})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "draft discard",
-		Method:      "Pinax.Draft.Discard",
-		ArgParams:   []string{"ref"},
-		Flags:       []remoteParamSpec{b("dry_run", "dry-run"), b("yes", "yes")},
-	})
 }

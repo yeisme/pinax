@@ -1,6 +1,7 @@
 package render
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/yuin/goldmark/ast"
@@ -10,6 +11,10 @@ import (
 // Markdown text, supplies TeX bytes; emphasis parsing must not erase underscores.
 func readerDisplayMath(paragraph *ast.Paragraph, source []byte) (string, bool) {
 	if paragraph.Parent() == nil || paragraph.Parent().Kind() != ast.KindDocument || paragraph.Lines().Len() == 0 {
+		return "", false
+	}
+	first := paragraph.Lines().At(0)
+	if !bytes.HasPrefix(first.Value(source), []byte("$$")) {
 		return "", false
 	}
 	safe := true

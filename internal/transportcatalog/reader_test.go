@@ -42,6 +42,7 @@ func TestReaderContract(t *testing.T) {
 		RestReaderSourceBindingID:       {ReaderSourceCapabilityID, "GET", "/v1/reader/source", "pinax.reader.source.request.v1alpha1", "pinax.reader.source.v1alpha1"},
 		RestReaderNotesBindingID:        {ReaderNotesCapabilityID, "GET", "/v1/reader/notes", "pinax.reader.notes.request.v1alpha1", "pinax.reader.note_list.v1alpha1"},
 		RestReaderSearchBindingID:       {ReaderSearchCapabilityID, "GET", "/v1/reader/search", "pinax.reader.search.request.v1alpha1", "pinax.reader.search_results.v1alpha1"},
+		RestReaderMetaBindingID:         {ReaderMetaCapabilityID, "GET", "/v1/reader/notes/{object_id}/meta", catalogschema.ReaderMetaRequestV1Alpha1, catalogschema.ReaderMetaV1Alpha1},
 		RestReaderDocumentBindingID:     {ReaderDocumentCapabilityID, "GET", "/v1/reader/notes/{object_id}/document", "pinax.reader.document.request.v1alpha1", "pinax.reader.document.v1alpha1"},
 		RestReaderLinksBindingID:        {ReaderLinksCapabilityID, "GET", "/v1/reader/notes/{object_id}/links", "pinax.reader.links.request.v1alpha1", "pinax.reader.link_page.v1alpha1"},
 		RestReaderAssetBindingID:        {ReaderAssetCapabilityID, "GET", "/v1/reader/assets/{asset_ref}/content", "pinax.reader.asset_content.request.v1alpha1", "pinax.reader.asset_ref.v1alpha1"},

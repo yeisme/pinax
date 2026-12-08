@@ -113,7 +113,8 @@ func (s *Service) AppendEvent(ctx context.Context, event domain.RecordEvent) (do
 		return domain.RecordEvent{}, err
 	}
 	if err := s.writeState(state); err != nil {
-		return domain.RecordEvent{}, err
+		// The log append succeeded even if a derived projection failed.
+		return event, err
 	}
 	return event, nil
 }
@@ -270,6 +271,9 @@ func applyRecordEvent(state *domain.LedgerState, event domain.RecordEvent) error
 		oldHash := record.ContentRevision.Hash
 		title := record.Title
 		transition(domain.NoteLifecycleTrashed)
+		if event.OldPath != "" {
+			oldPath = event.OldPath
+		}
 		state.Tombstones[event.ObjectID] = noteTombstone(event, oldPath, oldHash, title, event.TrashPath)
 	case domain.RecordEventNoteDeleted:
 		if record.NoteID == "" || record.Lifecycle == domain.NoteLifecycleDeleted {
@@ -443,7 +447,28 @@ func (s *Service) writeState(state domain.LedgerState) error {
 	if err := writeJSON(s.registryPath(), state); err != nil {
 		return err
 	}
-	if err := writeJSON(s.tombstonesPath(), state.Tombstones); err != nil {
+	// Project and subproject backups share this file but have no note events
+	// to replay. Only replace entries owned by the note ledger.
+	tombstones := map[string]domain.Tombstone{}
+	payload, err := os.ReadFile(s.tombstonesPath())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(payload) != 0 {
+		var existing map[string]domain.Tombstone
+		if err := json.Unmarshal(payload, &existing); err != nil {
+			return err
+		}
+		for id, t := range existing {
+			if t.ObjectKind != "" && t.ObjectKind != "note" {
+				tombstones[id] = t
+			}
+		}
+	}
+	for id, t := range state.Tombstones {
+		tombstones[id] = t
+	}
+	if err := writeJSON(s.tombstonesPath(), tombstones); err != nil {
 		return err
 	}
 	return writeJSON(s.versionPath(), state.Version)

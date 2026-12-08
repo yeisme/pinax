@@ -56,14 +56,27 @@ type WriterEditorSource struct {
 // snapshot or write an operation. It reads bounded candidates through os.Root,
 // rejects ambiguous identities, and checks the source digest after selection.
 func (s *Service) WriterEditorSource(ctx context.Context, req WriterEditorSourceRequest) (WriterEditorSource, error) {
-	return s.writerEditorSourceSelected(ctx, req, func(note domain.Note) bool {
-		return !isSystemIndexNote(note) && !isSystemJournalNote(note)
-	})
+	return s.writerEditorSourceSelected(ctx, req, ordinaryEditorNote)
+}
+
+func ordinaryEditorNote(note domain.Note) bool {
+	return !isSystemIndexNote(note) && !isSystemJournalNote(note)
+}
+
+type writerEditorSelection struct {
+	WriterEditorSource
+	path string
+	raw  string
 }
 
 // Selection policy stays private to owner services, not a transport flag.
 func (s *Service) writerEditorSourceSelected(ctx context.Context, req WriterEditorSourceRequest, visible func(domain.Note) bool) (WriterEditorSource, error) {
-	var empty WriterEditorSource
+	selected, err := s.selectWriterEditorSource(ctx, req, visible)
+	return selected.WriterEditorSource, err
+}
+
+func (s *Service) selectWriterEditorSource(ctx context.Context, req WriterEditorSourceRequest, visible func(domain.Note) bool) (writerEditorSelection, error) {
+	var empty writerEditorSelection
 	if !req.Session.HasScope(WriterScopeEditor) || !req.Session.HasScope(ReaderScopeBody) {
 		return empty, collaborationError("insufficient_scope", "Editor source requires writer.editor and reader.body")
 	}
@@ -139,7 +152,7 @@ func (s *Service) writerEditorSourceSelected(ctx context.Context, req WriterEdit
 	}
 	revision := collaborationRevision(string(selected))
 	if revision != req.Revision {
-		return empty, collaborationError("revision_conflict", "The requested editor revision is no longer current; reopen the note")
+		return empty, writerRevisionConflict(revision)
 	}
 	// Recheck the selected object after walking siblings; never silently serve
 	// an older body if an external editor changed it during discovery.
@@ -147,8 +160,14 @@ func (s *Service) writerEditorSourceSelected(ctx context.Context, req WriterEdit
 	if err != nil {
 		return empty, err
 	}
-	if collaborationRevision(string(current)) != revision {
-		return empty, collaborationError("revision_conflict", "The source changed while opening the editor")
+	if currentRevision := collaborationRevision(string(current)); currentRevision != revision {
+		currentMeta, _, diagnostics := markdownnote.ParseFrontmatter(current)
+		_, trustErr := domain.ParseTrustSignals(current)
+		if len(current) > catalogschema.WriterMaxBodyBytes || len(diagnostics) != 0 || trustErr != nil || currentMeta["note_id"] != req.ObjectID ||
+			!isPinaxNoteFrontmatter(currentMeta) || !visible(domain.Note{Path: selectedPath, Kind: currentMeta["kind"]}) {
+			return empty, collaborationError("source_changed", "Editor source identity changed")
+		}
+		return empty, writerRevisionConflict(currentRevision)
 	}
 	legacyMeta, legacyBody := splitFrontmatter(string(selected))
 	editable := legacyMeta["note_id"] == req.ObjectID && legacyBody == selectedBody
@@ -160,14 +179,15 @@ func (s *Service) writerEditorSourceSelected(ctx context.Context, req WriterEdit
 	if tags == nil {
 		tags = []string{}
 	}
-	return WriterEditorSource{
+	source := WriterEditorSource{
 		SchemaVersion: catalogschema.WriterEditorSourceV1Alpha1,
 		ObjectID:      req.ObjectID, Revision: revision, Body: selectedBody,
 		BodyDigest: collaborationRevision(selectedBody), Editable: editable, ReadonlyReason: reason,
 		FrontmatterProtected: true,
 		ProtectedMetadata:    WriterEditorMetadata{NoteID: req.ObjectID, Title: selectedMeta["title"], Tags: tags, Status: selectedMeta["status"], Kind: selectedMeta["kind"]},
 		Budget:               WriterEditorBudget{MaxSourceBytes: catalogschema.WriterMaxBodyBytes, MaxBodyBytes: catalogschema.WriterMaxBodyBytes, SourceBytes: len(selected), BodyBytes: len(selectedBody)},
-	}, nil
+	}
+	return writerEditorSelection{WriterEditorSource: source, path: selectedPath, raw: string(selected)}, nil
 }
 
 // Both ancestry checks reject symlinks; os.Root also prevents a concurrent

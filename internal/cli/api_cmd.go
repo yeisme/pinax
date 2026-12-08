@@ -198,7 +198,6 @@ func addAPICommands(root *cobra.Command, ctx commandBuildContext) {
 	serveCmd.Flags().BoolVar(&mcpAllowNoteWrite, "allow-note-write", false, "Allow preview-bound daily note writes through /mcp collaboration tools")
 	serveCmd.Flags().BoolVar(&mcpAllowNoteProposals, "allow-note-proposals", false, "Enable experimental proof-bound note proposals on /mcp; edits still require local owner approval")
 	apiCmd.AddCommand(manifestCmd, routesCmd, statusCmd, newSchemaCmd("pinax api schema export --format openapi --vault ./my-notes --json"), serveCmd)
-	registerRemoteCommand(remoteCommandSpec{CommandPath: "api manifest", Method: "Pinax.Transport.Manifest"})
 	root.AddCommand(apiCmd)
 	addTokenCommands(root, ctx)
 }

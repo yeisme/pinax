@@ -87,6 +87,7 @@ func (s *Service) transitionNoteLifecycle(ctx context.Context, vaultPath string,
 		return errorProjection(command, err), err
 	}
 
+	toStatus = strings.ToLower(strings.TrimSpace(toStatus))
 	fromStatus := inferLifecycleStatus(note.Status, note.Path, note.Kind)
 	if !isValidTransition(fromStatus, toStatus) {
 		err := &domain.CommandError{
@@ -108,9 +109,21 @@ func (s *Service) transitionNoteLifecycle(ctx context.Context, vaultPath string,
 
 	// Calculate target path
 	var targetRel string
-	if group != "" || folder != "" {
+	if toStatus == "discarded" {
+		targetRel, err = uniqueTrashRel(root, note.Path, time.Now().UTC())
+		if err != nil {
+			return errorProjection(command, err), err
+		}
+	} else if group != "" || folder != "" {
+		folder, err = validateOptionalNoteFolder(folder)
+		if err != nil {
+			return errorProjection(command, err), err
+		}
 		projectPrefix := "notes"
 		if group != "" {
+			if err := validateProjectSlug(group); err != nil {
+				return errorProjection(command, err), err
+			}
 			projectPrefix = filepath.ToSlash(filepath.Join("notes", group))
 			if project, err := findProject(root, group); err == nil && strings.TrimSpace(project.NotesPrefix) != "" {
 				projectPrefix = project.NotesPrefix
@@ -155,6 +168,20 @@ func (s *Service) transitionNoteLifecycle(ctx context.Context, vaultPath string,
 		return projection, nil
 	}
 
+	if toStatus == "discarded" {
+		projection := domain.NewProjection(command, successSummary)
+		projection.Facts["writes"] = "true"
+		projection.Facts["deleted"] = "false"
+		projection.Facts["note_id"] = note.ID
+		projection.Facts["title"] = note.Title
+		projection.Facts["path"] = note.Path
+		projection.Facts["old_status"] = fromStatus
+		projection.Facts["new_status"] = toStatus
+		projection.Facts["status"] = toStatus
+		projection.Data = map[string]any{"path": note.Path, "trash_path": targetRel}
+		return moveNoteToTrash(ctx, root, note, path, targetRel, projection)
+	}
+
 	// Perform actual write
 	now := time.Now().UTC().Format(time.RFC3339)
 	meta["status"] = toStatus
@@ -174,10 +201,18 @@ func (s *Service) transitionNoteLifecycle(ctx context.Context, vaultPath string,
 		return errorProjection(command, err), err
 	}
 
-	if err := refreshIndex(root); err != nil {
+	recordKind := domain.RecordEventNoteMetadataUpdated
+	if toStatus == "archived" {
+		recordKind = domain.RecordEventNoteArchived
+	} else if targetRel != note.Path {
+		recordKind = domain.RecordEventNoteMoved
+	}
+	event, err := recordLifecycleChange(ctx, root, command, recordKind, parseNote(targetRel, updated), note.Path, "", func() error {
+		return commitNoteContent(targetPath, path, content)
+	})
+	if err != nil {
 		return errorProjection(command, err), err
 	}
-
 	// Append event and metadata evidence
 	appendEventWarned(root, command, "success", map[string]string{
 		"from":   note.Path,
@@ -186,18 +221,15 @@ func (s *Service) transitionNoteLifecycle(ctx context.Context, vaultPath string,
 	})
 
 	projection := noteMutationProjection(command, successSummary, targetRel, meta)
+	applyRecordEventFacts(&projection, event)
 	projection.Facts["writes"] = "true"
 	projection.Facts["status"] = toStatus
 	projection.Facts["old_status"] = fromStatus
 	projection.Facts["new_status"] = toStatus
 	projection.Facts["path"] = targetRel
-	projection.Facts["index_updated"] = "true"
-	if command == "draft.discard" || command == "inbox.discard" {
-		projection.Facts["deleted"] = "false"
-	}
 
 	projection.Evidence = []string{targetRel, filepath.ToSlash(filepath.Join(".pinax", "index.sqlite"))}
-	return projection, nil
+	return finalizeNoteMutationIndex(root, projection), nil
 }
 
 func extractNoteInfo(data any) (status, path, kind string) {
@@ -215,7 +247,7 @@ func extractNoteInfo(data any) (status, path, kind string) {
 }
 
 func (s *Service) DraftCreate(ctx context.Context, req CreateNoteRequest) (domain.Projection, error) {
-	if req.Folder == "" {
+	if req.Folder == "" && req.Dir == "" {
 		req.Folder = "drafts"
 	}
 	req.Status = "draft"
@@ -260,7 +292,6 @@ func (s *Service) DraftShow(ctx context.Context, req ShowNoteRequest) (domain.Pr
 	lcStatus := inferLifecycleStatus(status, path, kind)
 	projection.Facts["status"] = status
 	projection.Facts["lifecycle_status"] = lcStatus
-	projection.Facts["body_exposure"] = "full"
 	projection.Actions = []domain.Action{
 		{
 			Name:    "Promote draft",
@@ -300,7 +331,6 @@ func (s *Service) InboxShow(ctx context.Context, req ShowNoteRequest) (domain.Pr
 	lcStatus := inferLifecycleStatus(status, path, kind)
 	projection.Facts["status"] = status
 	projection.Facts["lifecycle_status"] = lcStatus
-	projection.Facts["body_exposure"] = "full"
 	projection.Actions = []domain.Action{
 		{
 			Name:    "Triage/promote",

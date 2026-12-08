@@ -1,6 +1,6 @@
 # note Command
 
-For experimental renderer-independent trees and stable version references, see [rendered views](../guides/note-proposals-and-rendered-views.md). Use `pinax note preview <note> --view rendered --display card|context|body --format tree|json|html`; omitting the new options preserves legacy preview. `pinax note ref <note> [--copy] [--floating] [--pick N]` emits references. `pinax note ref resolve <pinax-uri> [--resolved-revision <revision>]` resolves exact versions or caller-pinned drift without writing the vault.
+For experimental renderer-independent trees and stable version references, see [rendered views](../guides/note-proposals-and-rendered-views.md). Use `pinax note preview <note> --view rendered --display card|context|body --format tree|json|html`; the default local preview shows a bounded excerpt. `pinax note ref <note> [--copy] [--floating] [--pick N]` emits references. `pinax note ref resolve <pinax-uri> [--resolved-revision <revision>]` resolves exact versions or caller-pinned drift without writing the vault.
 
 `pinax note` is the main entry point for individual notes and note relationships. It handles creating, reading, editing, moving, archiving, deleting, tags, links, attachments, and rendered view.
 
@@ -38,7 +38,7 @@ pinax note preview "Research Log" --vault ./my-notes
 
 `note read|show --display card|detail|context` returns bounded note metadata, excerpts, and `agent_context` without exposing the full note body. `--display body` is the explicit body exposure mode for source editing and review. Agent output stays compact and should not include full body content unless the caller explicitly selected body mode through JSON/detail workflows.
 
-`note preview` is optimized for direct reading. In default human mode it renders the preview body only; it does not print a separate success table such as `Local note read.`. If the rendered body is empty, a successful preview is silent. Use `--json` or `--agent` when automation needs the success envelope, note path, resolver facts, or render metadata.
+`note preview` shows a bounded excerpt in human mode. Use `--display body` to read the full rendered document. A successful preview of empty content is silent. Use `--json` or `--agent` when automation needs the success envelope, note path, resolver facts, or render metadata.
 
 ## Trust and Lifecycle Verification
 

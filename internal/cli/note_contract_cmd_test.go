@@ -58,9 +58,9 @@ func TestRenderedPreviewExplicitOptInModesAndClipboardFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := created.Facts["note_id"]
-	out, _, err = runCLIWithStdin(t, "", "note", "preview", id, "--vault", root)
+	out, _, err = runCLIWithStdin(t, "", "note", "preview", id, "--display", "body", "--vault", root)
 	if err != nil || !strings.Contains(out, "visible-body-marker") {
-		t.Fatal("legacy preview changed")
+		t.Fatal("explicit body preview omitted the note content")
 	}
 	for _, mode := range []string{"--json", "--agent", "--events", "--explain"} {
 		out, _, err = runCLIWithStdin(t, "", "note", "preview", id, "--view", "rendered", "--vault", root, mode)

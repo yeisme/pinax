@@ -293,43 +293,28 @@ func themeRolesForOptions(opts RenderOptions) ThemeRoles {
 	return roles
 }
 
+var builtInThemeMap = map[string]ThemeRoles{
+	"mono":          {Accent: "250", Muted: "244", Rule: "244", Success: "250", Warning: "250", Danger: "250", Key: "250", Value: "250", Path: "250", Link: "250", Code: "250", Heading: "250"},
+	"high-contrast": {Accent: "51", Muted: "255", Rule: "255", Success: "46", Warning: "226", Danger: "196", Key: "255", Value: "255", Path: "51", Link: "51", Code: "255", Heading: "255"},
+	"pinax":         {Accent: "38", Muted: "250", Rule: "240", Success: "34", Warning: "178", Danger: "160", Key: "250", Value: "250", Path: "38", Link: "38", Code: "250", Heading: "250"},
+}
+
 func builtInTheme(name string) ThemeRoles {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "mono":
-		return ThemeRoles{Accent: "250", Muted: "244", Rule: "244", Success: "250", Warning: "250", Danger: "250", Key: "250", Value: "250", Path: "250", Link: "250", Code: "250", Heading: "250"}
-	case "high-contrast":
-		return ThemeRoles{Accent: "51", Muted: "255", Rule: "255", Success: "46", Warning: "226", Danger: "196", Key: "255", Value: "255", Path: "51", Link: "51", Code: "255", Heading: "255"}
-	default:
-		return ThemeRoles{Accent: "38", Muted: "250", Rule: "240", Success: "34", Warning: "178", Danger: "160", Key: "250", Value: "250", Path: "38", Link: "38", Code: "250", Heading: "250"}
+	if roles, ok := builtInThemeMap[strings.ToLower(strings.TrimSpace(name))]; ok {
+		return roles
 	}
+	return builtInThemeMap["pinax"]
 }
 
 func applyThemeRole(roles *ThemeRoles, role, color string) {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "accent":
-		roles.Accent = color
-	case "muted":
-		roles.Muted = color
-	case "rule":
-		roles.Rule = color
-	case "success":
-		roles.Success = color
-	case "warning":
-		roles.Warning = color
-	case "danger":
-		roles.Danger = color
-	case "key":
-		roles.Key = color
-	case "value":
-		roles.Value = color
-	case "path":
-		roles.Path = color
-	case "link":
-		roles.Link = color
-	case "code":
-		roles.Code = color
-	case "heading":
-		roles.Heading = color
+	targets := map[string]*string{
+		"accent": &roles.Accent, "muted": &roles.Muted, "rule": &roles.Rule,
+		"success": &roles.Success, "warning": &roles.Warning, "danger": &roles.Danger,
+		"key": &roles.Key, "value": &roles.Value, "path": &roles.Path,
+		"link": &roles.Link, "code": &roles.Code, "heading": &roles.Heading,
+	}
+	if dst, ok := targets[strings.ToLower(strings.TrimSpace(role))]; ok {
+		*dst = color
 	}
 }
 
@@ -596,9 +581,91 @@ var syncFactLabels = map[string]string{
 	"bytes_downloaded": "Bytes downloaded",
 }
 
+var summaryFactLabels = map[string]string{
+	"action_id": "Action ID", "adopted": "Adopted", "ambiguous": "Ambiguous links",
+	"applied": "Applied", "applied_metadata": "Applied metadata", "applied_moves": "Applied moves",
+	"applied_updates": "Applied updates", "attachment_path": "Attachment path", "attachments": "Attachments",
+	"automatic": "Automatic items", "backend": "Backend", "backend_required": "Backend required",
+	"backends": "Backends", "backlinks": "Backlinks", "base_revision": "Base revision",
+	"broken": "Broken links", "bucket": "Bucket", "bytes": "Bytes",
+	"candidates": "Candidates", "capabilities": "Capabilities", "changed": "Changed",
+	"changed_blocks": "Changed blocks", "child_folders": "Child folders", "columns": "Columns",
+	"configured": "Configured", "conflicts": "Conflicts", "conflict_file": "Conflict file",
+	"count": "Count", "created": "Created", "credential_source": "Credential source",
+	"current_project": "Current project", "daily_index": "Daily index", "date": "Date",
+	"decision_id": "Decision ID", "default_backend": "Default backend", "delete_candidates": "Delete candidates",
+	"deleted": "Deleted", "device_id": "Device ID", "descendant_folders": "Descendant folders",
+	"dimension": "Dimension", "dimensions": "Dimensions", "direction": "Direction",
+	"dry_run": "Dry run", "editor": "Editor", "editor_args": "Editor arguments",
+	"editor_executable": "Editor executable", "endpoint": "Endpoint", "engine": "Engine",
+	"failed": "Failed", "filter.created_after": "Filter: created after", "filter.folder": "Filter: folder",
+	"filter.group": "Filter: group", "filter.kind": "Filter: kind", "filter.path_prefix": "Filter: path prefix",
+	"filter.project": "Filter: project", "filter.status": "Filter: status", "filter.tag": "Filter: tag",
+	"filter.under": "Filter: under", "filter.updated_before": "Filter: updated before", "filters": "Filters",
+	"folder": "Folder", "folder_path": "Folder path", "frontmatter_coverage": "Frontmatter coverage",
+	"group": "Group", "groups": "Groups", "hard": "Hard delete",
+	"has_more": "Has more", "index_loaded": "Index load", "index_status": "Index status",
+	"index_updated": "Index updated", "issues": "Issues", "issues.total": "Total issues",
+	"items": "Items", "keep": "Keep", "key": "Key", "kind": "Kind",
+	"ledger_seq": "Ledger sequence", "ledger_status": "Ledger status", "lifecycle": "Lifecycle",
+	"limit": "Limit", "link_target.candidates": "Link target candidates", "link_target.matches": "Link target matches",
+	"link_target.status": "Link target status", "links": "Outbound links", "manual_review": "Manual review",
+	"matches": "Matches", "max_commitments": "Max commitments", "media_type": "Media type",
+	"main_path": "Main path", "message": "Message", "missing": "Missing",
+	"mode": "Mode", "moved": "Moved", "name": "Name",
+	"network_checked": "Network checked", "next_cursor": "Next cursor", "note_id": "Note ID",
+	"notes": "Notes", "notes_prefix": "Notes path prefix", "opened": "Opened",
+	"operation": "Operation", "operations": "Operations", "operations.automatic": "Automatic operations",
+	"operations.manual_review": "Manual review operations", "operations.total": "Total operations",
+	"orphans": "Orphan notes", "output.color": "Output color", "output.style": "Output style",
+	"output.theme": "Output theme", "output.width": "Output width", "output_dir": "Output directory",
+	"output_format": "Output format", "overwritten": "Overwritten", "path": "Path",
+	"period": "Period", "plan_id": "Plan ID", "planned": "Planned",
+	"planned_moves": "Planned moves", "planned_path": "Planned path", "planned_updates": "Planned updates",
+	"plans": "Plans", "prefix": "Prefix", "project": "Project",
+	"project_config": "Project config", "projects": "Projects", "properties": "Properties",
+	"property": "Property", "provider": "Provider", "queries": "Queries",
+	"query_count": "Queries", "receipt_path": "Receipt path", "recent": "Recent only",
+	"recent_updates": "Recent updates", "record_event": "Record event", "record_event_id": "Record event ID",
+	"record_events": "Record events", "record_version": "Record version", "records": "Records",
+	"records_path": "Records path", "region": "Region", "remote_revision": "Remote revision",
+	"remote_write": "Remote write", "removed": "Removed", "renamed": "Renamed",
+	"resolved": "Resolved", "restored": "Restored", "returned": "Returned",
+	"risk.low": "Low risks", "risk.medium": "Medium risks", "risk.review": "Review risks",
+	"risks": "Risks", "root": "Root", "rows": "Rows", "run": "Run",
+	"run_id": "Run ID", "run_name": "Run name", "run_saved": "Run saved",
+	"runs": "Runs", "saved_path": "Saved path", "scan_duration_ms": "Scan duration ms",
+	"schema_version": "Schema version", "manifest_digest": "Manifest digest", "digest": "Digest",
+	"bindings": "Bindings", "operation_id": "Operation ID", "operation_status": "Operation status",
+	"capability_id": "Capability ID", "binding_id": "Binding ID", "retryable": "Retryable",
+	"replay_safe": "Replay safe", "reconcile_required": "Reconcile required", "receipt_ref": "Receipt reference",
+	"resource_ref": "Resource reference", "revision_before": "Revision before", "revision_after": "Revision after",
+	"idempotent_replay": "Idempotent replay", "recovered_from_operation": "Recovered from operation",
+	"overall_status": "Overall status", "overall_maturity": "Overall maturity", "contract_status": "Contract status",
+	"transport_status": "Transport status", "auth_status": "Auth status", "owner_status": "Owner status",
+	"mutation_recovery_status": "Mutation recovery status", "production_status": "Production status",
+	"scope": "Scope", "scopes": "Scopes", "secret_ref_configured": "Secret ref configured",
+	"session_status": "Session status", "skipped": "Skipped", "skipped_issues": "Skipped issues",
+	"snapshot": "Snapshot", "snapshot_id": "Snapshot ID", "sort": "Sort", "sorts": "Sorts",
+	"source": "Source", "source_decision": "Source decision", "source_path": "Source path",
+	"subprojects": "Subprojects", "sources": "Sources", "status": "Status", "tags": "Tags",
+	"old_tag": "Old tag", "new_tag": "New tag", "old_folder": "Old folder", "new_folder": "New folder",
+	"target": "Target", "tasks": "Tasks", "template": "Template", "templates": "Templates",
+	"title": "Title", "tokens": "Tokens", "tombstones": "Tombstones", "topic": "Topic",
+	"total": "Total", "trash_path": "Trash path", "type": "Type", "unresolved": "Unresolved",
+	"user_config": "User config", "value": "Value", "variables": "Variables", "vault": "Vault",
+	"version": "Version", "version_backend": "Version backend", "view": "View", "views": "Views",
+	"workspace_id": "Workspace ID", "worktree_state": "Worktree state", "vault_root": "Vault root",
+	"workspace.full_path": "Full path preview", "workspace.path": "Workspace path",
+	"workspace.project": "Workspace project", "workspace.subproject": "Workspace subproject",
+	"workspace_path": "Workspace path", "writes": "Writes", "written": "Written",
+}
+
 func summaryFactLabel(key string) string {
-	if label, ok := syncFactLabels[strings.TrimPrefix(key, "sync.")]; ok && strings.HasPrefix(key, "sync.") {
-		return label
+	if strings.HasPrefix(key, "sync.") {
+		if label, ok := syncFactLabels[strings.TrimPrefix(key, "sync.")]; ok {
+			return label
+		}
 	}
 	if label, ok := projectListFactLabel(key); ok {
 		return label
@@ -606,245 +673,7 @@ func summaryFactLabel(key string) string {
 	if label, ok := numberedProjectWorkspaceFactLabel(key); ok {
 		return label
 	}
-	labels := map[string]string{
-		"action_id":                "Action ID",
-		"adopted":                  "Adopted",
-		"ambiguous":                "Ambiguous links",
-		"applied":                  "Applied",
-		"applied_metadata":         "Applied metadata",
-		"applied_moves":            "Applied moves",
-		"applied_updates":          "Applied updates",
-		"attachment_path":          "Attachment path",
-		"attachments":              "Attachments",
-		"automatic":                "Automatic items",
-		"backend":                  "Backend",
-		"backend_required":         "Backend required",
-		"backends":                 "Backends",
-		"backlinks":                "Backlinks",
-		"base_revision":            "Base revision",
-		"broken":                   "Broken links",
-		"bucket":                   "Bucket",
-		"bytes":                    "Bytes",
-		"candidates":               "Candidates",
-		"capabilities":             "Capabilities",
-		"changed":                  "Changed",
-		"changed_blocks":           "Changed blocks",
-		"child_folders":            "Child folders",
-		"columns":                  "Columns",
-		"configured":               "Configured",
-		"conflicts":                "Conflicts",
-		"conflict_file":            "Conflict file",
-		"count":                    "Count",
-		"created":                  "Created",
-		"credential_source":        "Credential source",
-		"current_project":          "Current project",
-		"daily_index":              "Daily index",
-		"date":                     "Date",
-		"decision_id":              "Decision ID",
-		"default_backend":          "Default backend",
-		"delete_candidates":        "Delete candidates",
-		"deleted":                  "Deleted",
-		"device_id":                "Device ID",
-		"descendant_folders":       "Descendant folders",
-		"dimension":                "Dimension",
-		"dimensions":               "Dimensions",
-		"direction":                "Direction",
-		"dry_run":                  "Dry run",
-		"editor":                   "Editor",
-		"editor_args":              "Editor arguments",
-		"editor_executable":        "Editor executable",
-		"endpoint":                 "Endpoint",
-		"engine":                   "Engine",
-		"failed":                   "Failed",
-		"filter.created_after":     "Filter: created after",
-		"filter.folder":            "Filter: folder",
-		"filter.group":             "Filter: group",
-		"filter.kind":              "Filter: kind",
-		"filter.path_prefix":       "Filter: path prefix",
-		"filter.project":           "Filter: project",
-		"filter.status":            "Filter: status",
-		"filter.tag":               "Filter: tag",
-		"filter.under":             "Filter: under",
-		"filter.updated_before":    "Filter: updated before",
-		"filters":                  "Filters",
-		"folder":                   "Folder",
-		"folder_path":              "Folder path",
-		"frontmatter_coverage":     "Frontmatter coverage",
-		"group":                    "Group",
-		"groups":                   "Groups",
-		"hard":                     "Hard delete",
-		"has_more":                 "Has more",
-		"index_loaded":             "Index load",
-		"index_status":             "Index status",
-		"index_updated":            "Index updated",
-		"issues":                   "Issues",
-		"issues.total":             "Total issues",
-		"items":                    "Items",
-		"keep":                     "Keep",
-		"key":                      "Key",
-		"kind":                     "Kind",
-		"ledger_seq":               "Ledger sequence",
-		"ledger_status":            "Ledger status",
-		"lifecycle":                "Lifecycle",
-		"limit":                    "Limit",
-		"link_target.candidates":   "Link target candidates",
-		"link_target.matches":      "Link target matches",
-		"link_target.status":       "Link target status",
-		"links":                    "Outbound links",
-		"manual_review":            "Manual review",
-		"matches":                  "Matches",
-		"max_commitments":          "Max commitments",
-		"media_type":               "Media type",
-		"main_path":                "Main path",
-		"message":                  "Message",
-		"missing":                  "Missing",
-		"mode":                     "Mode",
-		"moved":                    "Moved",
-		"name":                     "Name",
-		"network_checked":          "Network checked",
-		"next_cursor":              "Next cursor",
-		"note_id":                  "Note ID",
-		"notes":                    "Notes",
-		"notes_prefix":             "Notes path prefix",
-		"opened":                   "Opened",
-		"operation":                "Operation",
-		"operations":               "Operations",
-		"operations.automatic":     "Automatic operations",
-		"operations.manual_review": "Manual review operations",
-		"operations.total":         "Total operations",
-		"orphans":                  "Orphan notes",
-		"output.color":             "Output color",
-		"output.style":             "Output style",
-		"output.theme":             "Output theme",
-		"output.width":             "Output width",
-		"output_dir":               "Output directory",
-		"output_format":            "Output format",
-		"overwritten":              "Overwritten",
-		"path":                     "Path",
-		"period":                   "Period",
-		"plan_id":                  "Plan ID",
-		"planned":                  "Planned",
-		"planned_moves":            "Planned moves",
-		"planned_path":             "Planned path",
-		"planned_updates":          "Planned updates",
-		"plans":                    "Plans",
-		"prefix":                   "Prefix",
-		"project":                  "Project",
-		"project_config":           "Project config",
-		"projects":                 "Projects",
-		"properties":               "Properties",
-		"property":                 "Property",
-		"provider":                 "Provider",
-		"queries":                  "Queries",
-		"query_count":              "Queries",
-		"receipt_path":             "Receipt path",
-		"recent":                   "Recent only",
-		"recent_updates":           "Recent updates",
-		"record_event":             "Record event",
-		"record_event_id":          "Record event ID",
-		"record_events":            "Record events",
-		"record_version":           "Record version",
-		"records":                  "Records",
-		"records_path":             "Records path",
-		"region":                   "Region",
-		"remote_revision":          "Remote revision",
-		"remote_write":             "Remote write",
-		"removed":                  "Removed",
-		"renamed":                  "Renamed",
-		"resolved":                 "Resolved",
-		"restored":                 "Restored",
-		"returned":                 "Returned",
-		"risk.low":                 "Low risks",
-		"risk.medium":              "Medium risks",
-		"risk.review":              "Review risks",
-		"risks":                    "Risks",
-		"root":                     "Root",
-		"rows":                     "Rows",
-		"run":                      "Run",
-		"run_id":                   "Run ID",
-		"run_name":                 "Run name",
-		"run_saved":                "Run saved",
-		"runs":                     "Runs",
-		"saved_path":               "Saved path",
-		"scan_duration_ms":         "Scan duration ms",
-		"schema_version":           "Schema version",
-		"manifest_digest":          "Manifest digest",
-		"digest":                   "Digest",
-		"bindings":                 "Bindings",
-		"operation_id":             "Operation ID",
-		"operation_status":         "Operation status",
-		"capability_id":            "Capability ID",
-		"binding_id":               "Binding ID",
-		"retryable":                "Retryable",
-		"replay_safe":              "Replay safe",
-		"reconcile_required":       "Reconcile required",
-		"receipt_ref":              "Receipt reference",
-		"resource_ref":             "Resource reference",
-		"revision_before":          "Revision before",
-		"revision_after":           "Revision after",
-		"idempotent_replay":        "Idempotent replay",
-		"recovered_from_operation": "Recovered from operation",
-		"overall_status":           "Overall status",
-		"overall_maturity":         "Overall maturity",
-		"contract_status":          "Contract status",
-		"transport_status":         "Transport status",
-		"auth_status":              "Auth status",
-		"owner_status":             "Owner status",
-		"mutation_recovery_status": "Mutation recovery status",
-		"production_status":        "Production status",
-		"scope":                    "Scope",
-		"scopes":                   "Scopes",
-		"secret_ref_configured":    "Secret ref configured",
-		"session_status":           "Session status",
-		"skipped":                  "Skipped",
-		"skipped_issues":           "Skipped issues",
-		"snapshot":                 "Snapshot",
-		"snapshot_id":              "Snapshot ID",
-		"sort":                     "Sort",
-		"sorts":                    "Sorts",
-		"source":                   "Source",
-		"source_decision":          "Source decision",
-		"source_path":              "Source path",
-		"subprojects":              "Subprojects",
-		"sources":                  "Sources",
-		"status":                   "Status",
-		"tags":                     "Tags",
-		"old_tag":                  "Old tag",
-		"new_tag":                  "New tag",
-		"old_folder":               "Old folder",
-		"new_folder":               "New folder",
-		"target":                   "Target",
-		"tasks":                    "Tasks",
-		"template":                 "Template",
-		"templates":                "Templates",
-		"title":                    "Title",
-		"tokens":                   "Tokens",
-		"tombstones":               "Tombstones",
-		"topic":                    "Topic",
-		"total":                    "Total",
-		"trash_path":               "Trash path",
-		"type":                     "Type",
-		"unresolved":               "Unresolved",
-		"user_config":              "User config",
-		"value":                    "Value",
-		"variables":                "Variables",
-		"vault":                    "Vault",
-		"version":                  "Version",
-		"version_backend":          "Version backend",
-		"view":                     "View",
-		"views":                    "Views",
-		"workspace_id":             "Workspace ID",
-		"worktree_state":           "Worktree state",
-		"vault_root":               "Vault root",
-		"workspace.full_path":      "Full path preview",
-		"workspace.path":           "Workspace path",
-		"workspace.project":        "Workspace project",
-		"workspace.subproject":     "Workspace subproject",
-		"workspace_path":           "Workspace path",
-		"writes":                   "Writes",
-		"written":                  "Written",
-	}
-	if label, ok := labels[key]; ok {
+	if label, ok := summaryFactLabels[key]; ok {
 		return label
 	}
 	return strings.ReplaceAll(key, "_", " ")
@@ -901,126 +730,234 @@ func summaryFactValue(key, value string) string {
 	}
 }
 
+var summaryHumanValues = map[string]string{
+	"true": "Yes", "false": "No", "success": "Success", "succeeded": "Succeeded",
+	"failed": "Failed", "partial": "Partial", "fresh": "Fresh", "stale": "Stale",
+	"missing": "Missing", "unreadable": "Unreadable", "configured": "Configured",
+	"active": "Active", "archived": "Archived", "deleted": "Deleted", "trashed": "Trashed",
+	"planned": "Planned", "pending": "Pending", "ready": "Ready", "degraded": "Degraded",
+	"blocked": "Blocked", "not_configured": "Not configured", "not_applicable": "Not applicable",
+	"exploratory": "Exploratory", "first-support": "First support", "mature": "Mature",
+	"applied": "Applied", "skipped": "Skipped", "updated": "Updated", "created": "Created",
+	"resolved": "Resolved", "broken": "Broken", "ambiguous": "Ambiguous",
+	"automatic": "Automatic", "manual_review": "Manual review",
+	"low": "Low", "medium": "Medium", "review": "Review", "scan": "Scan",
+	"index": "Index", "lazy_rebuild": "Lazy rebuild", "dry_run": "Dry run",
+	"push": "Push", "pull": "Pull", "daily": "Daily", "weekly": "Weekly", "monthly": "Monthly",
+	"group": "Group", "tag": "Tag", "folder": "Folder", "kind": "Kind", "status": "Status",
+	"reference": "Reference", "inbox": "Inbox", "project": "Project", "meeting": "Meeting", "note": "Note",
+}
+
 func summaryHumanValue(_ string, value string) string {
-	switch strings.TrimSpace(value) {
-	case "true":
-		return "Yes"
-	case "false":
-		return "No"
-	case "success":
-		return "Success"
-	case "succeeded":
-		return "Succeeded"
-	case "failed":
-		return "Failed"
-	case "partial":
-		return "Partial"
-	case "fresh":
-		return "Fresh"
-	case "stale":
-		return "Stale"
-	case "missing":
-		return "Missing"
-	case "unreadable":
-		return "Unreadable"
-	case "configured":
-		return "Configured"
-	case "active":
-		return "Active"
-	case "archived":
-		return "Archived"
-	case "deleted":
-		return "Deleted"
-	case "trashed":
-		return "Trashed"
-	case "planned":
-		return "Planned"
-	case "pending":
-		return "Pending"
-	case "ready":
-		return "Ready"
-	case "degraded":
-		return "Degraded"
-	case "blocked":
-		return "Blocked"
-	case "not_configured":
-		return "Not configured"
-	case "not_applicable":
-		return "Not applicable"
-	case "exploratory":
-		return "Exploratory"
-	case "first-support":
-		return "First support"
-	case "mature":
-		return "Mature"
-	case "applied":
-		return "Applied"
-	case "skipped":
-		return "Skipped"
-	case "updated":
-		return "Updated"
-	case "created":
-		return "Created"
-	case "resolved":
-		return "Resolved"
-	case "broken":
-		return "Broken"
-	case "ambiguous":
-		return "Ambiguous"
-	case "automatic":
-		return "Automatic"
-	case "manual_review":
-		return "Manual review"
-	case "low":
-		return "Low"
-	case "medium":
-		return "Medium"
-	case "review":
-		return "Review"
-	case "scan":
-		return "Scan"
-	case "index":
-		return "Index"
-	case "lazy_rebuild":
-		return "Lazy rebuild"
-	case "dry_run":
-		return "Dry run"
-	case "push":
-		return "Push"
-	case "pull":
-		return "Pull"
-	case "daily":
-		return "Daily"
-	case "weekly":
-		return "Weekly"
-	case "monthly":
-		return "Monthly"
-	case "group":
-		return "Group"
-	case "tag":
-		return "Tag"
-	case "folder":
-		return "Folder"
-	case "kind":
-		return "Kind"
-	case "status":
-		return "Status"
-	case "reference":
-		return "Reference"
-	case "inbox":
-		return "Inbox"
-	case "project":
-		return "Project"
-	case "meeting":
-		return "Meeting"
-	case "note":
-		return "Note"
-	default:
-		return value
+	if mapped, ok := summaryHumanValues[strings.TrimSpace(value)]; ok {
+		return mapped
 	}
+	return value
+}
+
+type summaryTableSpec struct {
+	Title          string
+	ListPath       []string
+	Columns        []summaryListColumn
+	WarningTitle   string
+	WarningPath    []string
+	WarningColumns []summaryListColumn
+}
+
+type summaryDetailField struct {
+	Label    string
+	Paths    []string
+	Default  string
+	Optional bool
+	Bool     bool
+}
+
+type summaryDetailSpec struct {
+	Title        string
+	DataKey      string
+	TableHeaders [2]string
+	Fields       []summaryDetailField
+}
+
+var (
+	issueColumns = []summaryListColumn{
+		{Header: "Severity", Path: "severity", MaxWidth: 12},
+		{Header: "Code", Paths: []string{"code", "issue_code"}, MaxWidth: 26},
+		{Header: "Path", Path: "path", MaxWidth: 42},
+		{Header: "Message", Path: "message", MaxWidth: 48},
+	}
+	publishIssueColumns = []summaryListColumn{
+		{Header: "Severity", Path: "severity", MaxWidth: 12},
+		{Header: "Code", Path: "code", MaxWidth: 28},
+		{Header: "Field", Path: "field", MaxWidth: 18},
+		{Header: "Message", Path: "message", MaxWidth: 52},
+	}
+	folderIssueColumns = []summaryListColumn{
+		{Header: "Code", Path: "code", MaxWidth: 26},
+		{Header: "Path", Path: "path", MaxWidth: 38},
+		{Header: "Operation", Path: "operation", MaxWidth: 18},
+		{Header: "Message", Path: "message", MaxWidth: 48},
+	}
+	deleteCandidateColumns = []summaryListColumn{
+		{Header: "Run ID", Paths: []string{"run_id", "name"}, MaxWidth: 32},
+		{Header: "Command", Path: "command", MaxWidth: 28},
+		{Header: "Status", Path: "status", MaxWidth: 18},
+		{Header: "Template", Path: "template", MaxWidth: 20},
+		{Header: "Created", Path: "created_at", MaxWidth: 22},
+	}
+	warningColumns = []summaryListColumn{
+		{Header: "Source", Path: "source", MaxWidth: 18},
+		{Header: "Path", Path: "path", MaxWidth: 42},
+		{Header: "Line", Path: "line", MaxWidth: 8},
+		{Header: "Message", Path: "message", MaxWidth: 56},
+	}
+)
+
+var summaryTableSpecs = map[string]summaryTableSpec{
+	"template.list":             {ListPath: []string{"templates"}, Columns: []summaryListColumn{{Header: "Template", Path: "name", MaxWidth: 28}, {Header: "Source", Path: "source", MaxWidth: 16}, {Header: "Kind", Path: "kind", MaxWidth: 16}, {Header: "Pack", Path: "pack.id", MaxWidth: 16}, {Header: "Maturity", Path: "maturity", MaxWidth: 18}}},
+	"template.validate":         {Title: "Template issues", ListPath: []string{"issues"}, Columns: issueColumns},
+	"template.runs.prune":       {Title: "Render runs to delete", ListPath: []string{"delete_candidates"}, Columns: deleteCandidateColumns},
+	"backend.list":              {ListPath: []string{"registry", "backends"}, Columns: []summaryListColumn{{Header: "Backend", Path: "name", MaxWidth: 28}, {Header: "Kind", Path: "kind", MaxWidth: 12}, {Header: "Bucket", Path: "bucket", MaxWidth: 28}, {Header: "Region", Path: "region", MaxWidth: 18}, {Header: "Profile", Path: "profile", MaxWidth: 24}}},
+	"backend.capabilities":      {Title: "Backend capabilities", ListPath: []string{"capabilities"}, Columns: []summaryListColumn{{Header: "Capability", Path: "name", MaxWidth: 28}, {Header: "Supported", Path: "supported", MaxWidth: 12}}},
+	"backend.doctor":            {Title: "Backend issues", ListPath: []string{"issues"}, Columns: issueColumns},
+	"backend.object.list":       {ListPath: []string{"objects"}, Columns: []summaryListColumn{{Header: "Key", Path: "key", MaxWidth: 44}, {Header: "Size", Path: "size_bytes", MaxWidth: 12}, {Header: "Updated", Path: "updated_at", MaxWidth: 22}}},
+	"backend.notes.list":        {ListPath: []string{"notes"}, Columns: []summaryListColumn{{Header: "Path", Path: "path", MaxWidth: 44}, {Header: "Size", Path: "size_bytes", MaxWidth: 12}, {Header: "Updated", Path: "updated_at", MaxWidth: 22}}},
+	"activity.list":             {ListPath: []string{"entries"}, Columns: []summaryListColumn{{Header: "Event ID", Path: "event_id", MaxWidth: 28}, {Header: "Source", Path: "source", MaxWidth: 18}, {Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Object", Path: "object_ref", MaxWidth: 28}, {Header: "Time", Path: "ts", MaxWidth: 22}}, WarningTitle: "Activity warnings", WarningPath: []string{"warnings"}, WarningColumns: warningColumns},
+	"activity.tail":             {ListPath: []string{"entries"}, Columns: []summaryListColumn{{Header: "Event ID", Path: "event_id", MaxWidth: 28}, {Header: "Source", Path: "source", MaxWidth: 18}, {Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Object", Path: "object_ref", MaxWidth: 28}, {Header: "Time", Path: "ts", MaxWidth: 22}}, WarningTitle: "Activity warnings", WarningPath: []string{"warnings"}, WarningColumns: warningColumns},
+	"monitor.runs":              {ListPath: []string{"runs"}, Columns: []summaryListColumn{{Header: "Run ID", Path: "run_id", MaxWidth: 28}, {Header: "Command", Path: "command", MaxWidth: 30}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Duration", Path: "duration_ms", MaxWidth: 12}, {Header: "Started", Path: "started_at", MaxWidth: 22}}, WarningTitle: "Monitor warnings", WarningPath: []string{"warnings"}, WarningColumns: warningColumns},
+	"monitor.tail":              {ListPath: []string{"runs"}, Columns: []summaryListColumn{{Header: "Run ID", Path: "run_id", MaxWidth: 28}, {Header: "Command", Path: "command", MaxWidth: 30}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Duration", Path: "duration_ms", MaxWidth: 12}, {Header: "Started", Path: "started_at", MaxWidth: 22}}, WarningTitle: "Monitor warnings", WarningPath: []string{"warnings"}, WarningColumns: warningColumns},
+	"sync.logs.list":            {ListPath: []string{"runs"}, Columns: []summaryListColumn{{Header: "Run ID", Path: "run_id", MaxWidth: 28}, {Header: "Direction", Path: "direction", MaxWidth: 12}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Backend", Path: "backend_kind", MaxWidth: 16}, {Header: "Started", Path: "started_at", MaxWidth: 22}}},
+	"sync.logs.tail":            {ListPath: []string{"events"}, Columns: []summaryListColumn{{Header: "Run ID", Path: "run_id", MaxWidth: 28}, {Header: "Direction", Path: "direction", MaxWidth: 12}, {Header: "Operation", Path: "kind", MaxWidth: 18}, {Header: "Path", Path: "path", MaxWidth: 48}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Backend", Path: "backend_kind", MaxWidth: 16}, {Header: "Time", Path: "ts", MaxWidth: 22}}},
+	"sync.logs.prune":           {Title: "Delete candidates", ListPath: []string{"delete_candidates"}, Columns: deleteCandidateColumns},
+	"plan.actions":              {Title: "Action draft tasks", ListPath: []string{"draft", "tasks"}, Columns: []summaryListColumn{{Header: "Task ID", Path: "task_id", MaxWidth: 28}, {Header: "Kind", Path: "kind", MaxWidth: 12}, {Header: "Reason", Path: "reason", MaxWidth: 56}, {Header: "Confirm", Path: "requires_confirmation", MaxWidth: 10}}},
+	"brain.answer":              {Title: "Brain sources", ListPath: []string{"sources"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 14}, {Header: "Path", Path: "path", MaxWidth: 44}, {Header: "Title", Path: "title", MaxWidth: 30}, {Header: "Trust", Path: "trust", MaxWidth: 12}, {Header: "Fresh", Path: "fresh", MaxWidth: 8}}},
+	"brain.maintenance_plan":    {Title: "Brain maintenance operations", ListPath: []string{"operations"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 28}, {Header: "Risk", Path: "risk", MaxWidth: 12}, {Header: "Status", Path: "status", MaxWidth: 14}, {Header: "Next action", Path: "next_action.command", MaxWidth: 58}}},
+	"folder.repair":             {Title: "Folder issues", ListPath: []string{"issues"}, Columns: folderIssueColumns},
+	"folder.create":             {Title: "Folder effects", ListPath: []string{"plan", "effects"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Target", Path: "target", MaxWidth: 42}, {Header: "Status", Path: "status", MaxWidth: 14}}},
+	"folder.adopt":              {Title: "Folder effects", ListPath: []string{"plan", "effects"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Target", Path: "target", MaxWidth: 42}, {Header: "Status", Path: "status", MaxWidth: 14}}},
+	"folder.delete":             {Title: "Folder effects", ListPath: []string{"plan", "effects"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Target", Path: "target", MaxWidth: 42}, {Header: "Status", Path: "status", MaxWidth: 14}}},
+	"folder.rename":             {Title: "Folder effects", ListPath: []string{"plan", "effects"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Target", Path: "target", MaxWidth: 42}, {Header: "Status", Path: "status", MaxWidth: 14}}},
+	"folder.move":               {Title: "Folder effects", ListPath: []string{"plan", "effects"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Target", Path: "target", MaxWidth: 42}, {Header: "Status", Path: "status", MaxWidth: 14}}},
+	"collection.import":         {Title: "Collection items", ListPath: []string{"plan", "plans"}, Columns: []summaryListColumn{{Header: "Item ID", Path: "item_id", MaxWidth: 24}, {Header: "Title", Path: "title", MaxWidth: 30}, {Header: "Note", Path: "note_path", MaxWidth: 44}, {Header: "Prompt", Path: "prompt_asset_id", MaxWidth: 34}, {Header: "Note status", Path: "note_status", MaxWidth: 14}, {Header: "Prompt status", Path: "prompt_status", MaxWidth: 16}}},
+	"collection.diff":           {Title: "Collection items", ListPath: []string{"plan", "plans"}, Columns: []summaryListColumn{{Header: "Item ID", Path: "item_id", MaxWidth: 24}, {Header: "Title", Path: "title", MaxWidth: 30}, {Header: "Note", Path: "note_path", MaxWidth: 44}, {Header: "Prompt", Path: "prompt_asset_id", MaxWidth: 34}, {Header: "Note status", Path: "note_status", MaxWidth: 14}, {Header: "Prompt status", Path: "prompt_status", MaxWidth: 16}}},
+	"graph.query":               {Title: "Graph results", ListPath: []string{"results"}, Columns: []summaryListColumn{{Header: "Prompt ID", Path: "prompt_asset_id", MaxWidth: 38}, {Header: "Title", Path: "title", MaxWidth: 36}}},
+	"record.adopt":              {Title: "Record candidates", ListPath: []string{"candidates"}, Columns: []summaryListColumn{{Header: "Kind", Path: "object_kind", MaxWidth: 12}, {Header: "Path", Path: "path", MaxWidth: 48}, {Header: "Status", Path: "managed_status", MaxWidth: 16}, {Header: "Score", Path: "score", MaxWidth: 8}}},
+	"metadata.plan":             {Title: "Metadata operations", ListPath: []string{"operations"}, Columns: []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 48}, {Header: "Status", Path: "status", MaxWidth: 14}}},
+	"asset.list":                {Title: "Assets", ListPath: []string{"assets"}, Columns: []summaryListColumn{{Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Filename", Path: "filename", MaxWidth: 28}, {Header: "Media type", Path: "media_type", MaxWidth: 18}, {Header: "Size", Path: "size", MaxWidth: 12}, {Header: "Status", Path: "managed_status", MaxWidth: 16}}},
+	"memory.list":               {Title: "Memory records", ListPath: []string{"records"}, Columns: []summaryListColumn{{Header: "Record ID", Path: "id", MaxWidth: 24}, {Header: "Type", Path: "type", MaxWidth: 12}, {Header: "Subject", Path: "subject", MaxWidth: 18}, {Header: "Predicate", Path: "predicate", MaxWidth: 24}, {Header: "Object", Path: "object", MaxWidth: 34}, {Header: "Status", Path: "status", MaxWidth: 14}}},
+	"memory.recall":             {Title: "Memory matches", ListPath: []string{"matches"}, Columns: []summaryListColumn{{Header: "Record ID", Path: "id", MaxWidth: 24}, {Header: "Type", Path: "type", MaxWidth: 12}, {Header: "Subject", Path: "subject", MaxWidth: 18}, {Header: "Object", Path: "object", MaxWidth: 34}, {Header: "Score", Path: "score", MaxWidth: 10}, {Header: "Reason", Path: "recall_reason", MaxWidth: 42}}},
+	"memory.context":            {Title: "Memory matches", ListPath: []string{"matches"}, Columns: []summaryListColumn{{Header: "Record ID", Path: "id", MaxWidth: 24}, {Header: "Type", Path: "type", MaxWidth: 12}, {Header: "Subject", Path: "subject", MaxWidth: 18}, {Header: "Object", Path: "object", MaxWidth: 34}, {Header: "Score", Path: "score", MaxWidth: 10}, {Header: "Reason", Path: "recall_reason", MaxWidth: 42}}},
+	"plugin.list":               {Title: "Plugins", ListPath: []string{"plugins"}, Columns: []summaryListColumn{{Header: "Plugin ID", Path: "id", MaxWidth: 28}, {Header: "Name", Path: "name", MaxWidth: 28}, {Header: "Version", Path: "version", MaxWidth: 14}, {Header: "Runtime", Path: "runtime", MaxWidth: 14}, {Header: "Enabled", Path: "enabled", MaxWidth: 10}, {Header: "Scope", Path: "scope", MaxWidth: 12}}},
+	"plugin.permissions.list":   {Title: "Permission grants", ListPath: []string{"grants"}, Columns: []summaryListColumn{{Header: "Permission", Path: "permission", MaxWidth: 28}, {Header: "Capability", Path: "capability", MaxWidth: 28}, {Header: "Granted", Path: "granted_at", MaxWidth: 22}}},
+	"prompt.search":             {Title: "Prompt assets", ListPath: []string{"prompt_assets"}, Columns: []summaryListColumn{{Header: "Prompt ID", Path: "PromptAssetID", MaxWidth: 34}, {Header: "Title", Path: "Title", MaxWidth: 30}, {Header: "Domain", Path: "Domain", MaxWidth: 24}, {Header: "Lifecycle", Path: "Lifecycle", MaxWidth: 14}, {Header: "Permission", Path: "Permission", MaxWidth: 16}}},
+	"database.schema.list":      {Title: "Properties", ListPath: []string{"properties"}, Columns: []summaryListColumn{{Header: "Property", Path: "name", MaxWidth: 28}, {Header: "Type", Path: "type", MaxWidth: 14}, {Header: "Values", Path: "values", MaxWidth: 36}, {Header: "Updated", Path: "updated_at", MaxWidth: 22}}},
+	"profile.list":              {Title: "Profiles", ListPath: []string{"profiles"}, Columns: []summaryListColumn{{Header: "Name", Path: "name", MaxWidth: 24}, {Header: "Endpoint", Path: "endpoint", MaxWidth: 42}, {Header: "Workspace", Path: "workspace", MaxWidth: 18}, {Header: "Device", Path: "device", MaxWidth: 18}, {Header: "Scope", Path: "default_scope", MaxWidth: 20}, {Header: "Default", Path: "default", MaxWidth: 10}}},
+	"publish.doc.provider.list": {Title: "Document publish providers", ListPath: []string{"providers"}, Columns: []summaryListColumn{{Header: "Target", Path: "target", MaxWidth: 18}, {Header: "Provider", Path: "provider", MaxWidth: 16}}},
+	"publish.profile.validate":  {Title: "Publish profile issues", ListPath: []string{"issues"}, Columns: publishIssueColumns},
+	"publish.doctor":            {Title: "Publish issues", ListPath: []string{"issues"}, Columns: publishIssueColumns},
+	"publish.plan":              {Title: "Publish selected items", ListPath: []string{"plan", "selected"}, Columns: []summaryListColumn{{Header: "Note ID", Path: "id", MaxWidth: 24}, {Header: "Kind", Path: "kind", MaxWidth: 12}, {Header: "Title", Path: "title", MaxWidth: 32}, {Header: "Source", Path: "source_path", MaxWidth: 42}, {Header: "Output", Path: "output_path", MaxWidth: 42}}},
+	"publish.doc.list":          {Title: "Document publish mappings", ListPath: []string{"mappings"}, Columns: []summaryListColumn{{Header: "Note ID", Path: "note_id", MaxWidth: 24}, {Header: "Target", Path: "target", MaxWidth: 16}, {Header: "Provider", Path: "provider", MaxWidth: 14}, {Header: "Status", Path: "publish_status", MaxWidth: 18}, {Header: "Renderer", Path: "renderer", MaxWidth: 16}, {Header: "Remote path", Path: "remote_path", MaxWidth: 42}}},
+	"publish.theme.list":        {Title: "Themes", ListPath: []string{"themes"}, Columns: []summaryListColumn{{Header: "Theme", Path: "name", MaxWidth: 28}, {Header: "Source", Path: "source", MaxWidth: 28}, {Header: "Contract", Path: "contract_version", MaxWidth: 28}}},
+	"publish.profile.list":      {Title: "Publish profiles", ListPath: []string{"profiles"}, Columns: []summaryListColumn{{Header: "Profile", Path: "name", MaxWidth: 24}, {Header: "Target", Path: "target", MaxWidth: 18}, {Header: "Renderer", Path: "renderer", MaxWidth: 16}, {Header: "Title", Path: "site.title", MaxWidth: 28}, {Header: "Theme", Path: "site.theme.value", MaxWidth: 30}}},
+	"view.list":                 {Title: "Views", ListPath: []string{"views"}, Columns: []summaryListColumn{{Header: "View", Path: "name", MaxWidth: 26}, {Header: "Group", Path: "group", MaxWidth: 16}, {Header: "Kind", Path: "kind", MaxWidth: 16}, {Header: "Status", Path: "status", MaxWidth: 14}, {Header: "Sort", Path: "sort", MaxWidth: 16}, {Header: "Display", Path: "display.mode", MaxWidth: 14}}},
+	"database.view.list":        {Title: "Views", ListPath: []string{"views"}, Columns: []summaryListColumn{{Header: "View", Path: "name", MaxWidth: 26}, {Header: "Group", Path: "group", MaxWidth: 16}, {Header: "Kind", Path: "kind", MaxWidth: 16}, {Header: "Status", Path: "status", MaxWidth: 14}, {Header: "Sort", Path: "sort", MaxWidth: 16}, {Header: "Display", Path: "display.mode", MaxWidth: 14}}},
+	"view.show":                 {ListPath: []string{"result", "notes"}, Columns: []summaryListColumn{{Header: "Path", Path: "path", MaxWidth: 56}, {Header: "Title", Path: "title", MaxWidth: 32}, {Header: "Kind", Path: "kind", MaxWidth: 14}, {Header: "Tags", Path: "tags", MaxWidth: 24}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Updated", Path: "updated_at", MaxWidth: 20}}},
+	"database.view.show":        {ListPath: []string{"result", "notes"}, Columns: []summaryListColumn{{Header: "Path", Path: "path", MaxWidth: 56}, {Header: "Title", Path: "title", MaxWidth: 32}, {Header: "Kind", Path: "kind", MaxWidth: 14}, {Header: "Tags", Path: "tags", MaxWidth: 24}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Updated", Path: "updated_at", MaxWidth: 20}}},
+	"trash.list":                {Title: "Trash entries", ListPath: []string{"entries"}, Columns: []summaryListColumn{{Header: "Kind", Path: "object_kind", MaxWidth: 14}, {Header: "Object", Path: "object_id", MaxWidth: 28}, {Header: "Title", Path: "title", MaxWidth: 28}, {Header: "Trash path", Path: "trash_path", MaxWidth: 42}, {Header: "Deleted", Path: "deleted_at", MaxWidth: 22}}},
+	"token.list":                {Title: "Tokens", ListPath: []string{"tokens"}, Columns: []summaryListColumn{{Header: "ID", Path: "id", MaxWidth: 24}, {Header: "Label", Path: "label", MaxWidth: 24}, {Header: "Created", Path: "created_at", MaxWidth: 22}, {Header: "Scope", Path: "scope", MaxWidth: 18}, {Header: "Expires", Path: "expires_at", MaxWidth: 22}}},
+	"vault.doctor":              {Title: "Vault issues", ListPath: []string{"issues"}, Columns: issueColumns},
+	"index.doctor":              {Title: "Index issues", ListPath: []string{"issues"}, Columns: issueColumns},
+	"storage.doctor":            {Title: "Storage issues", ListPath: []string{"issues"}, Columns: issueColumns},
+}
+
+var summaryDetailSpecs = map[string]summaryDetailSpec{
+	"record.history": {
+		TableHeaders: [2]string{"Record details", "Value"},
+		Fields: []summaryDetailField{
+			{Label: "Note ID", Paths: []string{"note_id"}},
+			{Label: "Path", Paths: []string{"path"}},
+			{Label: "Title", Paths: []string{"title"}},
+			{Label: "Lifecycle", Paths: []string{"lifecycle"}},
+			{Label: "Record version", Paths: []string{"record_version"}},
+			{Label: "Ledger sequence", Paths: []string{"ledger_seq"}},
+		},
+	},
+	"project.item": {
+		DataKey:      "item",
+		TableHeaders: [2]string{"Project item", "Value"},
+		Fields: []summaryDetailField{
+			{Label: "Item ID", Paths: []string{"item_id"}},
+			{Label: "Title", Paths: []string{"title"}},
+			{Label: "Column", Paths: []string{"column"}},
+			{Label: "Path", Paths: []string{"path"}},
+			{Label: "Project", Paths: []string{"project"}},
+			{Label: "Status", Paths: []string{"status"}},
+			{Label: "Source", Paths: []string{"source_kind"}},
+			{Label: "Writable", Paths: []string{"writable"}, Bool: true},
+		},
+	},
+	"project.show": {
+		Title:        "Project details",
+		DataKey:      "project",
+		TableHeaders: [2]string{"Field", "Value"},
+		Fields: []summaryDetailField{
+			{Label: "Slug", Paths: []string{"slug"}},
+			{Label: "Name", Paths: []string{"name"}},
+			{Label: "Description", Paths: []string{"description"}},
+			{Label: "Notes prefix", Paths: []string{"notes_prefix"}},
+			{Label: "Created", Paths: []string{"created_at"}},
+		},
+	},
+	"asset.show": {
+		Title:        "Asset details",
+		DataKey:      "asset",
+		TableHeaders: [2]string{"Field", "Value"},
+		Fields: []summaryDetailField{
+			{Label: "Path", Paths: []string{"path"}},
+			{Label: "Filename", Paths: []string{"filename"}},
+			{Label: "Media type", Paths: []string{"media_type"}},
+			{Label: "Size", Paths: []string{"size_bytes", "size"}},
+			{Label: "Status", Paths: []string{"managed_status"}},
+			{Label: "SHA-256", Paths: []string{"sha256"}},
+			{Label: "Display path", Paths: []string{"display_path"}, Optional: true},
+		},
+	},
+	"profile.show": {
+		Title:        "Profile details",
+		DataKey:      "profile",
+		TableHeaders: [2]string{"Field", "Value"},
+		Fields: []summaryDetailField{
+			{Label: "Profile", Paths: []string{"name"}},
+			{Label: "Endpoint", Paths: []string{"endpoint"}},
+			{Label: "Workspace", Paths: []string{"workspace"}},
+			{Label: "Device", Paths: []string{"device"}},
+			{Label: "Scope", Paths: []string{"default_scope"}},
+		},
+	},
+	"backend.show": {
+		Title:        "Backend details",
+		DataKey:      "profile",
+		TableHeaders: [2]string{"Field", "Value"},
+		Fields: []summaryDetailField{
+			{Label: "Name", Paths: []string{"name"}},
+			{Label: "Kind", Paths: []string{"kind"}},
+			{Label: "Bucket", Paths: []string{"bucket"}},
+			{Label: "Region", Paths: []string{"region"}},
+			{Label: "Prefix", Paths: []string{"prefix"}},
+			{Label: "Profile", Paths: []string{"profile"}},
+			{Label: "Credential", Paths: []string{"credential_source"}},
+			{Label: "Capabilities", Paths: []string{"capabilities"}},
+		},
+	},
 }
 
 func renderSummaryDataWithOptions(w io.Writer, theme summaryTheme, p domain.Projection, opts RenderOptions) error {
+	if spec, ok := summaryTableSpecs[p.Command]; ok {
+		return renderSummaryTableSpec(w, theme, p.Data, spec)
+	}
+	if spec, ok := summaryDetailSpecs[p.Command]; ok {
+		return renderSummaryDetailCard(w, theme, p.Data, spec)
+	}
 	switch p.Command {
 	case "commands.list":
 		return renderSummaryCommandCatalog(w, theme, p.Data)
@@ -1034,152 +971,52 @@ func renderSummaryDataWithOptions(w io.Writer, theme summaryTheme, p domain.Proj
 		return renderSummaryAPIRoutes(w, theme, p.Data)
 	case "connection.readiness":
 		return renderSummaryConnectionReadiness(w, theme, p.Data)
-	case "note.list":
+	case "note.list", "inbox.list", "draft.list":
 		return renderSummaryNoteList(w, theme, p.Data, "notes")
-	case "inbox.list", "draft.list":
-		return renderSummaryNoteList(w, theme, p.Data, "notes")
-	case "template.list":
-		return renderSummaryDataList(w, theme, p.Data, []string{"templates"}, []summaryListColumn{{Header: "Template", Path: "name", MaxWidth: 28}, {Header: "Source", Path: "source", MaxWidth: 16}, {Header: "Kind", Path: "kind", MaxWidth: 16}, {Header: "Pack", Path: "pack.id", MaxWidth: 16}, {Header: "Maturity", Path: "maturity", MaxWidth: 18}})
-	case "template.validate":
-		return renderSummaryNamedDataList(w, theme, "Template issues", p.Data, []string{"issues"}, issueSummaryColumns())
-	case "template.runs.prune":
-		return renderSummaryNamedDataList(w, theme, "Render runs to delete", p.Data, []string{"delete_candidates"}, deleteCandidateSummaryColumns())
-	case "backend.list":
-		return renderSummaryDataList(w, theme, p.Data, []string{"registry", "backends"}, []summaryListColumn{{Header: "Backend", Path: "name", MaxWidth: 28}, {Header: "Kind", Path: "kind", MaxWidth: 12}, {Header: "Bucket", Path: "bucket", MaxWidth: 28}, {Header: "Region", Path: "region", MaxWidth: 18}, {Header: "Profile", Path: "profile", MaxWidth: 24}})
-	case "backend.show":
-		return renderSummaryBackendShow(w, theme, p.Data)
-	case "backend.capabilities":
-		return renderSummaryNamedDataList(w, theme, "Backend capabilities", p.Data, []string{"capabilities"}, []summaryListColumn{{Header: "Capability", Path: "name", MaxWidth: 28}, {Header: "Supported", Path: "supported", MaxWidth: 12}})
-	case "backend.doctor":
-		return renderSummaryNamedDataList(w, theme, "Backend issues", p.Data, []string{"issues"}, issueSummaryColumns())
-	case "backend.object.list":
-		return renderSummaryDataList(w, theme, p.Data, []string{"objects"}, []summaryListColumn{{Header: "Key", Path: "key", MaxWidth: 44}, {Header: "Size", Path: "size_bytes", MaxWidth: 12}, {Header: "Updated", Path: "updated_at", MaxWidth: 22}})
-	case "backend.notes.list":
-		return renderSummaryDataList(w, theme, p.Data, []string{"notes"}, []summaryListColumn{{Header: "Path", Path: "path", MaxWidth: 44}, {Header: "Size", Path: "size_bytes", MaxWidth: 12}, {Header: "Updated", Path: "updated_at", MaxWidth: 22}})
-	case "activity.list", "activity.tail":
-		return renderSummaryActivityList(w, theme, p.Data)
-	case "pipeline.status":
-		return renderSummaryPipelineStatus(w, theme, p.Data)
-	case "pipeline.show":
-		return renderSummaryPipelineShow(w, theme, p.Data)
-	case "monitor.runs", "monitor.tail":
-		return renderSummaryMonitorRuns(w, theme, p.Data)
-	case "sync.logs.list":
-		return renderSummaryDataList(w, theme, p.Data, []string{"runs"}, []summaryListColumn{{Header: "Run ID", Path: "run_id", MaxWidth: 28}, {Header: "Direction", Path: "direction", MaxWidth: 12}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Backend", Path: "backend_kind", MaxWidth: 16}, {Header: "Started", Path: "started_at", MaxWidth: 22}})
-	case "sync.logs.tail":
-		return renderSummaryDataList(w, theme, p.Data, []string{"events"}, []summaryListColumn{{Header: "Run ID", Path: "run_id", MaxWidth: 28}, {Header: "Direction", Path: "direction", MaxWidth: 12}, {Header: "Operation", Path: "kind", MaxWidth: 18}, {Header: "Path", Path: "path", MaxWidth: 48}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Backend", Path: "backend_kind", MaxWidth: 16}, {Header: "Time", Path: "ts", MaxWidth: 22}})
-	case "sync.logs.prune":
-		return renderSummaryNamedDataList(w, theme, "Delete candidates", p.Data, []string{"delete_candidates"}, deleteCandidateSummaryColumns())
-	case "sync", "sync.all", "sync.all.pull", "sync.all.push", "sync.diff", "sync.push", "sync.pull", "sync.logs.show":
-		return renderSummarySyncView(w, theme, p, opts)
-	case "plan.daily", "plan.weekly", "plan.monthly":
-		return renderSummaryPlanningSelectedTasks(w, theme, p.Data)
-	case "plan.actions":
-		return renderSummaryNamedDataList(w, theme, "Action draft tasks", p.Data, []string{"draft", "tasks"}, []summaryListColumn{{Header: "Task ID", Path: "task_id", MaxWidth: 28}, {Header: "Kind", Path: "kind", MaxWidth: 12}, {Header: "Reason", Path: "reason", MaxWidth: 56}, {Header: "Confirm", Path: "requires_confirmation", MaxWidth: 10}})
-	case "brain.answer":
-		return renderSummaryNamedDataList(w, theme, "Brain sources", p.Data, []string{"sources"}, []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 14}, {Header: "Path", Path: "path", MaxWidth: 44}, {Header: "Title", Path: "title", MaxWidth: 30}, {Header: "Trust", Path: "trust", MaxWidth: 12}, {Header: "Fresh", Path: "fresh", MaxWidth: 8}})
-	case "brain.maintenance_plan":
-		return renderSummaryNamedDataList(w, theme, "Brain maintenance operations", p.Data, []string{"operations"}, []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 28}, {Header: "Risk", Path: "risk", MaxWidth: 12}, {Header: "Status", Path: "status", MaxWidth: 14}, {Header: "Next action", Path: "next_action.command", MaxWidth: 58}})
 	case "note.orphans":
 		return renderSummaryNoteList(w, theme, p.Data, "orphans")
 	case "note.links":
 		return renderSummaryLinkList(w, theme, p.Data, "links")
 	case "note.backlinks":
 		return renderSummaryLinkList(w, theme, p.Data, "backlinks")
+	case "sync", "sync.all", "sync.all.pull", "sync.all.push", "sync.diff", "sync.push", "sync.pull", "sync.logs.show":
+		return renderSummarySyncView(w, theme, p, opts)
+	case "pipeline.status":
+		return renderSummaryPipelineStatus(w, theme, p.Data)
+	case "pipeline.show":
+		return renderSummaryPipelineShow(w, theme, p.Data)
+	case "plan.daily", "plan.weekly", "plan.monthly":
+		return renderSummaryPlanningSelectedTasks(w, theme, p.Data)
 	case "folder.list":
 		return renderSummaryFolderList(w, theme, p.Data)
 	case "folder.show":
 		return renderSummaryFolderShow(w, theme, p.Data)
-	case "folder.repair":
-		return renderSummaryNamedDataList(w, theme, "Folder issues", p.Data, []string{"issues"}, folderIssueSummaryColumns())
-	case "folder.create", "folder.adopt", "folder.delete", "folder.rename", "folder.move":
-		return renderSummaryNamedDataList(w, theme, "Folder effects", p.Data, []string{"plan", "effects"}, []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Target", Path: "target", MaxWidth: 42}, {Header: "Status", Path: "status", MaxWidth: 14}})
-	case "collection.import", "collection.diff":
-		return renderSummaryNamedDataList(w, theme, "Collection items", p.Data, []string{"plan", "plans"}, []summaryListColumn{{Header: "Item ID", Path: "item_id", MaxWidth: 24}, {Header: "Title", Path: "title", MaxWidth: 30}, {Header: "Note", Path: "note_path", MaxWidth: 44}, {Header: "Prompt", Path: "prompt_asset_id", MaxWidth: 34}, {Header: "Note status", Path: "note_status", MaxWidth: 14}, {Header: "Prompt status", Path: "prompt_status", MaxWidth: 16}})
-	case "graph.query":
-		return renderSummaryNamedDataList(w, theme, "Graph results", p.Data, []string{"results"}, []summaryListColumn{{Header: "Prompt ID", Path: "prompt_asset_id", MaxWidth: 38}, {Header: "Title", Path: "title", MaxWidth: 36}})
-	case "record.adopt":
-		return renderSummaryNamedDataList(w, theme, "Record candidates", p.Data, []string{"candidates"}, []summaryListColumn{{Header: "Kind", Path: "object_kind", MaxWidth: 12}, {Header: "Path", Path: "path", MaxWidth: 48}, {Header: "Status", Path: "managed_status", MaxWidth: 16}, {Header: "Score", Path: "score", MaxWidth: 8}})
-	case "metadata.plan":
-		return renderSummaryNamedDataList(w, theme, "Metadata operations", p.Data, []string{"operations"}, []summaryListColumn{{Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Path", Path: "path", MaxWidth: 48}, {Header: "Status", Path: "status", MaxWidth: 14}})
-	case "record.history":
-		return renderSummaryRecordHistory(w, theme, p.Data)
-	case "asset.list":
-		return renderSummaryNamedDataList(w, theme, "Assets", p.Data, []string{"assets"}, []summaryListColumn{{Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Filename", Path: "filename", MaxWidth: 28}, {Header: "Media type", Path: "media_type", MaxWidth: 18}, {Header: "Size", Path: "size", MaxWidth: 12}, {Header: "Status", Path: "managed_status", MaxWidth: 16}})
-	case "asset.show":
-		return renderSummaryAssetShow(w, theme, p.Data)
-	case "memory.list":
-		return renderSummaryNamedDataList(w, theme, "Memory records", p.Data, []string{"records"}, []summaryListColumn{{Header: "Record ID", Path: "id", MaxWidth: 24}, {Header: "Type", Path: "type", MaxWidth: 12}, {Header: "Subject", Path: "subject", MaxWidth: 18}, {Header: "Predicate", Path: "predicate", MaxWidth: 24}, {Header: "Object", Path: "object", MaxWidth: 34}, {Header: "Status", Path: "status", MaxWidth: 14}})
-	case "memory.recall", "memory.context":
-		return renderSummaryNamedDataList(w, theme, "Memory matches", p.Data, []string{"matches"}, []summaryListColumn{{Header: "Record ID", Path: "id", MaxWidth: 24}, {Header: "Type", Path: "type", MaxWidth: 12}, {Header: "Subject", Path: "subject", MaxWidth: 18}, {Header: "Object", Path: "object", MaxWidth: 34}, {Header: "Score", Path: "score", MaxWidth: 10}, {Header: "Reason", Path: "recall_reason", MaxWidth: 42}})
-	case "plugin.list":
-		return renderSummaryNamedDataList(w, theme, "Plugins", p.Data, []string{"plugins"}, []summaryListColumn{{Header: "Plugin ID", Path: "id", MaxWidth: 28}, {Header: "Name", Path: "name", MaxWidth: 28}, {Header: "Version", Path: "version", MaxWidth: 14}, {Header: "Runtime", Path: "runtime", MaxWidth: 14}, {Header: "Enabled", Path: "enabled", MaxWidth: 10}, {Header: "Scope", Path: "scope", MaxWidth: 12}})
-	case "plugin.permissions.list":
-		return renderSummaryNamedDataList(w, theme, "Permission grants", p.Data, []string{"grants"}, []summaryListColumn{{Header: "Permission", Path: "permission", MaxWidth: 28}, {Header: "Capability", Path: "capability", MaxWidth: 28}, {Header: "Granted", Path: "granted_at", MaxWidth: 22}})
-	case "prompt.search":
-		return renderSummaryNamedDataList(w, theme, "Prompt assets", p.Data, []string{"prompt_assets"}, []summaryListColumn{{Header: "Prompt ID", Path: "PromptAssetID", MaxWidth: 34}, {Header: "Title", Path: "Title", MaxWidth: 30}, {Header: "Domain", Path: "Domain", MaxWidth: 24}, {Header: "Lifecycle", Path: "Lifecycle", MaxWidth: 14}, {Header: "Permission", Path: "Permission", MaxWidth: 16}})
-	case "database.schema.list":
-		return renderSummaryNamedDataList(w, theme, "Properties", p.Data, []string{"properties"}, []summaryListColumn{{Header: "Property", Path: "name", MaxWidth: 28}, {Header: "Type", Path: "type", MaxWidth: 14}, {Header: "Values", Path: "values", MaxWidth: 36}, {Header: "Updated", Path: "updated_at", MaxWidth: 22}})
 	case "database.schema.show":
 		return renderSummaryDatabaseSchemaShow(w, theme, p)
-	case "profile.list":
-		return renderSummaryNamedDataList(w, theme, "Profiles", p.Data, []string{"profiles"}, []summaryListColumn{{Header: "Name", Path: "name", MaxWidth: 24}, {Header: "Endpoint", Path: "endpoint", MaxWidth: 42}, {Header: "Workspace", Path: "workspace", MaxWidth: 18}, {Header: "Device", Path: "device", MaxWidth: 18}, {Header: "Scope", Path: "default_scope", MaxWidth: 20}, {Header: "Default", Path: "default", MaxWidth: 10}})
-	case "profile.show":
-		return renderSummaryProfileShow(w, theme, p.Data)
-	case "publish.doc.provider.list":
-		return renderSummaryNamedDataList(w, theme, "Document publish providers", p.Data, []string{"providers"}, []summaryListColumn{{Header: "Target", Path: "target", MaxWidth: 18}, {Header: "Provider", Path: "provider", MaxWidth: 16}})
-	case "publish.profile.validate":
-		return renderSummaryNamedDataList(w, theme, "Publish profile issues", p.Data, []string{"issues"}, publishIssueSummaryColumns())
-	case "publish.doctor":
-		return renderSummaryNamedDataList(w, theme, "Publish issues", p.Data, []string{"issues"}, publishIssueSummaryColumns())
-	case "publish.plan":
-		return renderSummaryNamedDataList(w, theme, "Publish selected items", p.Data, []string{"plan", "selected"}, []summaryListColumn{{Header: "Note ID", Path: "id", MaxWidth: 24}, {Header: "Kind", Path: "kind", MaxWidth: 12}, {Header: "Title", Path: "title", MaxWidth: 32}, {Header: "Source", Path: "source_path", MaxWidth: 42}, {Header: "Output", Path: "output_path", MaxWidth: 42}})
-	case "publish.doc.list":
-		return renderSummaryNamedDataList(w, theme, "Document publish mappings", p.Data, []string{"mappings"}, []summaryListColumn{{Header: "Note ID", Path: "note_id", MaxWidth: 24}, {Header: "Target", Path: "target", MaxWidth: 16}, {Header: "Provider", Path: "provider", MaxWidth: 14}, {Header: "Status", Path: "publish_status", MaxWidth: 18}, {Header: "Renderer", Path: "renderer", MaxWidth: 16}, {Header: "Remote path", Path: "remote_path", MaxWidth: 42}})
-	case "publish.theme.list":
-		return renderSummaryNamedDataList(w, theme, "Themes", p.Data, []string{"themes"}, []summaryListColumn{{Header: "Theme", Path: "name", MaxWidth: 28}, {Header: "Source", Path: "source", MaxWidth: 28}, {Header: "Contract", Path: "contract_version", MaxWidth: 28}})
 	case "publish.theme.eject":
 		return renderSummaryNamedScalarList(w, theme, "Theme files", p.Data, []string{"files"}, "Path", 72)
-	case "publish.profile.list":
-		return renderSummaryNamedDataList(w, theme, "Publish profiles", p.Data, []string{"profiles"}, []summaryListColumn{{Header: "Profile", Path: "name", MaxWidth: 24}, {Header: "Target", Path: "target", MaxWidth: 18}, {Header: "Renderer", Path: "renderer", MaxWidth: 16}, {Header: "Title", Path: "site.title", MaxWidth: 28}, {Header: "Theme", Path: "site.theme.value", MaxWidth: 30}})
 	case "repair.list":
 		return renderSummaryRepairList(w, theme, p.Data)
-	case "project.show":
-		return renderSummaryProjectShow(w, theme, p.Data)
 	case "project.list":
 		return renderSummaryProjectList(w, theme, p)
 	case "project.subproject.list":
 		return renderSummarySubprojectList(w, theme, p)
 	case "project.item.add", "project.item.move", "project.item.archive", "project.item.plan", "project.item.show":
-		return renderSummaryProjectItem(w, theme, p.Data)
+		return renderSummaryDetailCard(w, theme, p.Data, summaryDetailSpecs["project.item"])
 	case "project.board.show":
 		return renderSummaryProjectBoard(w, p)
 	case "tag.list", "kind.list", "group.list":
 		return renderSummaryDimensionList(w, theme, p.Data)
-	case "view.list", "database.view.list":
-		return renderSummaryNamedDataList(w, theme, "Views", p.Data, []string{"views"}, []summaryListColumn{{Header: "View", Path: "name", MaxWidth: 26}, {Header: "Group", Path: "group", MaxWidth: 16}, {Header: "Kind", Path: "kind", MaxWidth: 16}, {Header: "Status", Path: "status", MaxWidth: 14}, {Header: "Sort", Path: "sort", MaxWidth: 16}, {Header: "Display", Path: "display.mode", MaxWidth: 14}})
-	case "view.show", "database.view.show":
-		return renderSummaryDataList(w, theme, p.Data, []string{"result", "notes"}, []summaryListColumn{{Header: "Path", Path: "path", MaxWidth: 56}, {Header: "Title", Path: "title", MaxWidth: 32}, {Header: "Kind", Path: "kind", MaxWidth: 14}, {Header: "Tags", Path: "tags", MaxWidth: 24}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Updated", Path: "updated_at", MaxWidth: 20}})
 	case "organize.suggest":
 		return renderSummaryOrganizePlan(w, theme, p.Data)
 	case "organize.list":
 		return renderSummaryOrganizePlanList(w, theme, p.Data)
 	case "organize.plan":
 		return renderSummaryLegacyOrganizePlan(w, theme, p.Data)
-	case "note.show", "note.read", "note.preview", "daily.show", "weekly.show", "monthly.show", "template.show", "template.render", "template.preview":
+	case "note.show", "note.read", "note.preview", "draft.show", "inbox.show", "daily.show", "weekly.show", "monthly.show", "template.show", "template.render", "template.preview":
 		return renderSummaryMarkdownDocument(w, p.Data, opts)
 	case "sync.conflicts.list":
 		return renderSummarySyncConflictList(w, theme, p.Data)
-	case "trash.list":
-		return renderSummaryNamedDataList(w, theme, "Trash entries", p.Data, []string{"entries"}, []summaryListColumn{{Header: "Kind", Path: "object_kind", MaxWidth: 14}, {Header: "Object", Path: "object_id", MaxWidth: 28}, {Header: "Title", Path: "title", MaxWidth: 28}, {Header: "Trash path", Path: "trash_path", MaxWidth: 42}, {Header: "Deleted", Path: "deleted_at", MaxWidth: 22}})
-	case "token.list":
-		return renderSummaryNamedDataList(w, theme, "Tokens", p.Data, []string{"tokens"}, []summaryListColumn{{Header: "ID", Path: "id", MaxWidth: 24}, {Header: "Label", Path: "label", MaxWidth: 24}, {Header: "Created", Path: "created_at", MaxWidth: 22}, {Header: "Scope", Path: "scope", MaxWidth: 18}, {Header: "Expires", Path: "expires_at", MaxWidth: 22}})
-	case "vault.doctor":
-		return renderSummaryNamedDataList(w, theme, "Vault issues", p.Data, []string{"issues"}, issueSummaryColumns())
-	case "index.doctor":
-		return renderSummaryNamedDataList(w, theme, "Index issues", p.Data, []string{"issues"}, issueSummaryColumns())
-	case "storage.doctor":
-		return renderSummaryNamedDataList(w, theme, "Storage issues", p.Data, []string{"issues"}, issueSummaryColumns())
 	case "vault.list":
 		return renderSummaryVaultList(w, theme, p.Data)
 	case "vault.remote.list":
@@ -1191,6 +1028,62 @@ func renderSummaryDataWithOptions(w io.Writer, theme summaryTheme, p domain.Proj
 	default:
 		return nil
 	}
+}
+
+func renderSummaryTableSpec(w io.Writer, theme summaryTheme, data any, spec summaryTableSpec) error {
+	var err error
+	if spec.Title != "" {
+		err = renderSummaryNamedDataList(w, theme, spec.Title, data, spec.ListPath, spec.Columns)
+	} else {
+		err = renderSummaryDataList(w, theme, data, spec.ListPath, spec.Columns)
+	}
+	if err != nil {
+		return err
+	}
+	if spec.WarningTitle != "" {
+		return renderSummaryNamedDataList(w, theme, spec.WarningTitle, data, spec.WarningPath, spec.WarningColumns)
+	}
+	return nil
+}
+
+func renderSummaryDetailCard(w io.Writer, theme summaryTheme, data any, spec summaryDetailSpec) error {
+	obj, ok := dataMap(data)
+	if !ok {
+		return nil
+	}
+	if spec.DataKey != "" {
+		obj, ok = dataMap(obj[spec.DataKey])
+		if !ok {
+			return nil
+		}
+	}
+	rows := make([][]string, 0, len(spec.Fields))
+	for _, field := range spec.Fields {
+		raw := firstDataPathString(obj, field.Paths...)
+		if field.Optional && raw == "" {
+			continue
+		}
+		var val string
+		if field.Bool {
+			val = summaryBool(raw == "true")
+		} else {
+			fallback := field.Default
+			if fallback == "" {
+				fallback = "-"
+			}
+			val = defaultString(raw, fallback)
+		}
+		rows = append(rows, []string{field.Label, val})
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	if spec.Title != "" {
+		if _, err := fmt.Fprintln(w, theme.header.Render(spec.Title)); err != nil {
+			return err
+		}
+	}
+	return renderSummaryTable(w, theme, []string{spec.TableHeaders[0], spec.TableHeaders[1]}, rows)
 }
 
 func renderSummaryConnectionReadiness(w io.Writer, theme summaryTheme, data any) error {
@@ -1230,22 +1123,14 @@ func renderSummaryConnectionReadiness(w io.Writer, theme summaryTheme, data any)
 }
 
 func readinessLayerLabel(name string) string {
-	switch name {
-	case "contract":
-		return "Contract"
-	case "transport":
-		return "Transport"
-	case "auth":
-		return "Auth"
-	case "owner":
-		return "Owner"
-	case "mutation_recovery":
-		return "Mutation recovery"
-	case "production":
-		return "Production"
-	default:
-		return name
+	labels := map[string]string{
+		"contract": "Contract", "transport": "Transport", "auth": "Auth",
+		"owner": "Owner", "mutation_recovery": "Mutation recovery", "production": "Production",
 	}
+	if label, ok := labels[name]; ok {
+		return label
+	}
+	return name
 }
 
 func joinedSummaryValues(value any) string {
@@ -1289,20 +1174,8 @@ func renderSummaryCommandCatalog(w io.Writer, theme summaryTheme, data any) erro
 	return renderSummaryTable(w, theme, []string{"Command", "Level", "Group", "Description"}, rows)
 }
 
-func issueSummaryColumns() []summaryListColumn {
-	return []summaryListColumn{{Header: "Severity", Path: "severity", MaxWidth: 12}, {Header: "Code", Paths: []string{"code", "issue_code"}, MaxWidth: 26}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Message", Path: "message", MaxWidth: 48}}
-}
-
-func publishIssueSummaryColumns() []summaryListColumn {
-	return []summaryListColumn{{Header: "Severity", Path: "severity", MaxWidth: 12}, {Header: "Code", Path: "code", MaxWidth: 28}, {Header: "Field", Path: "field", MaxWidth: 18}, {Header: "Message", Path: "message", MaxWidth: 52}}
-}
-
-func folderIssueSummaryColumns() []summaryListColumn {
-	return []summaryListColumn{{Header: "Code", Path: "code", MaxWidth: 26}, {Header: "Path", Path: "path", MaxWidth: 38}, {Header: "Operation", Path: "operation", MaxWidth: 18}, {Header: "Message", Path: "message", MaxWidth: 48}}
-}
-
-func deleteCandidateSummaryColumns() []summaryListColumn {
-	return []summaryListColumn{{Header: "Run ID", Paths: []string{"run_id", "name"}, MaxWidth: 32}, {Header: "Command", Path: "command", MaxWidth: 28}, {Header: "Status", Path: "status", MaxWidth: 18}, {Header: "Template", Path: "template", MaxWidth: 20}, {Header: "Created", Path: "created_at", MaxWidth: 22}}
+func renderSummaryNamedDataList(w io.Writer, theme summaryTheme, title string, data any, listPath []string, columns []summaryListColumn) error {
+	return renderSummaryMapRows(w, theme, title, dataListMaps(data, listPath...), columns)
 }
 
 func renderSummaryPlanningSelectedTasks(w io.Writer, theme summaryTheme, data any) error {
@@ -1316,29 +1189,13 @@ func renderSummaryPlanningSelectedTasks(w io.Writer, theme summaryTheme, data an
 	if err := renderSummaryTable(w, theme, []string{"Planning selected tasks"}, [][]string{{fmt.Sprintf("%d selected", len(items))}}); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	limit := len(items)
-	if limit > summaryListLimit {
-		limit = summaryListLimit
-	}
-	if len(items) > limit {
-		if _, err := fmt.Fprintf(w, "  showing %d/%d\n", limit, len(items)); err != nil {
-			return err
-		}
-	}
-	rows := make([][]string, 0, limit)
-	for _, item := range items[:limit] {
-		rows = append(rows, []string{
-			summaryCell(dataPathString(item, "id"), 28),
-			summaryCell(dataPathString(item, "title"), 34),
-			summaryCell(firstDataPathString(item, "section_title", "section_id"), 24),
-			summaryCell(dataPathString(item, "priority"), 12),
-			summaryCell(dataPathString(item, "reason"), 42),
-		})
-	}
-	return renderSummaryTable(w, theme, []string{"Task ID", "Title", "Section", "Priority", "Reason"}, rows)
+	return renderSummaryMapRows(w, theme, "", items, []summaryListColumn{
+		{Header: "Task ID", Path: "id", MaxWidth: 28},
+		{Header: "Title", Path: "title", MaxWidth: 34},
+		{Header: "Section", Paths: []string{"section_title", "section_id"}, MaxWidth: 24},
+		{Header: "Priority", Path: "priority", MaxWidth: 12},
+		{Header: "Reason", Path: "reason", MaxWidth: 42},
+	})
 }
 
 func planningSelectedTaskRows(data any) []map[string]any {
@@ -1352,8 +1209,7 @@ func planningSelectedTaskRows(data any) []map[string]any {
 	}
 	selectedSet := make(map[string]bool, len(selected))
 	for _, id := range selected {
-		id = strings.TrimSpace(id)
-		if id != "" {
+		if id = strings.TrimSpace(id); id != "" {
 			selectedSet[id] = true
 		}
 	}
@@ -1364,64 +1220,6 @@ func planningSelectedTaskRows(data any) []map[string]any {
 		}
 	}
 	return items
-}
-
-func renderSummaryRecordHistory(w io.Writer, theme summaryTheme, data any) error {
-	record, ok := dataMap(data)
-	if !ok {
-		return nil
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	rows := [][]string{
-		{"Note ID", defaultString(dataPathString(record, "note_id"), "-")},
-		{"Path", defaultString(dataPathString(record, "path"), "-")},
-		{"Title", defaultString(dataPathString(record, "title"), "-")},
-		{"Lifecycle", defaultString(dataPathString(record, "lifecycle"), "-")},
-		{"Record version", defaultString(dataPathString(record, "record_version"), "-")},
-		{"Ledger sequence", defaultString(dataPathString(record, "ledger_seq"), "-")},
-	}
-	return renderSummaryTable(w, theme, []string{"Record details", "Value"}, rows)
-}
-
-func renderSummaryProjectItem(w io.Writer, theme summaryTheme, data any) error {
-	root, ok := dataMap(data)
-	if !ok {
-		return nil
-	}
-	item, ok := dataMap(root["item"])
-	if !ok {
-		return nil
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	rows := [][]string{
-		{"Item ID", defaultString(dataPathString(item, "item_id"), "-")},
-		{"Title", defaultString(dataPathString(item, "title"), "-")},
-		{"Column", defaultString(dataPathString(item, "column"), "-")},
-		{"Path", defaultString(dataPathString(item, "path"), "-")},
-		{"Project", defaultString(dataPathString(item, "project"), "-")},
-		{"Status", defaultString(dataPathString(item, "status"), "-")},
-		{"Source", defaultString(dataPathString(item, "source_kind"), "-")},
-		{"Writable", summaryBool(dataPathString(item, "writable") == "true")},
-	}
-	return renderSummaryTable(w, theme, []string{"Project item", "Value"}, rows)
-}
-
-func renderSummaryNamedDataList(w io.Writer, theme summaryTheme, title string, data any, listPath []string, columns []summaryListColumn) error {
-	items := dataListMaps(data, listPath...)
-	if len(items) == 0 {
-		return nil
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(w, theme.header.Render(title)); err != nil {
-		return err
-	}
-	return renderSummaryDataList(w, theme, data, listPath, columns)
 }
 
 func renderSummaryNamedScalarList(w io.Writer, theme summaryTheme, title string, data any, listPath []string, header string, maxWidth int) error {
@@ -1435,10 +1233,7 @@ func renderSummaryNamedScalarList(w io.Writer, theme summaryTheme, title string,
 	if _, err := fmt.Fprintln(w, theme.header.Render(title)); err != nil {
 		return err
 	}
-	limit := len(items)
-	if limit > summaryListLimit {
-		limit = summaryListLimit
-	}
+	limit := minInt(len(items), summaryListLimit)
 	if len(items) > limit {
 		if _, err := fmt.Fprintf(w, "  showing %d/%d\n", limit, len(items)); err != nil {
 			return err
@@ -1449,20 +1244,6 @@ func renderSummaryNamedScalarList(w io.Writer, theme summaryTheme, title string,
 		rows = append(rows, []string{summaryCell(item, maxWidth)})
 	}
 	return renderSummaryTable(w, theme, []string{header}, rows)
-}
-
-func renderSummaryActivityList(w io.Writer, theme summaryTheme, data any) error {
-	if err := renderSummaryDataList(w, theme, data, []string{"entries"}, []summaryListColumn{{Header: "Event ID", Path: "event_id", MaxWidth: 28}, {Header: "Source", Path: "source", MaxWidth: 18}, {Header: "Kind", Path: "kind", MaxWidth: 24}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Object", Path: "object_ref", MaxWidth: 28}, {Header: "Time", Path: "ts", MaxWidth: 22}}); err != nil {
-		return err
-	}
-	return renderSummaryNamedDataList(w, theme, "Activity warnings", data, []string{"warnings"}, []summaryListColumn{{Header: "Source", Path: "source", MaxWidth: 18}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Line", Path: "line", MaxWidth: 8}, {Header: "Message", Path: "message", MaxWidth: 56}})
-}
-
-func renderSummaryMonitorRuns(w io.Writer, theme summaryTheme, data any) error {
-	if err := renderSummaryDataList(w, theme, data, []string{"runs"}, []summaryListColumn{{Header: "Run ID", Path: "run_id", MaxWidth: 28}, {Header: "Command", Path: "command", MaxWidth: 30}, {Header: "Status", Path: "status", MaxWidth: 12}, {Header: "Duration", Path: "duration_ms", MaxWidth: 12}, {Header: "Started", Path: "started_at", MaxWidth: 22}}); err != nil {
-		return err
-	}
-	return renderSummaryNamedDataList(w, theme, "Monitor warnings", data, []string{"warnings"}, []summaryListColumn{{Header: "Source", Path: "source", MaxWidth: 18}, {Header: "Path", Path: "path", MaxWidth: 42}, {Header: "Line", Path: "line", MaxWidth: 8}, {Header: "Message", Path: "message", MaxWidth: 56}})
 }
 
 func renderSummaryAPIRoutes(w io.Writer, theme summaryTheme, data any) error {
@@ -1482,56 +1263,6 @@ func renderSummaryAPIRoutes(w io.Writer, theme summaryTheme, data any) error {
 		rows = append(rows, []string{summaryCell(firstDataPathString(route, "method"), 8), summaryCell(endpoint, 42), summaryCell(firstDataPathString(route, "command"), 34), summaryCell(firstDataPathString(route, "surface"), 10)})
 	}
 	return renderSummaryTable(w, theme, []string{"Method", "Endpoint", "Command", "Surface"}, rows)
-}
-
-func renderSummaryProjectShow(w io.Writer, theme summaryTheme, data any) error {
-	root, ok := dataMap(data)
-	if !ok {
-		return nil
-	}
-	project, ok := dataMap(root["project"])
-	if !ok {
-		return nil
-	}
-	rows := [][]string{
-		{"Slug", defaultString(firstDataPathString(project, "slug"), "-")},
-		{"Name", defaultString(firstDataPathString(project, "name"), "-")},
-		{"Description", defaultString(firstDataPathString(project, "description"), "-")},
-		{"Notes prefix", defaultString(firstDataPathString(project, "notes_prefix"), "-")},
-		{"Created", defaultString(firstDataPathString(project, "created_at"), "-")},
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(w, theme.header.Render("Project details")); err != nil {
-		return err
-	}
-	return renderSummaryTable(w, theme, []string{"Field", "Value"}, rows)
-}
-
-func renderSummaryAssetShow(w io.Writer, theme summaryTheme, data any) error {
-	asset := assetMapFromData(data)
-	if asset == nil {
-		return nil
-	}
-	rows := [][]string{
-		{"Path", defaultString(firstDataPathString(asset, "path"), "-")},
-		{"Filename", defaultString(firstDataPathString(asset, "filename"), "-")},
-		{"Media type", defaultString(firstDataPathString(asset, "media_type"), "-")},
-		{"Size", defaultString(firstDataPathString(asset, "size_bytes", "size"), "-")},
-		{"Status", defaultString(firstDataPathString(asset, "managed_status"), "-")},
-		{"SHA-256", defaultString(firstDataPathString(asset, "sha256"), "-")},
-	}
-	if displayPath := firstDataPathString(asset, "display_path"); displayPath != "" {
-		rows = append(rows, []string{"Display path", displayPath})
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(w, theme.header.Render("Asset details")); err != nil {
-		return err
-	}
-	return renderSummaryTable(w, theme, []string{"Field", "Value"}, rows)
 }
 
 func renderSummaryDatabaseSchemaShow(w io.Writer, theme summaryTheme, p domain.Projection) error {
@@ -1560,75 +1291,6 @@ func renderSummaryDatabaseSchemaShow(w io.Writer, theme summaryTheme, p domain.P
 		return err
 	}
 	return renderSummaryTable(w, theme, []string{"Field", "Value"}, rows)
-}
-
-func renderSummaryProfileShow(w io.Writer, theme summaryTheme, data any) error {
-	profile := profileMapFromData(data)
-	if profile == nil {
-		return nil
-	}
-	rows := [][]string{
-		{"Profile", defaultString(firstDataPathString(profile, "name"), "-")},
-		{"Endpoint", defaultString(firstDataPathString(profile, "endpoint"), "-")},
-		{"Workspace", defaultString(firstDataPathString(profile, "workspace"), "-")},
-		{"Device", defaultString(firstDataPathString(profile, "device"), "-")},
-		{"Scope", defaultString(firstDataPathString(profile, "default_scope"), "-")},
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(w, theme.header.Render("Profile details")); err != nil {
-		return err
-	}
-	return renderSummaryTable(w, theme, []string{"Field", "Value"}, rows)
-}
-
-func renderSummaryBackendShow(w io.Writer, theme summaryTheme, data any) error {
-	profile := profileMapFromData(data)
-	if profile == nil {
-		return nil
-	}
-	rows := [][]string{
-		{"Name", defaultString(firstDataPathString(profile, "name"), "-")},
-		{"Kind", defaultString(firstDataPathString(profile, "kind"), "-")},
-		{"Bucket", defaultString(firstDataPathString(profile, "bucket"), "-")},
-		{"Region", defaultString(firstDataPathString(profile, "region"), "-")},
-		{"Prefix", defaultString(firstDataPathString(profile, "prefix"), "-")},
-		{"Profile", defaultString(firstDataPathString(profile, "profile"), "-")},
-		{"Credential", defaultString(firstDataPathString(profile, "credential_source"), "-")},
-		{"Capabilities", defaultString(firstDataPathString(profile, "capabilities"), "-")},
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(w, theme.header.Render("Backend details")); err != nil {
-		return err
-	}
-	return renderSummaryTable(w, theme, []string{"Field", "Value"}, rows)
-}
-
-func assetMapFromData(data any) map[string]any {
-	root, ok := dataMap(data)
-	if !ok {
-		return nil
-	}
-	asset, ok := dataMap(root["asset"])
-	if !ok {
-		return nil
-	}
-	return asset
-}
-
-func profileMapFromData(data any) map[string]any {
-	root, ok := dataMap(data)
-	if !ok {
-		return nil
-	}
-	profile, ok := dataMap(root["profile"])
-	if !ok {
-		return nil
-	}
-	return profile
 }
 
 func renderSummaryVaultList(w io.Writer, theme summaryTheme, data any) error {
@@ -2024,10 +1686,7 @@ func sortedMapKeys(values map[string]any) []string {
 	return keys
 }
 
-func renderSummaryProjectList(w io.Writer, theme summaryTheme, p domain.Projection) error {
-	if p.Command == "project.subproject.list" {
-		return renderSummarySubprojectList(w, theme, p)
-	}
+func renderSummaryProjectStatusAndMetrics(w io.Writer, theme summaryTheme, p domain.Projection, metrics [][]string) error {
 	if p.Status == "success" {
 		if err := renderSummaryTable(w, theme, []string{"Highlights"}, [][]string{{defaultString(p.Summary, "-")}}); err != nil {
 			return err
@@ -2035,20 +1694,35 @@ func renderSummaryProjectList(w io.Writer, theme summaryTheme, p domain.Projecti
 	} else if err := renderSummaryTable(w, theme, []string{"Status", "Highlights"}, [][]string{{summaryStatusCell(theme, p.Status), defaultString(p.Summary, "-")}}); err != nil {
 		return err
 	}
-
 	if _, err := fmt.Fprintln(w); err != nil {
 		return err
+	}
+	return renderSummaryTable(w, theme, []string{"Metric", "Value"}, metrics)
+}
+
+func renderSummaryRecommendedAction(w io.Writer, theme summaryTheme, p domain.Projection) error {
+	if len(p.Actions) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	return renderSummaryTable(w, theme, []string{"Recommended next step"}, [][]string{{p.Actions[0].Command}})
+}
+
+func renderSummaryProjectList(w io.Writer, theme summaryTheme, p domain.Projection) error {
+	if p.Command == "project.subproject.list" {
+		return renderSummarySubprojectList(w, theme, p)
 	}
 	metricRows := [][]string{{"Current project", defaultString(p.Facts["current_project"], "-")}, {"Projects", defaultString(p.Facts["projects"], "0")}}
 	if vault := p.Facts["vault"]; vault != "" {
 		metricRows = append(metricRows, []string{"Vault", vault})
 	}
-	if err := renderSummaryTable(w, theme, []string{"Metric", "Value"}, metricRows); err != nil {
+	if err := renderSummaryProjectStatusAndMetrics(w, theme, p, metricRows); err != nil {
 		return err
 	}
 
-	registry, ok := projectRegistryFromData(p.Data)
-	if ok && len(registry.Projects) > 0 {
+	if registry, ok := projectRegistryFromData(p.Data); ok && len(registry.Projects) > 0 {
 		if _, err := fmt.Fprintln(w); err != nil {
 			return err
 		}
@@ -2073,62 +1747,24 @@ func renderSummaryProjectList(w io.Writer, theme summaryTheme, p domain.Projecti
 			return err
 		}
 	}
-
-	if len(p.Actions) > 0 {
-		if _, err := fmt.Fprintln(w); err != nil {
-			return err
-		}
-		return renderSummaryTable(w, theme, []string{"Recommended next step"}, [][]string{{p.Actions[0].Command}})
-	}
-	return nil
+	return renderSummaryRecommendedAction(w, theme, p)
 }
 
 func renderSummarySubprojectList(w io.Writer, theme summaryTheme, p domain.Projection) error {
-	if p.Status == "success" {
-		if err := renderSummaryTable(w, theme, []string{"Highlights"}, [][]string{{defaultString(p.Summary, "-")}}); err != nil {
-			return err
-		}
-	} else if err := renderSummaryTable(w, theme, []string{"Status", "Highlights"}, [][]string{{summaryStatusCell(theme, p.Status), defaultString(p.Summary, "-")}}); err != nil {
+	metrics := [][]string{{"Project", defaultString(p.Facts["project"], "-")}, {"Subprojects", defaultString(p.Facts["subprojects"], "0")}}
+	if err := renderSummaryProjectStatusAndMetrics(w, theme, p, metrics); err != nil {
 		return err
 	}
-
-	if _, err := fmt.Fprintln(w); err != nil {
+	if err := renderSummaryDataList(w, theme, p.Data, []string{"subprojects"}, []summaryListColumn{
+		{Header: "Project", Path: "project", MaxWidth: 20},
+		{Header: "Subproject", Path: "subproject", MaxWidth: 28},
+		{Header: "Title", Path: "title", MaxWidth: 32},
+		{Header: "Workspace path", Path: "workspace_path", MaxWidth: 48},
+		{Header: "Template", Path: "template", MaxWidth: 18},
+	}); err != nil {
 		return err
 	}
-	if err := renderSummaryTable(w, theme, []string{"Metric", "Value"}, [][]string{{"Project", defaultString(p.Facts["project"], "-")}, {"Subprojects", defaultString(p.Facts["subprojects"], "0")}}); err != nil {
-		return err
-	}
-
-	items := dataListMaps(p.Data, "subprojects")
-	if len(items) > 0 {
-		if _, err := fmt.Fprintln(w); err != nil {
-			return err
-		}
-		limit := len(items)
-		if limit > summaryListLimit {
-			limit = summaryListLimit
-		}
-		if len(items) > limit {
-			if _, err := fmt.Fprintf(w, "  showing %d/%d\n", limit, len(items)); err != nil {
-				return err
-			}
-		}
-		rows := make([][]string, 0, limit)
-		for _, item := range items[:limit] {
-			rows = append(rows, []string{summaryCell(firstDataPathString(item, "project"), 20), summaryCell(firstDataPathString(item, "subproject"), 28), summaryCell(firstDataPathString(item, "title"), 32), summaryCell(firstDataPathString(item, "workspace_path"), 48), summaryCell(firstDataPathString(item, "template"), 18)})
-		}
-		if err := renderSummaryTable(w, theme, []string{"Project", "Subproject", "Title", "Workspace path", "Template"}, rows); err != nil {
-			return err
-		}
-	}
-
-	if len(p.Actions) > 0 {
-		if _, err := fmt.Fprintln(w); err != nil {
-			return err
-		}
-		return renderSummaryTable(w, theme, []string{"Recommended next step"}, [][]string{{p.Actions[0].Command}})
-	}
-	return nil
+	return renderSummaryRecommendedAction(w, theme, p)
 }
 
 func projectRegistryFromData(data any) (domain.ProjectRegistry, bool) {
@@ -2190,17 +1826,22 @@ type summaryListColumn struct {
 }
 
 func renderSummaryDataList(w io.Writer, theme summaryTheme, data any, listPath []string, columns []summaryListColumn) error {
-	items := dataListMaps(data, listPath...)
+	return renderSummaryMapRows(w, theme, "", dataListMaps(data, listPath...), columns)
+}
+
+func renderSummaryMapRows(w io.Writer, theme summaryTheme, title string, items []map[string]any, columns []summaryListColumn) error {
 	if len(items) == 0 {
 		return nil
 	}
 	if _, err := fmt.Fprintln(w); err != nil {
 		return err
 	}
-	limit := len(items)
-	if limit > summaryListLimit {
-		limit = summaryListLimit
+	if title != "" {
+		if _, err := fmt.Fprintln(w, theme.header.Render(title)); err != nil {
+			return err
+		}
 	}
+	limit := minInt(len(items), summaryListLimit)
 	if len(items) > limit {
 		if _, err := fmt.Fprintf(w, "  showing %d/%d\n", limit, len(items)); err != nil {
 			return err
@@ -2228,7 +1869,7 @@ func summaryColumnValue(item map[string]any, column summaryListColumn) string {
 	return dataPathString(item, column.Path)
 }
 
-func dataListMaps(data any, path ...string) []map[string]any {
+func dataSliceAt(data any, path ...string) []any {
 	if data == nil || len(path) == 0 {
 		return nil
 	}
@@ -2236,11 +1877,10 @@ func dataListMaps(data any, path ...string) []map[string]any {
 	if err != nil {
 		return nil
 	}
-	var root any
-	if err := json.Unmarshal(payload, &root); err != nil {
+	var current any
+	if err := json.Unmarshal(payload, &current); err != nil {
 		return nil
 	}
-	current := root
 	for _, part := range path {
 		obj, ok := current.(map[string]any)
 		if !ok {
@@ -2248,8 +1888,13 @@ func dataListMaps(data any, path ...string) []map[string]any {
 		}
 		current = obj[part]
 	}
-	items, ok := current.([]any)
-	if !ok {
+	items, _ := current.([]any)
+	return items
+}
+
+func dataListMaps(data any, path ...string) []map[string]any {
+	items := dataSliceAt(data, path...)
+	if len(items) == 0 {
 		return nil
 	}
 	maps := make([]map[string]any, 0, len(items))
@@ -2262,33 +1907,13 @@ func dataListMaps(data any, path ...string) []map[string]any {
 }
 
 func dataListScalars(data any, path ...string) []string {
-	if data == nil || len(path) == 0 {
-		return nil
-	}
-	payload, err := json.Marshal(data)
-	if err != nil {
-		return nil
-	}
-	var root any
-	if err := json.Unmarshal(payload, &root); err != nil {
-		return nil
-	}
-	current := root
-	for _, part := range path {
-		obj, ok := current.(map[string]any)
-		if !ok {
-			return nil
-		}
-		current = obj[part]
-	}
-	items, ok := current.([]any)
-	if !ok {
+	items := dataSliceAt(data, path...)
+	if len(items) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(items))
 	for _, item := range items {
-		value := agentScalarValue(item)
-		if value != "" {
+		if value := agentScalarValue(item); value != "" {
 			out = append(out, value)
 		}
 	}
@@ -2674,6 +2299,12 @@ func summaryBodyFromData(data any) string {
 	if body, ok := dataMap["body"].(string); ok {
 		return body
 	}
+	if note, ok := dataMap["note"].(domain.NoteDisplay); ok {
+		if note.Display != domain.NoteDisplayBody {
+			return note.Excerpt
+		}
+		return note.Body
+	}
 	if note, ok := dataMap["note"].(domain.Note); ok {
 		return note.Body
 	}
@@ -2981,21 +2612,29 @@ func boardItemsForColumn(items []domain.BoardItem, column string) []domain.Board
 	return out
 }
 
-func boardColumnSummaryName(column string) string {
-	switch column {
-	case "inbox":
-		return "Inbox"
-	case "next":
-		return "Next"
-	case "doing":
-		return "Doing"
-	case "blocked":
-		return "Blocked"
-	case "review":
-		return "Review"
-	default:
-		return column
+var (
+	boardColumnSummaryNames = map[string]string{
+		"inbox": "Inbox", "next": "Next", "doing": "Doing", "blocked": "Blocked", "review": "Review",
 	}
+	summaryDimensionHeaders = map[string]string{
+		"group": "Group", "tag": "Tags", "folder": "Folder", "kind": "Kind",
+	}
+	summaryDimensionEmptyLabels = map[string]string{
+		"group": "(ungrouped)", "tag": "(untagged)", "folder": "(no folder)", "kind": "(uncategorized)",
+	}
+	organizeModeLabels = map[string]string{"automatic": "Automatic", "manual_review": "Manual review"}
+	organizeRiskLabels = map[string]string{"low": "Low", "medium": "Medium", "review": "Review"}
+)
+
+func lookupLabelOrDefault(table map[string]string, key, fallback string) string {
+	if value, ok := table[key]; ok {
+		return value
+	}
+	return fallback
+}
+
+func boardColumnSummaryName(column string) string {
+	return lookupLabelOrDefault(boardColumnSummaryNames, column, column)
 }
 
 func summaryBoardItemLine(item domain.BoardItem) string {
@@ -3041,37 +2680,14 @@ func summaryBar(count, maxCount, width int) string {
 }
 
 func summaryDimensionHeader(dimension string) string {
-	switch dimension {
-	case "group":
-		return "Group"
-	case "tag":
-		return "Tags"
-	case "folder":
-		return "Folder"
-	case "kind":
-		return "Kind"
-	default:
-		return "Value"
-	}
+	return lookupLabelOrDefault(summaryDimensionHeaders, dimension, "Value")
 }
 
 func summaryDimensionLabel(dimension, value string) string {
-	value = strings.TrimSpace(value)
-	if value != "" {
+	if value = strings.TrimSpace(value); value != "" {
 		return value
 	}
-	switch dimension {
-	case "group":
-		return "(ungrouped)"
-	case "tag":
-		return "(untagged)"
-	case "folder":
-		return "(no folder)"
-	case "kind":
-		return "(uncategorized)"
-	default:
-		return "(empty)"
-	}
+	return lookupLabelOrDefault(summaryDimensionEmptyLabels, dimension, "(empty)")
 }
 
 func renderSummaryOrganizePlan(w io.Writer, theme summaryTheme, data any) error {
@@ -3167,27 +2783,11 @@ func organizeOperationRows(ops []domain.OrganizeOperation, limit int) [][]string
 }
 
 func organizeModeLabel(mode string) string {
-	switch mode {
-	case "automatic":
-		return "Automatic"
-	case "manual_review":
-		return "Manual review"
-	default:
-		return mode
-	}
+	return lookupLabelOrDefault(organizeModeLabels, mode, mode)
 }
 
 func organizeRiskLabel(risk string) string {
-	switch risk {
-	case "low":
-		return "Low"
-	case "medium":
-		return "Medium"
-	case "review":
-		return "Review"
-	default:
-		return risk
-	}
+	return lookupLabelOrDefault(organizeRiskLabels, risk, risk)
 }
 
 func summaryTimeCell(value string) string {

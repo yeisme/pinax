@@ -141,25 +141,40 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 // semantics mirror Diagnose: an index whose schema needs migration or whose
 // projections drifted reports stale/partial instead of being fixed.
 func InspectReadOnly(root string, notes []domain.Note) (Status, error) {
+	db, cleanup, status := openIndexInspection(root)
+	if db == nil {
+		return status, nil
+	}
+	defer cleanup()
+	status, _ = inspectIndexSnapshot(context.Background(), db, notes)
+	return status, nil
+}
+
+// openIndexInspection keeps the owner database untouched even when a WAL
+// exists. Every caller closes the private snapshot and its connection pool.
+func openIndexInspection(root string) (*gorm.DB, func(), Status) {
 	indexPath := filepath.Join(root, ".pinax", "index.sqlite")
 	if _, err := os.Stat(indexPath); err != nil {
 		if os.IsNotExist(err) {
-			return Status{Status: "missing", Path: indexRelPath()}, nil
+			return nil, nil, Status{Status: "missing", Path: indexRelPath()}
 		}
-		return Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}, nil
+		return nil, nil, unreadableIndexInspection(err)
 	}
 	if err := verifySQLiteHeader(indexPath); err != nil {
-		return Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}, nil
+		return nil, nil, unreadableIndexInspection(err)
 	}
 	db, cleanup, err := sqlitedsn.OpenReadSnapshot(indexPath)
 	if err != nil {
-		return Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}, nil
+		return nil, nil, unreadableIndexInspection(err)
 	}
-	// This inspection is one-shot: close the pool AND release it from the
-	// process exit registry on every path so long-running reader sessions
-	// accumulate neither file handles nor retained pool objects per
-	// request.
-	defer cleanup()
+	return db, cleanup, Status{}
+}
+
+func unreadableIndexInspection(err error) Status {
+	return Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}
+}
+
+func inspectIndexSnapshot(ctx context.Context, db *gorm.DB, notes []domain.Note) (Status, []*model.NoteRecord) {
 	if schemaIssues := indexStorageSchemaIssues(db); len(schemaIssues) > 0 {
 		// A schema the write path would migrate is reported stale here:
 		// the reader never migrates, it only observes.
@@ -184,7 +199,7 @@ func InspectReadOnly(root string, notes []domain.Note) (Status, error) {
 		return Status{Status: "stale", Path: indexRelPath(), SchemaVersion: schema, Notes: len(notes), Evidence: []string{"property_schema_version=" + propertySchema}}, nil
 	}
 	q := query.Use(db)
-	records, err := q.NoteRecord.WithContext(context.Background()).Find()
+	records, err := q.NoteRecord.WithContext(ctx).Find()
 	if err != nil {
 		return Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{err.Error()}}, nil
 	}
@@ -215,7 +230,7 @@ func InspectReadOnly(root string, notes []domain.Note) (Status, error) {
 		if !notePaths[record.Path] {
 			issues = append(issues, indexIssue("index_stale", "warning", indexRelPath(), "索引包含 vault 中不存在 of note projection", []string{"extra_note=" + record.Path}))
 		}
-		textRows, countErr := q.NoteTextRecord.WithContext(context.Background()).Where(q.NoteTextRecord.NotePath.Eq(record.Path)).Count()
+		textRows, countErr := q.NoteTextRecord.WithContext(ctx).Where(q.NoteTextRecord.NotePath.Eq(record.Path)).Count()
 		if countErr != nil {
 			return Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{countErr.Error()}}, nil
 		}
@@ -236,7 +251,7 @@ func InspectReadOnly(root string, notes []domain.Note) (Status, error) {
 			}
 		}
 	}
-	return Status{Status: statusName, Path: indexRelPath(), SchemaVersion: schema, Notes: len(records), Evidence: issueEvidence(issues)}, nil
+	return Status{Status: statusName, Path: indexRelPath(), SchemaVersion: schema, Notes: len(records), Evidence: issueEvidence(issues)}, records
 }
 
 // RemoveNoteTextForTest deletes one note-text projection row so tests can

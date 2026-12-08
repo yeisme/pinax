@@ -80,7 +80,7 @@ func noteGraphLinks(note domain.Note, byTitle map[string]domain.Note, byPath map
 func markdownLinksInBody(body string) []string {
 	links := make([]string, 0)
 	seen := map[string]bool{}
-	for _, match := range vaultMarkdownLinkPattern.FindAllStringSubmatch(body, -1) {
+	for _, match := range vaultMarkdownLinkPattern().FindAllStringSubmatch(body, -1) {
 		if len(match) < 2 {
 			continue
 		}

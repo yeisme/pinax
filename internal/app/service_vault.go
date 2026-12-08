@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yeisme/pinax/internal/app/vaultops"
@@ -834,57 +834,26 @@ func toVaultOpsFacts(facts []noteFact) []vaultops.Fact {
 }
 
 func scanNoteFacts(root string) ([]noteFact, error) {
-	root, err := cleanVaultPath(root)
-	if err != nil {
-		return nil, err
-	}
-	facts := make([]noteFact, 0)
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			if shouldSkipVaultWalkDir(entry.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.EqualFold(filepath.Ext(path), ".md") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		meta, body := splitFrontmatter(string(content))
+	return walkMarkdownParallel(root, false, func(item walkMarkdownEntry, content []byte) (noteFact, bool, error) {
+		raw := string(content)
+		meta, body := splitFrontmatter(raw)
 		if !isPinaxNoteFrontmatter(meta) {
-			return nil
+			return noteFact{}, false, nil
 		}
-		rel = filepath.ToSlash(rel)
-		note := parseNote(rel, string(content))
+		note := parseNote(item.rel, raw)
 		if isSystemIndexNote(note) {
-			return nil
+			return noteFact{}, false, nil
+		}
+		info, err := item.entry.Info()
+		if err != nil {
+			return noteFact{}, false, err
 		}
 		if note.UpdatedAt == "" {
 			note.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
 		}
 		// 这里保留 frontmatter 是否真实存在的事实，避免把文件名推导出的 title 误判为机器 metadata。
-		facts = append(facts, noteFact{note: note, meta: meta, rel: rel, modTime: info.ModTime(), size: info.Size(), hasFrontmatter: strings.HasPrefix(string(content), "---\n") && body != string(content)})
-		return nil
+		return noteFact{note: note, meta: meta, rel: item.rel, modTime: info.ModTime(), size: info.Size(), hasFrontmatter: strings.HasPrefix(raw, "---\n") && body != raw}, true, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(facts, func(i, j int) bool { return facts[i].rel < facts[j].rel })
-	return facts, nil
 }
 
 func buildVaultIssues(root string, facts []noteFact, stats domain.VaultStats, staleAfter time.Duration) []domain.VaultIssue {
@@ -1408,7 +1377,7 @@ func noteAllTags(note domain.Note) []string {
 			seen[tag] = true
 		}
 	}
-	for _, match := range vaultInlineTagPattern.FindAllStringSubmatch(note.Body, -1) {
+	for _, match := range vaultInlineTagPattern().FindAllStringSubmatch(note.Body, -1) {
 		if len(match) > 2 && match[2] != "" {
 			seen[match[2]] = true
 		}
@@ -1423,7 +1392,7 @@ func noteAllTags(note domain.Note) []string {
 
 func wikiLinksInBody(body string) []string {
 	seen := map[string]bool{}
-	for _, match := range vaultWikiLinkPattern.FindAllStringSubmatch(body, -1) {
+	for _, match := range vaultWikiLinkPattern().FindAllStringSubmatch(body, -1) {
 		if len(match) > 1 {
 			target := strings.TrimSpace(match[1])
 			if target != "" {
@@ -1477,6 +1446,8 @@ func severityRank(severity string) int {
 	}
 }
 
-var vaultInlineTagPattern = regexp.MustCompile(`(^|\s)#([\pL\pN_/-]+)`)
-var vaultWikiLinkPattern = regexp.MustCompile(`\[\[([^\]]+)\]\]`)
-var vaultMarkdownLinkPattern = regexp.MustCompile(`!?\[[^\]]*\]\(([^)]+)\)`)
+var (
+	vaultInlineTagPattern    = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(^|\s)#([\pL\pN_/-]+)`) })
+	vaultWikiLinkPattern     = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\[\[([^\]]+)\]\]`) })
+	vaultMarkdownLinkPattern = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`!?\[[^\]]*\]\(([^)]+)\)`) })
+)

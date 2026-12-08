@@ -492,17 +492,10 @@ func noteDimensionValues(note domain.Note, dimension string) []string {
 }
 
 func loadSavedViews(root string) (domain.SavedViewRegistry, error) {
-	registry := domain.SavedViewRegistry{SchemaVersion: "pinax.views.v1", Views: []domain.SavedView{}}
-	path := filepath.Join(root, ".pinax", "views.json")
-	b, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return registry, nil
-	}
-	if err != nil {
-		return registry, err
-	}
-	if err := json.Unmarshal(b, &registry); err != nil {
-		return registry, err
+	fallback := domain.SavedViewRegistry{SchemaVersion: "pinax.views.v1", Views: []domain.SavedView{}}
+	registry, ok, err := readJSONFileOptional(filepath.Join(root, ".pinax", "views.json"), fallback)
+	if err != nil || !ok {
+		return fallback, err
 	}
 	if registry.SchemaVersion == "" {
 		registry.SchemaVersion = "pinax.views.v1"
@@ -882,14 +875,9 @@ func (s *Service) ShowNoteProjection(ctx context.Context, req ShowNoteRequest) (
 	if view == "" {
 		view = "source"
 	}
-	displayRequested := strings.TrimSpace(req.Display) != ""
-	display := domain.NoteDisplayKind("")
-	if displayRequested {
-		var displayErr *domain.CommandError
-		display, displayErr = parseNoteDisplayKind(req.Display)
-		if displayErr != nil {
-			return domain.NewErrorProjection("note.show", displayErr), displayErr
-		}
+	display, displayErr := parseNoteDisplayKind(req.Display)
+	if displayErr != nil {
+		return domain.NewErrorProjection("note.show", displayErr), displayErr
 	}
 	projection := domain.NewProjection("note.show", "Local note read.")
 	projection.Facts["path"] = note.Path
@@ -957,16 +945,14 @@ func (s *Service) ShowNoteProjection(ctx context.Context, req ShowNoteRequest) (
 	if len(databaseTabs) > 0 {
 		projection.Facts["database_tabs"] = fmt.Sprint(len(databaseTabs))
 	}
-	data := map[string]any{"note": note, "body": body, "view": view, "query_facts": queryFacts, "render_runs": renderRuns}
-	if displayRequested {
-		displayNote := buildNoteDisplay(note, display, domain.NoteExposureLocalDetail)
-		if display == domain.NoteDisplayBody {
-			displayNote.Body = body
-			displayNote.Exposure = domain.NoteExposureLocalBody
-		}
-		projection.Facts["display"] = string(display)
-		data = map[string]any{"note": displayNote, "view": view, "query_facts": queryFacts, "render_runs": renderRuns}
+	displayNote := buildNoteDisplay(note, display, domain.NoteExposureLocalDetail)
+	projection.Facts["display"] = string(display)
+	projection.Facts["body_exposure"] = "bounded_projection"
+	if display == domain.NoteDisplayBody {
+		displayNote.Body = body
+		projection.Facts["body_exposure"] = "full"
 	}
+	data := map[string]any{"note": displayNote, "view": view, "query_facts": queryFacts, "render_runs": renderRuns}
 	if len(embeddedAssets) > 0 {
 		data["embedded_assets"] = embeddedAssets
 	}
@@ -1057,13 +1043,21 @@ type renderedNoteBody struct {
 	DatabaseTabs []domain.DatabaseTab
 }
 
-var noteQueryFencePattern = regexp.MustCompile("(?ms)^```(pinax-sql|pinax-dataview)(?:[ \\t]+(?:name=)?([A-Za-z_][A-Za-z0-9_:-]*))?[ \\t]*\\n(.*?)\\n```[ \\t]*(?:\\n|$)")
+var noteQueryFencePattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("(?ms)^```(pinax-sql|pinax-dataview)(?:[ \\t]+(?:name=)?([A-Za-z_][A-Za-z0-9_:-]*))?[ \\t]*\\n(.*?)\\n```[ \\t]*(?:\\n|$)")
+})
 
-var noteDatabaseViewFencePattern = regexp.MustCompile("(?ms)^```pinax-database-view(?:[ \\t]+([A-Za-z_][A-Za-z0-9_:-]*))?[ \\t]*\\n(?:([A-Za-z_][A-Za-z0-9_:-]*)[ \\t]*\\n)?```[ \\t]*(?:\\n|$)")
+var noteDatabaseViewFencePattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("(?ms)^```pinax-database-view(?:[ \\t]+([A-Za-z_][A-Za-z0-9_:-]*))?[ \\t]*\\n(?:([A-Za-z_][A-Za-z0-9_:-]*)[ \\t]*\\n)?```[ \\t]*(?:\\n|$)")
+})
 
-var managedRenderBlockPattern = regexp.MustCompile("(?ms)<!-- pinax:render ([A-Za-z_][A-Za-z0-9_:-]*) start -->.*?<!-- pinax:render ([A-Za-z_][A-Za-z0-9_:-]*) end -->")
+var managedRenderBlockPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("(?ms)<!-- pinax:render ([A-Za-z_][A-Za-z0-9_:-]*) start -->.*?<!-- pinax:render ([A-Za-z_][A-Za-z0-9_:-]*) end -->")
+})
 
-var managedDataviewBlockPattern = regexp.MustCompile("(?ms)<!-- pinax:managed name=([A-Za-z_][A-Za-z0-9_:-]*) -->.*?<!-- /pinax:managed -->")
+var managedDataviewBlockPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("(?ms)<!-- pinax:managed name=([A-Za-z_][A-Za-z0-9_:-]*) -->.*?<!-- /pinax:managed -->")
+})
 
 func (s *Service) renderNoteQueryBlocks(ctx context.Context, root, body string) (renderedNoteBody, map[string]map[string]string, error) {
 	byName := map[string]string{}
@@ -1071,11 +1065,12 @@ func (s *Service) renderNoteQueryBlocks(ctx context.Context, root, body string) 
 	databaseTabs := []domain.DatabaseTab{}
 	count := 0
 	var firstErr error
-	rendered := noteQueryFencePattern.ReplaceAllStringFunc(body, func(block string) string {
+	queryRe := noteQueryFencePattern()
+	rendered := queryRe.ReplaceAllStringFunc(body, func(block string) string {
 		if firstErr != nil {
 			return block
 		}
-		match := noteQueryFencePattern.FindStringSubmatch(block)
+		match := queryRe.FindStringSubmatch(block)
 		if len(match) < 4 {
 			return block
 		}
@@ -1103,11 +1098,12 @@ func (s *Service) renderNoteQueryBlocks(ctx context.Context, root, body string) 
 		count++
 		return markdown + "\n"
 	})
-	rendered = noteDatabaseViewFencePattern.ReplaceAllStringFunc(rendered, func(block string) string {
+	viewRe := noteDatabaseViewFencePattern()
+	rendered = viewRe.ReplaceAllStringFunc(rendered, func(block string) string {
 		if firstErr != nil {
 			return block
 		}
-		match := noteDatabaseViewFencePattern.FindStringSubmatch(block)
+		match := viewRe.FindStringSubmatch(block)
 		if len(match) < 3 {
 			return block
 		}
@@ -1222,8 +1218,9 @@ func tableResultMarkdown(result domain.TableResult) string {
 
 func replaceManagedRenderBlocks(body string, rendered map[string]string) (string, int) {
 	changed := 0
-	updated := managedRenderBlockPattern.ReplaceAllStringFunc(body, func(block string) string {
-		match := managedRenderBlockPattern.FindStringSubmatch(block)
+	renderRe := managedRenderBlockPattern()
+	updated := renderRe.ReplaceAllStringFunc(body, func(block string) string {
+		match := renderRe.FindStringSubmatch(block)
 		if len(match) < 3 || match[1] != match[2] {
 			return block
 		}
@@ -1235,8 +1232,9 @@ func replaceManagedRenderBlocks(body string, rendered map[string]string) (string
 		changed++
 		return fmt.Sprintf("<!-- pinax:render %s start -->\n%s\n<!-- pinax:render %s end -->", name, strings.TrimSpace(content), name)
 	})
-	updated = managedDataviewBlockPattern.ReplaceAllStringFunc(updated, func(block string) string {
-		match := managedDataviewBlockPattern.FindStringSubmatch(block)
+	dataviewRe := managedDataviewBlockPattern()
+	updated = dataviewRe.ReplaceAllStringFunc(updated, func(block string) string {
+		match := dataviewRe.FindStringSubmatch(block)
 		if len(match) < 2 {
 			return block
 		}
@@ -1257,6 +1255,23 @@ func (s *Service) SearchNotes(ctx context.Context, req SearchRequest) (result Se
 	if err != nil {
 		return SearchResult{}, err
 	}
+	searchReq.VaultPath = root
+	if err := searchops.ValidateVersionAware(searchReq); err != nil {
+		return SearchResult{}, err
+	}
+	if err := searchops.ValidateDateFilters(searchReq); err != nil {
+		return SearchResult{}, err
+	}
+	if err := searchops.ValidateTrustFilters(searchReq); err != nil {
+		return SearchResult{}, err
+	}
+	engine := searchops.NormalizedEngine(searchReq.Engine)
+	if engine != "native" && req.LinkTarget == "" {
+		indexReq := searchops.BuildIndexRequest(searchReq, searchops.LinkTargetFilter{})
+		if _, res, ok, searchErr := noteindex.SearchIfFastFresh(root, indexReq); searchErr == nil && ok && (res.Returned > 0 || strings.TrimSpace(req.Query) == "") {
+			return searchops.ResultFromIndex(searchReq, "", res, searchops.LinkTargetFilter{}), nil
+		}
+	}
 	monitorFacts := monitorQueryFacts("query", req.Query)
 	monitorFacts["engine_requested"] = searchops.NormalizedEngine(req.Engine)
 	monitorFacts["lazy_index"] = searchops.NormalizedLazyIndex(req.LazyIndex)
@@ -1267,22 +1282,8 @@ func (s *Service) SearchNotes(ctx context.Context, req SearchRequest) (result Se
 		rec = startMonitorRun(root, "note.search", monitorFacts)
 	}
 	defer func() { rec.Finish("", err) }()
-	searchReq.VaultPath = root
 	endStep := rec.BeginStep("search.validate", nil)
-	if err := searchops.ValidateVersionAware(searchReq); err != nil {
-		endStep(err)
-		return SearchResult{}, err
-	}
-	if err := searchops.ValidateDateFilters(searchReq); err != nil {
-		endStep(err)
-		return SearchResult{}, err
-	}
-	if err := searchops.ValidateTrustFilters(searchReq); err != nil {
-		endStep(err)
-		return SearchResult{}, err
-	}
 	endStep(nil)
-	engine := searchops.NormalizedEngine(searchReq.Engine)
 	endStep = rec.BeginStep("notes.scan", nil)
 	notes, err := scanNotes(root)
 	if err != nil {
@@ -1620,28 +1621,12 @@ func (s *Service) applyMetadata(ctx context.Context, req ApplyRequest, tracker *
 		if !noteNeedsMetadata(note) {
 			continue
 		}
-		path, err := safeJoin(root, note.Path)
+		done, err := s.applyMetadataPlanOperation(ctx, root, domain.PlanOperation{Kind: "metadata_update", Path: note.Path})
 		if err != nil {
 			return errorProjection("metadata.apply", err), err
 		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return errorProjection("metadata.apply", err), err
-		}
-		if strings.TrimSpace(note.ID) == "" {
-			objectID, allocateErr := s.allocateObjectID(identity.KindNote, root, note.Path)
-			if allocateErr != nil {
-				return errorProjection("metadata.apply", allocateErr), allocateErr
-			}
-			note.ID = objectID
-		}
-		updated := ensureFrontmatter(note, string(content))
-		if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
-			return errorProjection("metadata.apply", err), err
-		}
-		parsed := parseNote(note.Path, updated)
-		if _, err := appendNoteRecordEvent(ctx, root, domain.RecordEventNoteMetadataUpdated, "metadata.apply:"+parsed.ID+":"+note.Path, parsed, ""); err != nil {
-			return errorProjection("metadata.apply", err), err
+		if !done {
+			continue
 		}
 		applied++
 		changedPaths = append(changedPaths, note.Path)
@@ -2592,14 +2577,71 @@ func storageProjection(command, summary string, profile domain.StorageProfile) d
 	return projection
 }
 
+func readJSONFile[T any](path string, notFoundErr error) (T, error) {
+	var out T
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && notFoundErr != nil {
+			return out, notFoundErr
+		}
+		return out, err
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func readJSONFileOptional[T any](path string, fallback T) (T, bool, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fallback, false, nil
+	}
+	if err != nil {
+		return fallback, false, err
+	}
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		return fallback, false, err
+	}
+	return out, true, nil
+}
+
+func readJSONFilesInDir[T any](dir string, keep func(T) bool) ([]T, error) {
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	var out []T
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+			return walkErr
+		}
+		item, err := readJSONFile[T](path, nil)
+		if err != nil {
+			return err
+		}
+		if keep == nil || keep(item) {
+			out = append(out, item)
+		}
+		return nil
+	})
+	return out, err
+}
+
 func writeJSONAsset(path string, value any) error {
 	b, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
+	mode := os.FileMode(0o644)
+	if info, statErr := os.Stat(path); statErr == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
 	// Atomic (temp+fsync+rename) so concurrent readers never observe a torn
 	// truncate-then-write window on monitor runs, plans, and receipts.
-	return atomicWriteFile(path, append(b, '\n'), 0o644)
+	return atomicWriteFile(path, append(b, '\n'), mode)
 }
 
 func ensureVaultAssets(root string) error {
@@ -2837,7 +2879,9 @@ type durableSourceCandidate struct {
 	Repo  string
 }
 
-var githubRepoURLPattern = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#][^\s)\]]*)?`)
+var githubRepoURLPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#][^\s)\]]*)?`)
+})
 
 func durableSourceInfo(note domain.Note) (durableSourceCandidate, bool) {
 	if value := strings.TrimSpace(note.Frontmatter["source_url"]); value != "" {
@@ -2900,7 +2944,7 @@ func durableSourceTargetPath(info durableSourceCandidate) string {
 }
 
 func firstGitHubRepoURL(body string) (durableSourceCandidate, bool) {
-	match := githubRepoURLPattern.FindStringSubmatch(body)
+	match := githubRepoURLPattern().FindStringSubmatch(body)
 	if len(match) < 3 {
 		return durableSourceCandidate{}, false
 	}
@@ -3142,62 +3186,129 @@ func countOrganizeRisks(ops []domain.OrganizeOperation, risk string) int {
 	return count
 }
 
-func scanNotes(root string) ([]domain.Note, error) {
+type walkMarkdownEntry struct {
+	path  string
+	rel   string
+	entry fs.DirEntry
+}
+
+func walkMarkdownParallel[T any](root string, checkSymlink bool, parse func(item walkMarkdownEntry, content []byte) (T, bool, error)) ([]T, error) {
 	root, err := cleanVaultPath(root)
 	if err != nil {
 		return nil, err
 	}
-	notes := make([]domain.Note, 0)
+	entries := make([]walkMarkdownEntry, 0, 64)
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if entry.IsDir() {
-			if shouldSkipVaultWalkDir(entry.Name()) || vaultWalkEscapes(root, path, entry) {
+			if shouldSkipVaultWalkDir(entry.Name()) || (checkSymlink && vaultWalkEscapes(root, path, entry)) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if vaultWalkEscapes(root, path, entry) || !strings.EqualFold(filepath.Ext(path), ".md") {
+		if !strings.EqualFold(filepath.Ext(path), ".md") || (checkSymlink && vaultWalkEscapes(root, path, entry)) {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		meta, _, _ := markdownnote.ParseFrontmatter(content)
-		if !isPinaxNoteFrontmatter(meta) {
-			return nil
-		}
-		note := parseNote(filepath.ToSlash(rel), string(content))
-		note.ContentDigest = collaborationRevision(string(content))
-		if isSystemIndexNote(note) {
-			return nil
-		}
-		signals, trustErr := domain.ParseTrustSignals(content)
-		if trustErr != nil {
-			return &domain.CommandError{Code: "trust_field_invalid", Message: fmt.Sprintf("%s in %s", trustErr.Error(), filepath.ToSlash(rel)), Hint: "Fix the timestamp to ISO8601 with UTC offset, or remove the trust field"}
-		}
-		note.Trust = &signals
-		notes = append(notes, note)
+		entries = append(entries, walkMarkdownEntry{path: path, rel: filepath.ToSlash(rel), entry: entry})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(notes, func(i, j int) bool { return notes[i].Path < notes[j].Path })
-	return notes, nil
+	if len(entries) == 0 {
+		return make([]T, 0), nil
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
+	type parsedResult struct {
+		idx  int
+		item T
+		keep bool
+		err  error
+	}
+	if len(entries) <= 16 {
+		out := make([]T, 0, len(entries))
+		for _, item := range entries {
+			content, readErr := os.ReadFile(item.path)
+			if readErr != nil {
+				return nil, readErr
+			}
+			val, keep, parseErr := parse(item, content)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if keep {
+				out = append(out, val)
+			}
+		}
+		return out, nil
+	}
+	workers := indexRefreshWorkerCount(len(entries))
+	jobs := make(chan int, workers*2)
+	results := make([]parsedResult, len(entries))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				item := entries[idx]
+				content, readErr := os.ReadFile(item.path)
+				if readErr != nil {
+					results[idx] = parsedResult{idx: idx, err: readErr}
+					continue
+				}
+				val, keep, parseErr := parse(item, content)
+				results[idx] = parsedResult{idx: idx, item: val, keep: keep, err: parseErr}
+			}
+		}()
+	}
+	for idx := range entries {
+		jobs <- idx
+	}
+	close(jobs)
+	wg.Wait()
+	out := make([]T, 0, len(entries))
+	for _, r := range results {
+		if r.err != nil {
+			return nil, r.err
+		}
+		if r.keep {
+			out = append(out, r.item)
+		}
+	}
+	return out, nil
+}
+
+func scanNotes(root string) ([]domain.Note, error) {
+	return walkMarkdownParallel(root, true, func(item walkMarkdownEntry, content []byte) (domain.Note, bool, error) {
+		meta, _, _ := markdownnote.ParseFrontmatter(content)
+		if !isPinaxNoteFrontmatter(meta) {
+			return domain.Note{}, false, nil
+		}
+		note := parseNote(item.rel, string(content))
+		note.ContentDigest = collaborationRevision(string(content))
+		if isSystemIndexNote(note) {
+			return domain.Note{}, false, nil
+		}
+		signals, trustErr := domain.ParseTrustSignals(content)
+		if trustErr != nil {
+			return domain.Note{}, false, &domain.CommandError{Code: "trust_field_invalid", Message: fmt.Sprintf("%s in %s", trustErr.Error(), item.rel), Hint: "Fix the timestamp to ISO8601 with UTC offset, or remove the trust field"}
+		}
+		note.Trust = &signals
+		return note, true, nil
+	})
 }
 
 type indexRefreshScanItem struct {
 	path       string
 	note       domain.Note
 	failedPath string
-	err        error
 }
 
 func scanIndexRefreshNotes(root string) ([]domain.Note, []string, error) {
@@ -3228,15 +3339,22 @@ func scanIndexRefreshNotes(root string) ([]domain.Note, []string, error) {
 		return nil, nil, nil
 	}
 	workers := indexRefreshWorkerCount(len(paths))
-	jobs := make(chan string)
-	results := make(chan indexRefreshScanItem, workers)
+	jobs := make(chan string, workers*2)
+	results := make(chan struct {
+		item indexRefreshScanItem
+		err  error
+	}, workers)
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for path := range jobs {
-				results <- scanIndexRefreshNote(root, path)
+				item, scanErr := scanIndexRefreshNote(root, path)
+				results <- struct {
+					item indexRefreshScanItem
+					err  error
+				}{item: item, err: scanErr}
 			}
 		}()
 	}
@@ -3251,19 +3369,19 @@ func scanIndexRefreshNotes(root string) ([]domain.Note, []string, error) {
 	notes := make([]domain.Note, 0, len(paths))
 	failedPaths := make([]string, 0)
 	var firstErr error
-	for item := range results {
-		if item.err != nil {
+	for res := range results {
+		if res.err != nil {
 			if firstErr == nil {
-				firstErr = item.err
+				firstErr = res.err
 			}
 			continue
 		}
-		if item.failedPath != "" {
-			failedPaths = append(failedPaths, item.failedPath)
+		if res.item.failedPath != "" {
+			failedPaths = append(failedPaths, res.item.failedPath)
 			continue
 		}
-		if item.note.Path != "" {
-			notes = append(notes, item.note)
+		if res.item.note.Path != "" {
+			notes = append(notes, res.item.note)
 		}
 	}
 	if firstErr != nil {
@@ -3274,33 +3392,33 @@ func scanIndexRefreshNotes(root string) ([]domain.Note, []string, error) {
 	return notes, failedPaths, nil
 }
 
-func scanIndexRefreshNote(root, path string) indexRefreshScanItem {
+func scanIndexRefreshNote(root, path string) (indexRefreshScanItem, error) {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
-		return indexRefreshScanItem{err: err}
+		return indexRefreshScanItem{}, err
 	}
 	rel = filepath.ToSlash(rel)
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return indexRefreshScanItem{path: rel, failedPath: rel}
+		return indexRefreshScanItem{path: rel, failedPath: rel}, nil
 	}
 	meta, _, _ := markdownnote.ParseFrontmatter(content)
 	if !isPinaxNoteFrontmatter(meta) {
-		return indexRefreshScanItem{path: rel}
+		return indexRefreshScanItem{path: rel}, nil
 	}
 	note := parseNote(rel, string(content))
 	if isSystemIndexNote(note) || isSystemJournalNote(note) {
-		return indexRefreshScanItem{path: rel}
+		return indexRefreshScanItem{path: rel}, nil
 	}
 	signals, trustErr := domain.ParseTrustSignals(content)
 	if trustErr != nil {
-		return indexRefreshScanItem{path: rel, err: &domain.CommandError{Code: "trust_field_invalid", Message: fmt.Sprintf("%s in %s", trustErr.Error(), rel), Hint: "Fix the timestamp to ISO8601 with UTC offset, or remove the trust field"}}
+		return indexRefreshScanItem{path: rel}, &domain.CommandError{Code: "trust_field_invalid", Message: fmt.Sprintf("%s in %s", trustErr.Error(), rel), Hint: "Fix the timestamp to ISO8601 with UTC offset, or remove the trust field"}
 	}
 	note.Trust = &signals
 	if strings.TrimSpace(note.Path) == "" || strings.TrimSpace(note.ID) == "" {
-		return indexRefreshScanItem{path: rel, failedPath: rel}
+		return indexRefreshScanItem{path: rel, failedPath: rel}, nil
 	}
-	return indexRefreshScanItem{path: rel, note: note}
+	return indexRefreshScanItem{path: rel, note: note}, nil
 }
 
 func indexRefreshWorkerCount(total int) int {
@@ -4114,9 +4232,13 @@ func removeTags(existing, remove []string) []string {
 	return out
 }
 
-var templateVariablePattern = regexp.MustCompile(`\{\{\s*([A-Za-z_][A-Za-z0-9_:-]*)\s*\}\}`)
+var templateVariablePattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`\{\{\s*([A-Za-z_][A-Za-z0-9_:-]*)\s*\}\}`)
+})
 
-var templateVariableNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_:-]*$`)
+var templateVariableNamePattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_:-]*$`)
+})
 
 func cleanTemplateName(name string) (string, error) {
 	name = strings.TrimSpace(name)
@@ -4254,8 +4376,9 @@ func templateHasDesignFrontmatter(body string) bool {
 }
 
 func validateTemplateVars(vars map[string]string) error {
+	nameRe := templateVariableNamePattern()
 	for key := range vars {
-		if !templateVariableNamePattern.MatchString(key) {
+		if !nameRe.MatchString(key) {
 			return &domain.CommandError{Code: "template_variable_invalid", Message: "template variable key is invalid", Hint: "Use --var key=value; key may only contain letters, numbers, _, :, or -, and cannot start with a number"}
 		}
 	}
@@ -4264,7 +4387,7 @@ func validateTemplateVars(vars map[string]string) error {
 
 func templateVariables(body string) []string {
 	seen := map[string]bool{}
-	for _, match := range templateVariablePattern.FindAllStringSubmatch(body, -1) {
+	for _, match := range templateVariablePattern().FindAllStringSubmatch(body, -1) {
 		if len(match) > 1 {
 			seen[match[1]] = true
 		}
@@ -4303,8 +4426,9 @@ func validateTemplateContent(body string, req TemplateRequest) []domain.Issue {
 		issues = append(issues, domain.Issue{Code: "template_variable_invalid", Message: err.Error()})
 	}
 	if doc.Engine != templateengine.EngineGoTemplate {
+		nameRe := templateVariableNamePattern()
 		for _, key := range templateVariables(body) {
-			if !templateVariableNamePattern.MatchString(key) {
+			if !nameRe.MatchString(key) {
 				issues = append(issues, domain.Issue{Code: "template_variable_invalid", Message: "template variable key is invalid: " + key})
 			}
 		}
@@ -4695,10 +4819,22 @@ func errorProjection(command string, err error) domain.Projection {
 	return domain.NewErrorProjection(command, &domain.CommandError{Code: "internal_error", Message: err.Error()})
 }
 
-var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:-]+$`)
+func isShellSafe(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isWord := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isWord && c != '_' && c != '.' && c != '/' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
 
 func shellQuote(value string) string {
-	if shellSafe.MatchString(value) {
+	if isShellSafe(value) {
 		return value
 	}
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"

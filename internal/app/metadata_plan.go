@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -58,25 +57,13 @@ func metadataPlanID(root string, ops []domain.PlanOperation, created time.Time) 
 }
 
 func saveMetadataPlan(root string, plan *domain.MetadataPlan) error {
-	dir, err := safeJoin(root, ".pinax/metadata-plans")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
 	rel := filepath.ToSlash(filepath.Join(".pinax", "metadata-plans", plan.PlanID+".json"))
 	path, err := safeJoin(root, rel)
 	if err != nil {
 		return err
 	}
 	plan.SavedPath = rel
-	payload, err := json.MarshalIndent(plan, "", "  ")
-	if err != nil {
-		return err
-	}
-	payload = append(payload, '\n')
-	return os.WriteFile(path, payload, 0o644)
+	return writeJSONAsset(path, plan)
 }
 
 func loadMetadataPlan(root, planRef string) (domain.MetadataPlan, error) {
@@ -92,12 +79,11 @@ func loadMetadataPlan(root, planRef string) (domain.MetadataPlan, error) {
 	if err != nil {
 		return domain.MetadataPlan{}, err
 	}
-	payload, err := os.ReadFile(path)
+	plan, err := readJSONFile[domain.MetadataPlan](
+		path,
+		&domain.CommandError{Code: "metadata_plan_not_found", Message: "metadata plan could not be loaded", Hint: "Run pinax metadata plan --vault <vault> --save to generate a fresh plan"},
+	)
 	if err != nil {
-		return domain.MetadataPlan{}, &domain.CommandError{Code: "metadata_plan_not_found", Message: "metadata plan could not be loaded", Hint: "Run pinax metadata plan --vault <vault> --save to generate a fresh plan"}
-	}
-	var plan domain.MetadataPlan
-	if err := json.Unmarshal(payload, &plan); err != nil {
 		return domain.MetadataPlan{}, err
 	}
 	if plan.SchemaVersion != pipelineMetadataPlanSchemaVersion {
@@ -174,7 +160,7 @@ func (s *Service) applyMetadataPlanOperation(ctx context.Context, root string, o
 		note.ID = objectID
 	}
 	updated := ensureFrontmatter(note, string(content))
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+	if err := writeMetadataFile(path, []byte(updated)); err != nil {
 		return false, err
 	}
 	parsed := parseNote(op.Path, updated)
@@ -182,4 +168,15 @@ func (s *Service) applyMetadataPlanOperation(ctx context.Context, root string, o
 		return false, err
 	}
 	return true, nil
+}
+
+// Preserve permissions when replacing an existing plan or a user-owned note.
+func writeMetadataFile(path string, payload []byte) error {
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return atomicWriteFile(path, payload, mode)
 }

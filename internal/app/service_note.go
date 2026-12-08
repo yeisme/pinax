@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/yeisme/pinax/internal/domain"
 	"github.com/yeisme/pinax/internal/fsutil"
+	"github.com/yeisme/pinax/internal/identity"
 	noteindex "github.com/yeisme/pinax/internal/index"
 )
 
@@ -261,9 +263,6 @@ func (s *Service) ImportMarkdown(_ context.Context, req ImportMarkdownRequest) (
 		return domain.NewErrorProjection("import.markdown", tagErr), tagErr
 	}
 	req.Tags = safeTags
-	if err := ensureVaultAssets(root); err != nil {
-		return errorProjection("import.markdown", err), err
-	}
 	source, err := cleanVaultPath(req.Source)
 	if err != nil {
 		return errorProjection("import.markdown", err), err
@@ -285,6 +284,9 @@ func (s *Service) ImportMarkdown(_ context.Context, req ImportMarkdownRequest) (
 	if !req.Yes {
 		err := &domain.CommandError{Code: "approval_required", Message: "import markdown requires --yes", Hint: "Preview the plan with --dry-run first, then add --yes after confirming"}
 		return domain.NewErrorProjection("import.markdown", err), err
+	}
+	if err := ensureVaultAssets(root); err != nil {
+		return errorProjection("import.markdown", err), err
 	}
 	written := 0
 	for _, plan := range plans {
@@ -311,11 +313,27 @@ func (s *Service) ImportMarkdown(_ context.Context, req ImportMarkdownRequest) (
 				folder = ""
 			}
 		}
-		output := buildNoteContentWithStatus(note.Title, plan.TargetPath, strings.TrimSpace(req.Group), folder, strings.TrimSpace(req.Kind), cleanTags(req.Tags), strings.TrimSpace(req.Status), now, body)
 		target, err := safeJoin(root, plan.TargetPath)
 		if err != nil {
 			return errorProjection("import.markdown", err), err
 		}
+		// Overwriting updates the destination object. A source ID belongs to
+		// its original vault and cannot identify a newly imported note here.
+		var objectID string
+		if plan.Status == "overwrite" {
+			existing, err := os.ReadFile(target)
+			if err != nil {
+				return errorProjection("import.markdown", err), err
+			}
+			objectID = parseNote(plan.TargetPath, string(existing)).ID
+		}
+		if objectID == "" {
+			objectID, err = s.allocateObjectID(identity.KindNote, root, "import:"+plan.TargetPath+":"+rand.Text())
+			if err != nil {
+				return errorProjection("import.markdown", err), err
+			}
+		}
+		output := buildNoteContentWithObjectID(objectID, note.Title, strings.TrimSpace(req.Group), folder, strings.TrimSpace(req.Kind), cleanTags(req.Tags), strings.TrimSpace(req.Status), now, body)
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return errorProjection("import.markdown", err), err
 		}
@@ -593,35 +611,59 @@ func (s *Service) DeleteNote(ctx context.Context, req NoteDeleteRequest) (domain
 			return errorProjection("note.delete", recordErr), recordErr
 		}
 		applyRecordEventFacts(&projection, recordEvent)
-		return finalizeNoteDeleteIndex(root, projection), nil
+		return finalizeNoteMutationIndex(root, projection), nil
 	}
 	trashRel, err := uniqueTrashRel(root, note.Path, time.Now().UTC())
 	if err != nil {
 		return errorProjection("note.delete", err), err
 	}
-	trashPath, err := safeJoin(root, trashRel)
-	if err != nil {
-		return errorProjection("note.delete", err), err
-	}
-	if err := os.MkdirAll(filepath.Dir(trashPath), 0o755); err != nil {
-		return errorProjection("note.delete", err), err
-	}
-	if err := os.Rename(path, trashPath); err != nil {
-		return errorProjection("note.delete", err), err
-	}
-	appendEventWarned(root, "note.delete", "success", map[string]string{"path": note.Path, "trash_path": trashRel})
 	projection.Summary = "Note moved to trash."
-	projection.Facts["trash_path"] = trashRel
 	projection.Data = map[string]any{"note": note, "trash_path": trashRel}
-	recordEvent, recordErr := appendNoteRecordEvent(ctx, root, domain.RecordEventNoteTrashed, "note.trash:"+note.ID+":"+note.Path+":"+trashRel, note, note.Path, func(event *domain.RecordEvent) { event.TrashPath = trashRel })
-	if recordErr != nil {
-		return errorProjection("note.delete", recordErr), recordErr
-	}
-	applyRecordEventFacts(&projection, recordEvent)
-	return finalizeNoteDeleteIndex(root, projection), nil
+	return moveNoteToTrash(ctx, root, note, path, trashRel, projection)
 }
 
-func finalizeNoteDeleteIndex(root string, projection domain.Projection) domain.Projection {
+// Keep the original file (including its status) so restore is lossless.
+func moveNoteToTrash(ctx context.Context, root string, note domain.Note, path, trashRel string, projection domain.Projection) (domain.Projection, error) {
+	command := projection.Command
+	if _, err := loadTrashTombstones(root); err != nil {
+		return errorProjection(command, err), err
+	}
+	trashPath, err := safeJoin(root, trashRel)
+	if err != nil {
+		return errorProjection(command, err), err
+	}
+	if err := os.MkdirAll(filepath.Dir(trashPath), 0o755); err != nil {
+		return errorProjection(command, err), err
+	}
+	// Two source paths can map to the same daily trash path. Claim the slot
+	// before rename so a concurrent discard cannot replace someone else's backup.
+	slot, err := os.OpenFile(trashPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return errorProjection(command, err), err
+	}
+	if err := slot.Close(); err != nil {
+		_ = os.Remove(trashPath)
+		return errorProjection(command, err), err
+	}
+	if err := os.Rename(path, trashPath); err != nil {
+		_ = os.Remove(trashPath)
+		return errorProjection(command, err), err
+	}
+	event, err := recordLifecycleChange(ctx, root, command, domain.RecordEventNoteTrashed, note, note.Path, trashRel, func() error {
+		return os.Rename(trashPath, path)
+	})
+	if err != nil {
+		return errorProjection(command, err), err
+	}
+	appendEventWarned(root, command, "success", map[string]string{"path": note.Path, "trash_path": trashRel})
+	projection.Facts["trash_path"] = trashRel
+	projection.Evidence = []string{trashRel, tombstonesRel}
+	projection.Actions = []domain.Action{{Name: "restore", Command: fmt.Sprintf("pinax trash restore %s --vault %s --json", shellQuote(note.ID), shellQuote(root))}}
+	applyRecordEventFacts(&projection, event)
+	return finalizeNoteMutationIndex(root, projection), nil
+}
+
+func finalizeNoteMutationIndex(root string, projection domain.Projection) domain.Projection {
 	if err := refreshIndex(root); err != nil {
 		projection.Status = "partial"
 		projection.Facts["index_status"] = "stale"

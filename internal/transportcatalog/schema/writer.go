@@ -88,7 +88,7 @@ func writerDigestValue() map[string]any {
 func writerDefinitions() []Definition {
 	return []Definition{
 		define(WriterChangeV1Alpha1, writerChangeValue()),
-		define(WriterProposalPreviewV1Alpha1, closedObject(map[string]any{
+		withEditorForm(define(WriterProposalPreviewV1Alpha1, closedObject(map[string]any{
 			"schema_version": constString(WriterProposalPreviewV1Alpha1),
 			"change":         refValue(WriterChangeV1Alpha1),
 			"preview_digest": writerDigestValue(),
@@ -96,7 +96,7 @@ func writerDefinitions() []Definition {
 			"before":         map[string]any{"type": "string", "maxLength": WriterMaxBodyBytes},
 			"after":          map[string]any{"type": "string", "maxLength": WriterMaxBodyBytes},
 			"state":          stringValue(),
-		}, "schema_version", "change", "preview_digest", "path", "before", "after", "state")),
+		}, "schema_version", "change", "preview_digest", "path", "before", "after", "state")), WriterEditorEditProposalV1Alpha1),
 		define(WriterApplyReceiptV1Alpha1, closedObject(map[string]any{
 			"schema_version":     constString(WriterApplyReceiptV1Alpha1),
 			"operation_id":       map[string]any{"type": "string", "minLength": 1, "maxLength": WriterOperationIDMaxLength},
@@ -180,14 +180,14 @@ func writerDefinitions() []Definition {
 			"slug":  map[string]any{"type": "string", "maxLength": WriterSlugMaxLength},
 			"dir":   map[string]any{"type": "string", "maxLength": WriterRefMaxLength},
 		}, "title"),
-		request(WriterProposeRequestV1Alpha1, map[string]any{
+		withEditorForm(request(WriterProposeRequestV1Alpha1, map[string]any{
 			"change": refValue(WriterChangeV1Alpha1),
-		}, "change"),
-		request(WriterApplyRequestV1Alpha1, map[string]any{
+		}, "change"), WriterEditorEditProposeRequestV1Alpha1),
+		withEditorForm(request(WriterApplyRequestV1Alpha1, map[string]any{
 			"change":         refValue(WriterChangeV1Alpha1),
 			"preview_digest": writerDigestValue(),
 			"authorization":  enumValue("explicit_instruction", "reviewed_proposal"),
-		}, "change", "preview_digest", "authorization"),
+		}, "change", "preview_digest", "authorization"), WriterEditorEditApplyRequestV1Alpha1),
 		request(WriterOrganizePlanRequestV1Alpha1, map[string]any{
 			"note_refs": map[string]any{"type": "array", "minItems": 1, "maxItems": WriterPlanNoteRefsMaxItems, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": WriterPlanNoteRefMaxLength}, "description": "Scoped plan when present; whole-vault plan when omitted."},
 		}),

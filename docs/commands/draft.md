@@ -8,10 +8,10 @@
 | --- | --- | --- |
 | `pinax draft create <title>` | Create a draft note (status=draft). | Writes a Markdown note. |
 | `pinax draft list` | List draft notes. | Does not write. |
-| `pinax draft describe <note>` | View draft note content. | Does not write. |
+| `pinax draft describe <note>` | Read the bounded draft card. Use local `--display body` for the full body. | Does not write. |
 | `pinax draft promote <note>` | Promote a draft to active (default) or a specified status. | Writes note metadata; optionally moves the path. |
 | `pinax draft archive <note> --yes` | Archive a draft (sets status=archived). | Writes note metadata. |
-| `pinax draft discard <note> --yes` | Discard a draft (sets status=discarded; does not delete the file). | Writes note metadata. |
+| `pinax draft discard <note> --yes` | Move a draft to the recoverable trash. | Moves the Markdown file and records a tombstone. |
 | `pinax draft index preview` | Preview the draft box index page (using the index.drafts template). | Does not write. |
 | `pinax draft index create` | Create the draft box index page (kind: index, status: system). | Writes a system index page. |
 | `pinax draft index refresh` | Refresh the managed block of the draft box index page. | Writes a system index page. |
@@ -25,7 +25,7 @@ pinax draft create "Article Ideas" --body "Initial thoughts" --tags writing --va
 # List all drafts
 pinax draft list --vault ./my-notes
 
-# View draft content
+# View the draft card
 pinax draft describe "Article Ideas" --vault ./my-notes
 
 # Promote to active, specifying folder and kind
@@ -52,7 +52,7 @@ Draft notes can be promoted to the following statuses:
 - `archived`: via `draft archive --yes`
 - `discarded`: via `draft discard --yes`
 
-Returning from draft to inbox is not supported. Restoring archived and discarded notes is not supported in the initial version.
+Use `pinax trash restore <note_id>` to restore a discarded draft at its original path with its original status.
 
 ## dry-run and Confirmation
 

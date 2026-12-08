@@ -76,6 +76,8 @@ func addInboxCommands(root *cobra.Command, ctx commandBuildContext) {
 				return renderCommandError(cmd, ctx.outputMode(), "inbox.triage", "argument_required", "inbox triage requires a note reference", "pinax inbox triage <note> --group <group> --vault <vault>")
 			}
 			projection, err := ctx.svc.InboxTriage(cmd.Context(), app.InboxTriageRequest{
+				Yes:       *ctx.yes,
+				DryRun:    *ctx.noteDryRun,
 				VaultPath: *ctx.vaultPath,
 				NoteRef:   args[0],
 				Group:     *ctx.noteGroup,
@@ -89,6 +91,8 @@ func addInboxCommands(root *cobra.Command, ctx commandBuildContext) {
 	inboxTriageCmd.Flags().StringVar(ctx.noteGroup, "group", "", "Target group or project slug")
 	inboxTriageCmd.Flags().StringVar(ctx.noteFolder, "folder", "", "Target relative folder")
 	inboxTriageCmd.Flags().StringVar(ctx.noteKind, "kind", "", "Target kind")
+	inboxTriageCmd.Flags().BoolVar(ctx.yes, "yes", false, "Confirm moving a discarded item to trash")
+	inboxTriageCmd.Flags().BoolVar(ctx.noteDryRun, "dry-run", false, "Preview triage without modifying files")
 	inboxTriageCmd.Flags().StringVar(ctx.noteStatus, "status", "", "Target status")
 	_ = inboxTriageCmd.RegisterFlagCompletionFunc("group", projectSlugCompletion(func() string { return *ctx.vaultPath }))
 	_ = inboxTriageCmd.RegisterFlagCompletionFunc("folder", folderPathCompletion(func() string { return *ctx.vaultPath }))
@@ -277,38 +281,4 @@ func addDimensionRootCommands(root *cobra.Command, ctx commandBuildContext) {
 		}})
 		root.AddCommand(dimCmd)
 	}
-}
-
-func init() {
-	registerRemoteCommand(remoteCommandSpec{CommandPath: "inbox list", Method: "Pinax.Inbox.List"})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "inbox show",
-		Method:      "Pinax.Inbox.Show",
-		ArgParams:   []string{"ref"},
-		Flags:       []remoteParamSpec{s("display", "display")},
-	})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "inbox capture",
-		Method:      "Pinax.Inbox.Capture",
-		ArgParams:   []string{"title"},
-		Flags: []remoteParamSpec{
-			s("body", "body"), csv("tags", "tags"), s("slug", "slug"), b("dry_run", "dry-run"), b("yes", "yes"),
-			s("operation_id", "operation-id"), s("idempotency_key", "idempotency-key"),
-		},
-	})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "inbox promote",
-		Method:      "Pinax.Inbox.Promote",
-		ArgParams:   []string{"ref"},
-		Flags: []remoteParamSpec{
-			s("to", "to"), s("group", "group"), s("folder", "folder"), s("kind", "kind"),
-			b("dry_run", "dry-run"), b("yes", "yes"),
-		},
-	})
-	registerRemoteCommand(remoteCommandSpec{
-		CommandPath: "inbox discard",
-		Method:      "Pinax.Inbox.Discard",
-		ArgParams:   []string{"ref"},
-		Flags:       []remoteParamSpec{b("dry_run", "dry-run"), b("yes", "yes")},
-	})
 }

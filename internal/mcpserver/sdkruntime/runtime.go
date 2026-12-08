@@ -18,6 +18,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/yeisme/agentkit/embeddeddocs"
+	"github.com/yeisme/pinax"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/mcpserver"
 )
@@ -140,6 +142,9 @@ func New(service *app.Service, vault string, options mcpserver.ServerOptions) *m
 	}
 	for _, template := range templates {
 		server.AddResourceTemplate(sdkResourceTemplate(template), resourceHandler)
+	}
+	if docsStore := pinax.DocsStore(); docsStore != nil {
+		_, _ = embeddeddocs.RegisterMCP(server, docsStore)
 	}
 	return server
 }
