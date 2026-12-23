@@ -39,7 +39,7 @@ exec sh -c 'pinax database view render obsidian-active --vault vault --json > vi
 validate-json-envelope view-render.json
 exec grep -q 'Alpha Note' view-render.json
 
-exec sh -c 'pinax note show Dashboard --view rendered --vault vault --json > dashboard-rendered.json'
+exec sh -c 'pinax note show Dashboard --view rendered --display body --vault vault --json > dashboard-rendered.json'
 validate-json-envelope dashboard-rendered.json
 exec grep -q '| Alpha Note | active |' dashboard-rendered.json
 exec grep -q 'stale' vault/notes/dashboard.md

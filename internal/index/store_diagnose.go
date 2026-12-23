@@ -1,14 +1,18 @@
 package index
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/yeisme/pinax/internal/domain"
 	"github.com/yeisme/pinax/internal/index/model"
-	"github.com/yeisme/pinax/internal/index/query"
+	"github.com/yeisme/pinax/internal/sqlitedsn"
 	"gorm.io/gorm"
 )
 
@@ -19,6 +23,13 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 			status := Status{Status: "missing", Path: indexRelPath()}
 			return doctorReport(status, []Issue{indexIssue("index_missing", "warning", status.Path, "本地索引缺失", []string{"index_status=missing"})}), nil
 		}
+		status := Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}
+		return doctorReport(status, []Issue{indexIssue("index_unreadable", "error", status.Path, "本地索引不可读", status.Evidence)}), nil
+	}
+	// 先校验主文件头：WAL 模式下所有页（含头页）可能都滞留在未 checkpoint 的
+	// -wal 里，主文件被覆盖为垃圾时 SQLite 仍能从热 WAL 读出"正常"数据。
+	// 头校验保证损坏的主文件无论 sidecar 状态如何都会被识别为不可读。
+	if err := verifySQLiteHeader(indexPath); err != nil {
 		status := Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}
 		return doctorReport(status, []Issue{indexIssue("index_unreadable", "error", status.Path, "本地索引不可读", status.Evidence)}), nil
 	}
@@ -59,9 +70,9 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 		status := Status{Status: "stale", Path: indexRelPath(), SchemaVersion: schema, Notes: len(notes), Evidence: []string{"property_schema_version=" + propertySchema}}
 		return doctorReport(status, []Issue{indexIssue("index_schema_mismatch", "warning", status.Path, "属性索引 schema 版本不匹配", status.Evidence)}), nil
 	}
-	q := query.Use(db)
-	records, err := q.NoteRecord.WithContext(context.Background()).Find()
-	if err != nil {
+	ctx := context.Background()
+	var records []*model.NoteRecord
+	if err := db.WithContext(ctx).Find(&records).Error; err != nil {
 		status := Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{err.Error()}}
 		return doctorReport(status, []Issue{indexIssue("index_unreadable", "error", status.Path, "本地索引不可读", status.Evidence)}), nil
 	}
@@ -92,8 +103,8 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 		if !notePaths[record.Path] {
 			issues = append(issues, indexIssue("index_stale", "warning", indexRelPath(), "索引包含 vault 中不存在 of note projection", []string{"extra_note=" + record.Path}))
 		}
-		textRows, countErr := q.NoteTextRecord.WithContext(context.Background()).Where(q.NoteTextRecord.NotePath.Eq(record.Path)).Count()
-		if countErr != nil {
+		var textRows int64
+		if countErr := db.WithContext(ctx).Model(&model.NoteTextRecord{}).Where("note_path = ?", record.Path).Count(&textRows).Error; countErr != nil {
 			status := Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{countErr.Error()}}
 			return doctorReport(status, []Issue{indexIssue("index_unreadable", "error", status.Path, "本地索引不可读", status.Evidence)}), nil
 		}
@@ -101,7 +112,7 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 			issues = append(issues, indexIssue("index_row_consistency", "warning", indexRelPath(), "索引 note/text projection 不一致", []string{"missing_note_text=" + record.Path}))
 		}
 	}
-	issues = append(issues, objectIdentityConsistencyIssues(q, records)...)
+	issues = append(issues, objectIdentityConsistencyIssues(db, records)...)
 	statusName := "fresh"
 	if len(issues) > 0 {
 		statusName = "partial"
@@ -113,11 +124,196 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 			}
 		}
 	}
-	status := Status{Status: statusName, Path: indexRelPath(), SchemaVersion: schema, Notes: len(records), Evidence: issueEvidence(issues)}
+	evidence := issueEvidence(issues)
+	// 主键漂移自愈是纯投影修复，不改变 status，只在 evidence 留最近一次修复痕迹。
+	if repair, ok := latestSchemaPrimaryKeyRepair(db); ok {
+		evidence = append(evidence, "schema_pk_repair="+strings.Join(repair.Tables, ",")+"@"+repair.At)
+	}
+	status := Status{Status: statusName, Path: indexRelPath(), SchemaVersion: schema, Notes: len(records), Evidence: evidence}
 	return doctorReport(status, issues), nil
 }
 
-func objectIdentityConsistencyIssues(q *query.Query, notes []*model.NoteRecord) []Issue {
+// InspectReadOnly reports the index status WITHOUT ever repairing it: the
+// database is inspected through a bounded private read-only snapshot. No migration, schema repair,
+// identity backfill or any other write runs. Reader surfaces use this path
+// so a read request can never persist changes to the owner's index. Status
+// semantics mirror Diagnose: an index whose schema needs migration or whose
+// projections drifted reports stale/partial instead of being fixed.
+func InspectReadOnly(root string, notes []domain.Note) (Status, error) {
+	db, cleanup, status := openIndexInspection(root)
+	if db == nil {
+		return status, nil
+	}
+	defer cleanup()
+	status, _ = inspectIndexSnapshot(context.Background(), db, notes)
+	return status, nil
+}
+
+// openIndexInspection keeps the owner database untouched even when a WAL
+// exists. Every caller closes the private snapshot and its connection pool.
+func openIndexInspection(root string) (*gorm.DB, func(), Status) {
+	indexPath := filepath.Join(root, ".pinax", "index.sqlite")
+	if _, err := os.Stat(indexPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, Status{Status: "missing", Path: indexRelPath()}
+		}
+		return nil, nil, unreadableIndexInspection(err)
+	}
+	if err := verifySQLiteHeader(indexPath); err != nil {
+		return nil, nil, unreadableIndexInspection(err)
+	}
+	db, cleanup, err := sqlitedsn.OpenReadSnapshot(indexPath)
+	if err != nil {
+		return nil, nil, unreadableIndexInspection(err)
+	}
+	return db, cleanup, Status{}
+}
+
+func unreadableIndexInspection(err error) Status {
+	return Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}
+}
+
+func inspectIndexSnapshot(ctx context.Context, db *gorm.DB, notes []domain.Note) (Status, []*model.NoteRecord) {
+	if schemaIssues := indexStorageSchemaIssues(db); len(schemaIssues) > 0 {
+		// A schema the write path would migrate is reported stale here:
+		// the reader never migrates, it only observes.
+		status := Status{Status: "stale", Path: indexRelPath(), Notes: len(notes), Evidence: issueEvidence(schemaIssues)}
+		if !schemaIssuesContainEvidence(schemaIssues, "missing_table=index_meta_records") {
+			status.SchemaVersion = metaValue(db, "schema_version")
+		}
+		return status, nil
+	}
+	schema := metaValue(db, "schema_version")
+	if schema == "" {
+		return Status{Status: "stale", Path: indexRelPath(), Evidence: []string{"schema_version=missing"}}, nil
+	}
+	if schema != SchemaVersion {
+		return Status{Status: "stale", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{"schema_version=" + schema}}, nil
+	}
+	propertySchema := metaValue(db, "property_schema_version")
+	if propertySchema != PropertySchemaVersion {
+		if propertySchema == "" {
+			propertySchema = "missing"
+		}
+		return Status{Status: "stale", Path: indexRelPath(), SchemaVersion: schema, Notes: len(notes), Evidence: []string{"property_schema_version=" + propertySchema}}, nil
+	}
+	var records []*model.NoteRecord
+	if err := db.WithContext(ctx).Find(&records).Error; err != nil {
+		return Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{err.Error()}}, nil
+	}
+	byPath := map[string]*model.NoteRecord{}
+	for _, record := range records {
+		byPath[record.Path] = record
+	}
+	notePaths := map[string]bool{}
+	issues := []Issue{}
+	for _, note := range notes {
+		if isSystemJournalNotePath(note.Path) || isSystemIndexNotePath(note.Path) {
+			continue
+		}
+		notePaths[note.Path] = true
+		record, ok := byPath[note.Path]
+		if !ok {
+			issues = append(issues, indexIssue("index_stale", "warning", indexRelPath(), "索引缺少 vault note projection", []string{"missing_note=" + note.Path}))
+			continue
+		}
+		if record.SourceHash != noteSourceHash(note) {
+			issues = append(issues, indexIssue("index_stale", "warning", indexRelPath(), "索引 note projection 已过期", []string{"changed_note=" + note.Path}))
+		}
+	}
+	for _, record := range records {
+		if isSystemJournalNotePath(record.Path) || isSystemIndexNotePath(record.Path) {
+			continue
+		}
+		if !notePaths[record.Path] {
+			issues = append(issues, indexIssue("index_stale", "warning", indexRelPath(), "索引包含 vault 中不存在 of note projection", []string{"extra_note=" + record.Path}))
+		}
+		var textRows int64
+		if countErr := db.WithContext(ctx).Model(&model.NoteTextRecord{}).Where("note_path = ?", record.Path).Count(&textRows).Error; countErr != nil {
+			return Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{countErr.Error()}}, nil
+		}
+		if textRows == 0 {
+			issues = append(issues, indexIssue("index_row_consistency", "warning", indexRelPath(), "索引 note/text projection 不一致", []string{"missing_note_text=" + record.Path}))
+		}
+	}
+	// Identity gaps are DETECTED (they surface as stale evidence) but never
+	// repaired here.
+	issues = append(issues, objectIdentityConsistencyIssues(db, records)...)
+	statusName := "fresh"
+	if len(issues) > 0 {
+		statusName = "partial"
+		for _, issue := range issues {
+			if issue.Code == "index_stale" || issue.Code == "index_schema_mismatch" || issue.Code == "index_identity_consistency" {
+				statusName = "stale"
+				break
+			}
+		}
+	}
+	return Status{Status: statusName, Path: indexRelPath(), SchemaVersion: schema, Notes: len(records), Evidence: issueEvidence(issues)}, records
+}
+
+// RemoveNoteTextForTest deletes one note-text projection row so tests can
+// build the real partial index shape (note record present, text projection
+// missing) that reader surfaces must report as index_state=partial. The
+// typed DAO is used (never raw SQL); the write pool is closed before
+// returning.
+func RemoveNoteTextForTest(root, notePath string) error {
+	db, err := open(root)
+	if err != nil {
+		return err
+	}
+	if err := db.WithContext(context.Background()).Where("note_path = ?", notePath).Delete(&model.NoteTextRecord{}).Error; err != nil {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+		return err
+	}
+	if err := sqlitedsn.Checkpoint(db); err != nil {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+		return err
+	}
+	if sqlDB, dbErr := db.DB(); dbErr == nil {
+		_ = sqlDB.Close()
+	}
+	for _, sidecar := range []string{"index.sqlite-wal", "index.sqlite-shm"} {
+		_ = os.Remove(filepath.Join(root, ".pinax", sidecar))
+	}
+	return nil
+}
+
+// sqliteHeaderMagic 是 SQLite 数据库文件头的前 16 字节。
+var sqliteHeaderMagic = []byte("SQLite format 3\x00")
+
+// verifySQLiteHeader 校验索引主文件是否是 SQLite 数据库文件。
+//
+// 统一 WAL DSN（pinax-local-async-substrate-v1）下，未 checkpoint 的 -wal
+// 可能包含全部数据页（含头页）：主文件被截断或覆盖为垃圾时，SQLite 仍会
+// 经热 WAL 读出"正常"数据，损坏被掩盖。进程退出路径（sqlitedsn.CloseAll）
+// 保证正常命令间不残留 sidecar，这里再对主文件做独立头校验，使损坏检测
+// 不依赖 sidecar 状态（覆盖残留 sidecar 的崩溃/被杀场景）。
+func verifySQLiteHeader(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	header := make([]byte, len(sqliteHeaderMagic))
+	read, err := io.ReadFull(file, header)
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("index file is not a SQLite database (short header: %d bytes)", read)
+		}
+		return err
+	}
+	if !bytes.Equal(header, sqliteHeaderMagic) {
+		return errors.New("index file is not a SQLite database (invalid header)")
+	}
+	return nil
+}
+
+func objectIdentityConsistencyIssues(db *gorm.DB, notes []*model.NoteRecord) []Issue {
 	byPath := map[string]string{}
 	for _, note := range notes {
 		byPath[note.Path] = note.ObjectID
@@ -126,8 +322,8 @@ func objectIdentityConsistencyIssues(q *query.Query, notes []*model.NoteRecord) 
 		}
 	}
 	ctx := context.Background()
-	tags, err := q.TagRecord.WithContext(ctx).Find()
-	if err != nil {
+	var tags []model.TagRecord
+	if err := db.WithContext(ctx).Find(&tags).Error; err != nil {
 		return []Issue{indexIssue("index_identity_consistency", "error", indexRelPath(), "索引 identity consistency 不可读", []string{"identity_consistency=failed"})}
 	}
 	for _, row := range tags {
@@ -135,8 +331,8 @@ func objectIdentityConsistencyIssues(q *query.Query, notes []*model.NoteRecord) 
 			return []Issue{indexIssue("index_identity_consistency", "error", indexRelPath(), "Tag projection object identity 不一致", []string{"identity_consistency=failed", "note_path=" + row.NotePath})}
 		}
 	}
-	properties, err := q.PropertyValueRecord.WithContext(ctx).Find()
-	if err != nil {
+	var properties []model.PropertyValueRecord
+	if err := db.WithContext(ctx).Find(&properties).Error; err != nil {
 		return []Issue{indexIssue("index_identity_consistency", "error", indexRelPath(), "索引 identity consistency 不可读", []string{"identity_consistency=failed"})}
 	}
 	for _, row := range properties {

@@ -11,83 +11,85 @@ import (
 
 	pinaxassets "github.com/yeisme/pinax/internal/assets"
 	"github.com/yeisme/pinax/internal/domain"
-	"github.com/yeisme/pinax/internal/index/query"
+	"github.com/yeisme/pinax/internal/notelinks"
 	"gorm.io/gorm"
 )
 
 func replaceNoteProjection(tx *gorm.DB, root string, note domain.Note) error {
+	return replaceNoteProjectionWithResolver(tx, root, note, nil)
+}
+
+func replaceNoteProjectionWithResolver(tx *gorm.DB, root string, note domain.Note, cachedResolver *notelinks.ResolverSnapshot) error {
 	ctx := context.Background()
-	q := query.Use(tx)
-	if err := deleteNotePathProjection(q, ctx, note.Path); err != nil {
+	if err := deleteNotePathProjection(tx, ctx, note.Path); err != nil {
 		return err
 	}
-	if _, err := q.AssetLinkRecord.WithContext(ctx).Where(q.AssetLinkRecord.SourcePath.Eq(note.Path)).Delete(); err != nil {
+	if err := tx.WithContext(ctx).Where("source_path = ?", note.Path).Delete(&AssetLinkRecord{}).Error; err != nil {
 		return err
 	}
-	if err := q.NoteTextRecord.WithContext(ctx).Create(&NoteTextRecord{ObjectID: note.ID, NotePath: note.Path, TitleText: note.Title, BodyText: note.Body, Excerpt: excerpt(note.Body), WordCount: len(tokens(note.Body))}); err != nil {
+	if err := tx.WithContext(ctx).Create(&NoteTextRecord{ObjectID: note.ID, NotePath: note.Path, TitleText: note.Title, BodyText: note.Body, Excerpt: excerpt(note.Body), WordCount: len(tokens(note.Body))}).Error; err != nil {
 		return err
 	}
-	for _, tag := range uniqueTags(note) {
-		if err := q.TagRecord.WithContext(ctx).Create(&TagRecord{ObjectID: note.ID, NotePath: note.Path, Tag: tag}); err != nil {
+	if utags := uniqueTags(note); len(utags) > 0 {
+		tagRows := make([]TagRecord, len(utags))
+		for i, tag := range utags {
+			tagRows[i] = TagRecord{ObjectID: note.ID, NotePath: note.Path, Tag: tag}
+		}
+		if err := tx.WithContext(ctx).CreateInBatches(tagRows, defaultIndexBatchSize).Error; err != nil {
 			return err
 		}
 	}
-	for _, token := range noteTokens(note) {
-		if err := q.SearchTokenRecord.WithContext(ctx).Create(&SearchTokenRecord{ObjectID: note.ID, NotePath: note.Path, Token: token.Token, Field: token.Field, Count: token.Count, Weight: token.Weight}); err != nil {
+	if ntokens := noteTokens(note); len(ntokens) > 0 {
+		tokRows := make([]SearchTokenRecord, len(ntokens))
+		for i, token := range ntokens {
+			tokRows[i] = SearchTokenRecord{ObjectID: note.ID, NotePath: note.Path, Token: token.Token, Field: token.Field, Count: token.Count, Weight: token.Weight}
+		}
+		if err := tx.WithContext(ctx).CreateInBatches(tokRows, defaultIndexBatchSize).Error; err != nil {
 			return err
 		}
 	}
-	linkRecords, err := q.NoteRecord.WithContext(ctx).Find()
-	if err != nil {
-		return err
-	}
-	records := make([]NoteRecord, 0, len(linkRecords))
-	for _, record := range linkRecords {
-		records = append(records, *record)
-	}
-	for _, link := range noteLinks(note, resolverSnapshotFromRecords(records)) {
-		if err := q.LinkRecord.WithContext(ctx).Create(&link); err != nil {
+	if rawLinks := notelinks.ParseNoteLinks(note.Body); len(rawLinks) > 0 {
+		var resolver notelinks.ResolverSnapshot
+		if cachedResolver != nil {
+			resolver = *cachedResolver
+		} else {
+			var records []NoteRecord
+			if err := tx.WithContext(ctx).Find(&records).Error; err != nil {
+				return err
+			}
+			resolver = resolverSnapshotFromRecords(records)
+		}
+		linkRows := make([]LinkRecord, 0, len(rawLinks))
+		for _, raw := range rawLinks {
+			linkRows = append(linkRows, linkRecordFromDomainLink(note, notelinks.ResolveLinkTarget(note, raw, resolver).Link))
+		}
+		if err := tx.WithContext(ctx).CreateInBatches(linkRows, defaultIndexBatchSize).Error; err != nil {
 			return err
 		}
 	}
-	for _, attachment := range noteAttachments(root, note) {
-		if err := q.AttachmentRecord.WithContext(ctx).Create(&attachment); err != nil {
+	atts, alinks := noteAttachmentsAndAssetLinks(root, note, nil)
+	if len(atts) > 0 {
+		if err := tx.WithContext(ctx).CreateInBatches(atts, defaultIndexBatchSize).Error; err != nil {
 			return err
 		}
 	}
-	for _, assetLink := range noteAssetLinks(root, note) {
-		if err := q.AssetLinkRecord.WithContext(ctx).Create(&assetLink); err != nil {
+	if len(alinks) > 0 {
+		if err := tx.WithContext(ctx).CreateInBatches(alinks, defaultIndexBatchSize).Error; err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func deleteNotePathProjection(q *query.Query, ctx context.Context, notePath string) error {
-	clearers := []func() error{
-		func() error {
-			_, err := q.NoteTextRecord.WithContext(ctx).Where(q.NoteTextRecord.NotePath.Eq(notePath)).Delete()
-			return err
-		},
-		func() error {
-			_, err := q.TagRecord.WithContext(ctx).Where(q.TagRecord.NotePath.Eq(notePath)).Delete()
-			return err
-		},
-		func() error {
-			_, err := q.LinkRecord.WithContext(ctx).Where(q.LinkRecord.NotePath.Eq(notePath)).Delete()
-			return err
-		},
-		func() error {
-			_, err := q.SearchTokenRecord.WithContext(ctx).Where(q.SearchTokenRecord.NotePath.Eq(notePath)).Delete()
-			return err
-		},
-		func() error {
-			_, err := q.AttachmentRecord.WithContext(ctx).Where(q.AttachmentRecord.NotePath.Eq(notePath)).Delete()
-			return err
-		},
-	}
-	for _, clear := range clearers {
-		if err := clear(); err != nil {
+func deleteNotePathProjection(tx *gorm.DB, ctx context.Context, notePath string) error {
+	for _, m := range []any{
+		&NoteTextRecord{},
+		&TagRecord{},
+		&LinkRecord{},
+		&SearchTokenRecord{},
+		&AttachmentRecord{},
+	} {
+		if err := tx.WithContext(ctx).Where("note_path = ?", notePath).Delete(m).Error; err != nil {
 			return err
 		}
 	}
@@ -96,20 +98,16 @@ func deleteNotePathProjection(q *query.Query, ctx context.Context, notePath stri
 
 func deleteNoteProjection(tx *gorm.DB, path string, includeRecord bool) error {
 	ctx := context.Background()
-	q := query.Use(tx)
 	path = filepath.ToSlash(filepath.Clean(path))
 	if includeRecord {
-		if _, err := q.NoteRecord.WithContext(ctx).Where(q.NoteRecord.Path.Eq(path)).Delete(); err != nil {
+		if err := tx.WithContext(ctx).Where("path = ?", path).Delete(&NoteRecord{}).Error; err != nil {
 			return err
 		}
 	}
-	if err := deleteNotePathProjection(q, ctx, path); err != nil {
+	if err := deleteNotePathProjection(tx, ctx, path); err != nil {
 		return err
 	}
-	if _, err := q.AssetLinkRecord.WithContext(ctx).Where(q.AssetLinkRecord.SourcePath.Eq(path)).Delete(); err != nil {
-		return err
-	}
-	return nil
+	return tx.WithContext(ctx).Where("source_path = ?", path).Delete(&AssetLinkRecord{}).Error
 }
 
 func uniqueTags(note domain.Note) []string {
@@ -132,27 +130,31 @@ func uniqueTags(note domain.Note) []string {
 	return tags
 }
 
-func noteAttachments(root string, note domain.Note) []AttachmentRecord {
+func noteAttachmentsAndAssetLinks(root string, note domain.Note, statCache map[string]bool) ([]AttachmentRecord, []AssetLinkRecord) {
 	links := pinaxassets.ExtractLinks(pinaxassets.LinkExtractionRequest{SourceNoteID: note.ID, SourcePath: note.Path, Body: note.Body})
-	attachments := make([]AttachmentRecord, 0, len(links))
-	for _, link := range links {
-		_, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(link.AssetPath)))
-		attachments = append(attachments, AttachmentRecord{ObjectID: note.ID, NotePath: note.Path, ReferenceText: link.RawReference, TargetPath: link.AssetPath, MediaType: mediaType(link.AssetPath), Exists: statErr == nil})
+	if len(links) == 0 {
+		return nil, nil
 	}
-	return attachments
-}
-
-func noteAssetLinks(root string, note domain.Note) []AssetLinkRecord {
-	links := pinaxassets.ExtractLinks(pinaxassets.LinkExtractionRequest{SourceNoteID: note.ID, SourcePath: note.Path, Body: note.Body})
+	attachments := make([]AttachmentRecord, 0, len(links))
 	records := make([]AssetLinkRecord, 0, len(links))
 	for _, link := range links {
+		exists, cached := statCache[link.AssetPath]
+		if !cached {
+			_, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(link.AssetPath)))
+			exists = statErr == nil
+			if statCache != nil {
+				statCache[link.AssetPath] = exists
+			}
+		}
+		mtype := mediaType(link.AssetPath)
+		attachments = append(attachments, AttachmentRecord{ObjectID: note.ID, NotePath: note.Path, ReferenceText: link.RawReference, TargetPath: link.AssetPath, MediaType: mtype, Exists: exists})
 		status := "resolved"
-		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(link.AssetPath))); err != nil {
+		if !exists {
 			status = "missing"
 		}
-		records = append(records, AssetLinkRecord{SourceObjectID: link.SourceNoteID, AssetPath: link.AssetPath, SourceNoteID: link.SourceNoteID, SourcePath: link.SourcePath, RawReference: link.RawReference, LinkStyle: link.LinkStyle, LinkKind: link.LinkKind, Line: link.Line, Status: status, MediaType: mediaType(link.AssetPath)})
+		records = append(records, AssetLinkRecord{SourceObjectID: link.SourceNoteID, AssetPath: link.AssetPath, SourceNoteID: link.SourceNoteID, SourcePath: link.SourcePath, RawReference: link.RawReference, LinkStyle: link.LinkStyle, LinkKind: link.LinkKind, Line: link.Line, Status: status, MediaType: mtype})
 	}
-	return records
+	return attachments, records
 }
 
 func noteDimensionCounts(notes []domain.Note) []DimensionCountRecord {
@@ -235,13 +237,42 @@ func inferLifecycleStatus(status, kind string) string {
 func noteRecordFromDomain(note domain.Note, modifiedUnix, size int64) NoteRecord {
 	filename := filepath.Base(note.Path)
 	ext := filepath.Ext(filename)
-	return NoteRecord{ObjectID: note.ID, Path: note.Path, NoteID: note.ID, Title: note.Title, Filename: filename, Stem: strings.TrimSuffix(filename, ext), Project: noteProject(note), Group: noteProject(note), Folder: note.Folder, Kind: note.Kind, Status: note.Status, LifecycleStatus: inferLifecycleStatus(note.Status, note.Kind), CreatedAt: note.CreatedAt, UpdatedAt: note.UpdatedAt, SourceHash: noteSourceHash(note), ModifiedUnix: modifiedUnix, Size: size, IsSystem: isSystemIndexNote(note), ObjectKind: string(domain.VaultObjectKindNote), ManagedStatus: string(domain.ManagedStatusRegistered)}
+	return NoteRecord{ObjectID: note.ID, Path: note.Path, NoteID: note.ID, Title: note.Title, Filename: filename, Stem: strings.TrimSuffix(filename, ext), Project: noteProject(note), Group: noteProject(note), Folder: note.Folder, Kind: note.Kind, Status: note.Status, LifecycleStatus: inferLifecycleStatus(note.Status, note.Kind), CreatedAt: note.CreatedAt, UpdatedAt: note.UpdatedAt, SourceHash: noteSourceHash(note), ModifiedUnix: modifiedUnix, Size: size, IsSystem: isSystemIndexNote(note), ObjectKind: string(domain.VaultObjectKindNote), ManagedStatus: string(domain.ManagedStatusRegistered), TrustTier: domain.TrustTierOf(note.Trust), StaleAfter: noteTrustStaleAfter(note), VerifiedAtLatest: noteTrustVerifiedAtLatest(note)}
+}
+
+// noteTrustStaleAfter 返回信任信号的 stale_after 原始时间戳缓存（无则空）。
+func noteTrustStaleAfter(note domain.Note) string {
+	if note.Trust == nil {
+		return ""
+	}
+	return strings.TrimSpace(note.Trust.StaleAfter)
+}
+
+// noteTrustVerifiedAtLatest 返回最新 verified.at 缓存（无事件则空）。
+func noteTrustVerifiedAtLatest(note domain.Note) string {
+	if note.Trust == nil {
+		return ""
+	}
+	return note.Trust.LatestVerifiedAt()
 }
 
 func noteSourceHash(note domain.Note) string {
-	parts := []string{note.ID, note.Title, note.Path, strings.Join(note.Tags, ","), note.Body, note.Project, note.Folder, note.Kind, note.Status, note.CreatedAt, note.UpdatedAt}
+	parts := []string{note.ID, note.Title, note.Path, strings.Join(note.Tags, ","), note.Body, note.Project, note.Folder, note.Kind, note.Status, note.CreatedAt, note.UpdatedAt, noteTrustHash(note)}
 	h := sha1.Sum([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(h[:])
+}
+
+// noteTrustHash 把信任信号纳入 source hash，使 verify/信任字段变更能触发增量重投影。
+func noteTrustHash(note domain.Note) string {
+	if note.Trust == nil {
+		return ""
+	}
+	trust := note.Trust
+	parts := []string{trust.Generated.By, trust.Generated.At, trust.StaleAfter}
+	for _, event := range trust.Verified {
+		parts = append(parts, event.By, event.At, event.Note)
+	}
+	return strings.Join(parts, "\x00")
 }
 
 func noteTokens(note domain.Note) []tokenRecord {

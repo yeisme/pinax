@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/yeisme/pinax/internal/agentprotocol"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/domain"
 )
@@ -16,452 +15,193 @@ type RPCRequest struct {
 }
 
 type RPCDispatcher struct {
-	service    *app.Service
-	vault      string
-	allowWrite bool
-	agentMem   *app.AgentMemoryService
+	service         *app.Service
+	vault           string
+	allowWrite      bool
+	manifest        ManifestProvider
+	readiness       app.ConnectionReadinessOptions
+	operationAccess app.OperationAccess
 }
 
 type DispatcherOptions struct {
-	AllowWrite bool
-}
-
-func NewRPCDispatcher(service *app.Service, vault string) *RPCDispatcher {
-	return NewRPCDispatcherWithOptions(service, vault, DispatcherOptions{})
+	AllowWrite      bool
+	Manifest        ManifestProvider
+	Readiness       app.ConnectionReadinessOptions
+	OperationAccess app.OperationAccess
 }
 
 func NewRPCDispatcherWithOptions(service *app.Service, vault string, options DispatcherOptions) *RPCDispatcher {
-	return &RPCDispatcher{service: service, vault: vault, allowWrite: options.AllowWrite, agentMem: app.NewAgentMemoryService()}
+	manifest := options.Manifest
+	if manifest == nil {
+		manifest = defaultManifestProjection
+	}
+	readiness := options.Readiness
+	if readiness.Transport == "" {
+		readiness = app.ConnectionReadinessOptions{Mode: "local-vault", Transport: "loopback-http", OwnerAvailable: service != nil}
+	}
+	access := options.OperationAccess
+	if access.PrincipalDigest == "" && access.ScopeDigest == "" {
+		access.OwnerLocal = true
+	}
+	return &RPCDispatcher{service: service, vault: vault, allowWrite: options.AllowWrite, manifest: manifest, readiness: readiness, operationAccess: access}
 }
 
-func (d *RPCDispatcher) Call(ctx context.Context, req RPCRequest) (domain.Projection, error) {
+func (d *RPCDispatcher) Call(ctx context.Context, req RPCRequest) (p domain.Projection, err error) {
+	defer func() { p.Mode = "json" }()
+	pm := req.Params
+	str := func(k string) string { return stringParam(pm, k) }
+	bl := func(k string) bool { return boolParam(pm, k) }
+	in := func(k string) int { return intParam(pm, k) }
+	ss := func(k string) []string { return stringSliceParam(pm, k) }
+	opID := func(binding string) app.RemoteOperationIdentity {
+		return app.RemoteOperationIdentity{OperationID: str("operation_id"), IdempotencyKey: str("idempotency_key"), BindingID: binding, Access: d.operationAccess}
+	}
+	writeCmds := map[string]string{
+		"Pinax.Project.Subproject.Create": "project.subproject.create",
+		"Pinax.Folder.Create":             "folder.create", "Pinax.Folder.Rename": "folder.rename", "Pinax.Folder.Move": "folder.move",
+		"Pinax.Folder.Delete": "folder.delete", "Pinax.Folder.Adopt": "folder.adopt",
+		"Pinax.Inbox.Capture": "inbox.capture", "Pinax.Inbox.Promote": "inbox.promote", "Pinax.Inbox.Discard": "inbox.discard",
+		"Pinax.Draft.Create": "draft.create", "Pinax.Draft.Promote": "draft.promote", "Pinax.Draft.Archive": "draft.archive", "Pinax.Draft.Discard": "draft.discard",
+		"Pinax.Sync.Push": "sync.push", "Pinax.Sync.Pull": "sync.pull", "Pinax.Sync.Conflicts.Resolve": "sync.conflicts.resolve",
+	}
+	if cmd, ok := writeCmds[req.Method]; ok {
+		if wp, werr := d.ensureWriteAllowed(cmd, pm); werr != nil {
+			return wp, werr
+		}
+	}
+
 	switch req.Method {
+	case "Pinax.Transport.Manifest":
+		return d.manifest()
+	case "Pinax.Connection.Readiness":
+		return app.ConnectionReadinessProjection(d.readiness), nil
+	case "Pinax.Operation.Get":
+		return d.service.OperationShow(ctx, app.OperationRequest{VaultPath: d.vault, OperationID: str("operation_id"), Access: d.operationAccess})
+	case "Pinax.Operation.Reconcile":
+		return d.service.OperationReconcile(ctx, app.OperationRequest{VaultPath: d.vault, OperationID: str("operation_id"), Access: d.operationAccess})
 	case "Pinax.Workbench.Status":
-		writeMode := "remote_readonly"
-		if d.allowWrite {
-			writeMode = "remote_allow_write"
-		}
-		projection, err := d.service.WorkbenchStatus(ctx, app.APIRequest{VaultPath: d.vault, WriteMode: writeMode})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Workbench.Activity.List":
-		projection, err := d.service.ActivityList(ctx, app.ActivityRequest{VaultPath: d.vault, Source: stringParam(req.Params, "source"), Query: stringParam(req.Params, "query"), Status: stringParam(req.Params, "status"), Object: stringParam(req.Params, "object"), Since: stringParam(req.Params, "since"), Until: stringParam(req.Params, "until"), Limit: intParam(req.Params, "limit")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Workbench.Activity.Show":
-		projection, err := d.service.ActivityShow(ctx, app.ActivityRequest{VaultPath: d.vault, EventID: stringParam(req.Params, "event_id")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Monitor.List":
-		projection, err := d.service.MonitorList(ctx, app.MonitorRequest{VaultPath: d.vault, Command: stringParam(req.Params, "command"), Query: stringParam(req.Params, "query"), Status: stringParam(req.Params, "status"), Since: stringParam(req.Params, "since"), Until: stringParam(req.Params, "until"), Limit: intParam(req.Params, "limit")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Monitor.Show":
-		projection, err := d.service.MonitorShow(ctx, app.MonitorRequest{VaultPath: d.vault, RunID: stringParam(req.Params, "run_id")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Monitor.Summary":
-		projection, err := d.service.MonitorSummary(ctx, app.MonitorRequest{VaultPath: d.vault, Command: stringParam(req.Params, "command"), Query: stringParam(req.Params, "query"), Status: stringParam(req.Params, "status"), Since: stringParam(req.Params, "since"), Until: stringParam(req.Params, "until"), Limit: intParam(req.Params, "limit")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.ProjectBoard.Show":
-		projection, err := d.service.ProjectBoardShow(ctx, app.ProjectBoardRequest{VaultPath: d.vault, Project: stringParam(req.Params, "project"), Subproject: stringParam(req.Params, "subproject"), NoteDisplay: stringParam(req.Params, "note_display")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.WorkbenchStatus(ctx, app.APIRequest{VaultPath: d.vault, WriteMode: map[bool]string{false: "remote_readonly", true: "remote_allow_write"}[d.allowWrite]})
 	case "Pinax.Project.Subproject.List":
-		projection, err := d.service.ProjectSubprojectList(ctx, app.ProjectWorkspaceRequest{VaultPath: d.vault, Project: stringParam(req.Params, "project")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.ProjectSubprojectList(ctx, app.ProjectWorkspaceRequest{VaultPath: d.vault, Project: str("project")})
 	case "Pinax.Project.Subproject.Show":
-		projection, err := d.service.ProjectSubprojectShow(ctx, app.ProjectWorkspaceRequest{VaultPath: d.vault, Project: stringParam(req.Params, "project"), Subproject: stringParam(req.Params, "subproject")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.ProjectSubprojectShow(ctx, app.ProjectWorkspaceRequest{VaultPath: d.vault, Project: str("project"), Subproject: str("subproject")})
 	case "Pinax.Project.Subproject.Create":
-		if projection, err := d.ensureWriteAllowed("project.subproject.create", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.ProjectSubprojectCreate(ctx, app.ProjectWorkspaceRequest{VaultPath: d.vault, Project: stringParam(req.Params, "project"), Subproject: stringParam(req.Params, "subproject"), Title: stringParam(req.Params, "title"), Template: stringParam(req.Params, "template"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.ProjectSubprojectCreate(ctx, app.ProjectWorkspaceRequest{VaultPath: d.vault, Project: str("project"), Subproject: str("subproject"), Title: str("title"), Template: str("template"), DryRun: bl("dry_run")})
 	case "Pinax.Note.List":
-		projection, err := d.service.ListNotesQuery(ctx, app.NoteListRequest{VaultPath: d.vault, Tags: stringSliceParam(req.Params, "tags"), Project: stringParam(req.Params, "project"), Group: stringParam(req.Params, "group"), Folder: stringParam(req.Params, "folder"), Kind: stringParam(req.Params, "kind"), Status: stringParam(req.Params, "status"), CreatedAfter: stringParam(req.Params, "created_after"), UpdatedBefore: stringParam(req.Params, "updated_before"), Recent: boolParam(req.Params, "recent"), Limit: intParam(req.Params, "limit"), Sort: stringParam(req.Params, "sort"), PathPrefix: stringParam(req.Params, "path_prefix"), Properties: stringSliceParam(req.Params, "properties"), StrictProperties: boolParam(req.Params, "strict_properties")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.ListNotesQuery(ctx, app.NoteListRequest{VaultPath: d.vault, Tags: ss("tags"), Project: str("project"), Group: str("group"), Folder: str("folder"), Kind: str("kind"), Status: str("status"), CreatedAfter: str("created_after"), UpdatedBefore: str("updated_before"), Recent: bl("recent"), Limit: in("limit"), Sort: str("sort"), PathPrefix: str("path_prefix"), Properties: ss("properties"), StrictProperties: bl("strict_properties")})
 	case "Pinax.Note.Read":
-		display := stringParam(req.Params, "display")
-		if strings.TrimSpace(display) == "" {
-			display = "card"
-		}
-		projection, err := d.service.ShowNoteProjection(ctx, app.ShowNoteRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref"), Display: display})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.ShowNoteProjection(ctx, app.ShowNoteRequest{VaultPath: d.vault, NoteRef: str("ref"), Display: defaultStr(strings.TrimSpace(str("display")), "card")})
 	case "Pinax.DatabaseView.Render":
-		projection, err := d.service.RenderDatabaseView(ctx, app.ViewRequest{VaultPath: d.vault, Name: stringParam(req.Params, "name")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Task.AdoptPlan":
-		projection, err := d.service.TaskAdopt(ctx, app.TaskAdoptRequest{VaultPath: d.vault, ItemID: stringParam(req.Params, "item_id"), Yes: false})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.RenderDatabaseView(ctx, app.ViewRequest{VaultPath: d.vault, Name: str("name")})
 	case "Pinax.Graph.Summary":
-		projection, err := d.service.GraphSummaryProjection(ctx, d.vault)
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Memory.List":
-		projection, err := d.service.MemoryList(ctx, app.MemoryListRequest{VaultPath: d.vault, Type: stringParam(req.Params, "type"), Entity: stringParam(req.Params, "entity"), IncludeDraft: boolParam(req.Params, "include_draft"), IncludeSuperseded: boolParam(req.Params, "include_superseded"), IncludeExpired: boolParam(req.Params, "include_expired"), IncludeRejected: boolParam(req.Params, "include_rejected"), Limit: intParam(req.Params, "limit")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Memory.Capture":
-		if projection, err := d.ensureWriteAllowed("memory.capture", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.MemoryCapture(ctx, app.MemoryCaptureRequest{VaultPath: d.vault, Type: stringParam(req.Params, "type"), Subject: stringParam(req.Params, "subject"), Predicate: stringParam(req.Params, "predicate"), Object: stringParam(req.Params, "object"), Body: stringParam(req.Params, "body"), Status: stringParam(req.Params, "status"), Confidence: stringParam(req.Params, "confidence"), Source: stringParam(req.Params, "source"), SourceSpan: stringParam(req.Params, "source_span"), Entities: stringSliceParam(req.Params, "entities"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Memory.Recall":
-		projection, err := d.service.MemoryRecall(ctx, app.MemoryRecallRequest{VaultPath: d.vault, Query: stringParam(req.Params, "query"), Entity: stringParam(req.Params, "entity"), Type: stringParam(req.Params, "type"), Limit: intParam(req.Params, "limit")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Memory.Context":
-		query := stringParam(req.Params, "task")
-		if query == "" {
-			query = stringParam(req.Params, "query")
-		}
-		projection, err := d.service.MemoryContext(ctx, app.MemoryRecallRequest{VaultPath: d.vault, Query: query, Entity: stringParam(req.Params, "entity"), Type: stringParam(req.Params, "type"), Limit: intParam(req.Params, "limit")})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.Memory.Stats":
-		projection, err := d.service.MemoryStats(ctx, app.MemoryListRequest{VaultPath: d.vault})
-		projection.Mode = "json"
-		return projection, err
-	case "Pinax.ProjectItem.Plan":
-		projection, err := d.service.ProjectItemPlan(ctx, app.ProjectItemRequest{VaultPath: d.vault, ItemID: stringParam(req.Params, "item_id"), Action: stringParam(req.Params, "action"), Column: stringParam(req.Params, "column"), Yes: boolParam(req.Params, "yes")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.GraphSummaryProjection(ctx, d.vault)
 	case "Pinax.Folder.List":
-		projection, err := d.service.ListFolders(ctx, app.FolderListRequest{VaultPath: d.vault, Purpose: stringParam(req.Params, "purpose"), Under: stringParam(req.Params, "under"), IncludeEmpty: boolParam(req.Params, "include_empty"), Depth: intParam(req.Params, "depth")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.ListFolders(ctx, app.FolderListRequest{VaultPath: d.vault, Purpose: str("purpose"), Under: str("under"), IncludeEmpty: bl("include_empty"), Depth: in("depth")})
 	case "Pinax.Folder.Show":
-		projection, err := d.service.ShowFolder(ctx, app.FolderRequest{VaultPath: d.vault, Path: stringParam(req.Params, "path")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.ShowFolder(ctx, app.FolderRequest{VaultPath: d.vault, Path: str("path")})
 	case "Pinax.Folder.Create":
-		if projection, err := d.ensureWriteAllowed("folder.create", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.CreateFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: stringParam(req.Params, "path"), Purpose: stringParam(req.Params, "purpose"), DryRun: boolParam(req.Params, "dry_run"), Yes: boolParam(req.Params, "yes")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.CreateFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: str("path"), Purpose: str("purpose"), DryRun: bl("dry_run"), Yes: bl("yes")})
 	case "Pinax.Folder.Rename":
-		if projection, err := d.ensureWriteAllowed("folder.rename", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.RenameFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: stringParam(req.Params, "path"), TargetPath: stringParam(req.Params, "target_path"), DryRun: boolParam(req.Params, "dry_run"), Yes: boolParam(req.Params, "yes"), RequireSnapshot: true})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.RenameFolderRemote(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: str("path"), TargetPath: str("target_path"), DryRun: bl("dry_run"), Yes: bl("yes"), RequireSnapshot: true, ExpectedRevision: str("expected_revision")}, opID("rpc.folder.rename"))
 	case "Pinax.Folder.Move":
-		if projection, err := d.ensureWriteAllowed("folder.move", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.MoveFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: stringParam(req.Params, "path"), TargetParent: stringParam(req.Params, "target_parent"), DryRun: boolParam(req.Params, "dry_run"), Yes: boolParam(req.Params, "yes"), RequireSnapshot: true})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.MoveFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: str("path"), TargetParent: str("target_parent"), DryRun: bl("dry_run"), Yes: bl("yes"), RequireSnapshot: true})
 	case "Pinax.Folder.Delete":
-		if projection, err := d.ensureWriteAllowed("folder.delete", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.DeleteFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: stringParam(req.Params, "path"), EmptyOnly: boolParam(req.Params, "empty_only"), DryRun: boolParam(req.Params, "dry_run"), Yes: boolParam(req.Params, "yes"), RequireSnapshot: true})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.DeleteFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: str("path"), EmptyOnly: bl("empty_only"), DryRun: bl("dry_run"), Yes: bl("yes"), RequireSnapshot: true})
 	case "Pinax.Folder.Adopt":
-		if projection, err := d.ensureWriteAllowed("folder.adopt", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.AdoptFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: stringParam(req.Params, "path"), Purpose: stringParam(req.Params, "purpose"), DryRun: boolParam(req.Params, "dry_run"), Yes: boolParam(req.Params, "yes")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.AdoptFolder(ctx, app.FolderOperationRequest{VaultPath: d.vault, Path: str("path"), Purpose: str("purpose"), DryRun: bl("dry_run"), Yes: bl("yes")})
 	case "Pinax.Folder.RepairPlan":
-		projection, err := d.service.RepairFolders(ctx, app.FolderRepairRequest{VaultPath: d.vault, Plan: true})
-		projection.Mode = "json"
-		return projection, err
-	// Inbox RPC methods
+		return d.service.RepairFolders(ctx, app.FolderRepairRequest{VaultPath: d.vault, Plan: true})
 	case "Pinax.Inbox.List":
-		projection, err := d.service.InboxList(ctx, app.VaultRequest{VaultPath: d.vault})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.InboxList(ctx, app.VaultRequest{VaultPath: d.vault})
 	case "Pinax.Inbox.Show":
-		projection, err := d.service.InboxShow(ctx, app.ShowNoteRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.InboxShow(ctx, app.ShowNoteRequest{VaultPath: d.vault, NoteRef: str("ref")})
 	case "Pinax.Inbox.Capture":
-		if projection, err := d.ensureWriteAllowed("inbox.capture", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.InboxCapture(ctx, app.CreateNoteRequest{VaultPath: d.vault, Title: stringParam(req.Params, "title"), Body: stringParam(req.Params, "body"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.InboxCaptureRemote(ctx, app.CreateNoteRequest{VaultPath: d.vault, Title: str("title"), Body: str("body"), Tags: ss("tags"), Slug: str("slug"), DryRun: bl("dry_run")}, opID("rpc.inbox.capture"))
 	case "Pinax.Inbox.Promote":
-		if projection, err := d.ensureWriteAllowed("inbox.promote", req.Params); err != nil {
-			return projection, err
-		}
-		to := stringParam(req.Params, "to")
-		if to == "" {
-			to = "active"
-		}
-		projection, err := d.service.InboxPromote(ctx, app.InboxPromoteRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref"), To: to, Group: stringParam(req.Params, "group"), Folder: stringParam(req.Params, "folder"), Kind: stringParam(req.Params, "kind"), Yes: boolParam(req.Params, "yes"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.InboxPromote(ctx, app.InboxPromoteRequest{VaultPath: d.vault, NoteRef: str("ref"), To: defaultStr(str("to"), "active"), Group: str("group"), Folder: str("folder"), Kind: str("kind"), Yes: bl("yes"), DryRun: bl("dry_run")})
 	case "Pinax.Inbox.Discard":
-		if projection, err := d.ensureWriteAllowed("inbox.discard", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.InboxDiscard(ctx, app.NoteMutationRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref"), Yes: boolParam(req.Params, "yes"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
-	// Draft RPC methods
+		return d.service.InboxDiscard(ctx, app.NoteMutationRequest{VaultPath: d.vault, NoteRef: str("ref"), Yes: bl("yes"), DryRun: bl("dry_run")})
 	case "Pinax.Draft.List":
-		projection, err := d.service.DraftList(ctx, app.VaultRequest{VaultPath: d.vault})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.DraftList(ctx, app.VaultRequest{VaultPath: d.vault})
 	case "Pinax.Draft.Show":
-		projection, err := d.service.DraftShow(ctx, app.ShowNoteRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.DraftShow(ctx, app.ShowNoteRequest{VaultPath: d.vault, NoteRef: str("ref")})
 	case "Pinax.Draft.Create":
-		if projection, err := d.ensureWriteAllowed("draft.create", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.DraftCreate(ctx, app.CreateNoteRequest{VaultPath: d.vault, Title: stringParam(req.Params, "title"), Body: stringParam(req.Params, "body"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.DraftCreate(ctx, app.CreateNoteRequest{VaultPath: d.vault, Title: str("title"), Body: str("body"), DryRun: bl("dry_run")})
 	case "Pinax.Draft.Promote":
-		if projection, err := d.ensureWriteAllowed("draft.promote", req.Params); err != nil {
-			return projection, err
-		}
-		status := stringParam(req.Params, "status")
-		if status == "" {
-			status = "active"
-		}
-		projection, err := d.service.DraftPromote(ctx, app.DraftPromoteRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref"), Status: status, Folder: stringParam(req.Params, "folder"), Kind: stringParam(req.Params, "kind"), Yes: boolParam(req.Params, "yes"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.DraftPromote(ctx, app.DraftPromoteRequest{VaultPath: d.vault, NoteRef: str("ref"), Status: defaultStr(str("status"), "active"), Folder: str("folder"), Kind: str("kind"), Yes: bl("yes"), DryRun: bl("dry_run")})
 	case "Pinax.Draft.Archive":
-		if projection, err := d.ensureWriteAllowed("draft.archive", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.DraftArchive(ctx, app.NoteMutationRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref"), Yes: boolParam(req.Params, "yes"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.DraftArchive(ctx, app.NoteMutationRequest{VaultPath: d.vault, NoteRef: str("ref"), Yes: bl("yes"), DryRun: bl("dry_run")})
 	case "Pinax.Draft.Discard":
-		if projection, err := d.ensureWriteAllowed("draft.discard", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.DraftDiscard(ctx, app.NoteMutationRequest{VaultPath: d.vault, NoteRef: stringParam(req.Params, "ref"), Yes: boolParam(req.Params, "yes"), DryRun: boolParam(req.Params, "dry_run")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.DraftDiscard(ctx, app.NoteMutationRequest{VaultPath: d.vault, NoteRef: str("ref"), Yes: bl("yes"), DryRun: bl("dry_run")})
 	case "Pinax.Sync.Push":
-		if projection, err := d.ensureWriteAllowed("sync.push", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.SyncPush(ctx, app.SyncRequest{VaultPath: d.vault, Target: stringParam(req.Params, "target"), Yes: boolParam(req.Params, "yes"), DryRun: boolParam(req.Params, "dry_run"), BaseRevision: stringParam(req.Params, "base_revision"), RemoteRevision: stringParam(req.Params, "remote_revision")})
-		projection.Mode = "json"
-		return projection, err
+		return d.service.SyncPush(ctx, app.SyncRequest{Operation: opID("rpc.sync.push"), VaultPath: d.vault, Target: str("target"), Yes: bl("yes"), DryRun: bl("dry_run"), BaseRevision: str("base_revision"), RemoteRevision: str("remote_revision")})
 	case "Pinax.Sync.Pull":
-		if projection, err := d.ensureWriteAllowed("sync.pull", req.Params); err != nil {
-			return projection, err
-		}
-		projection, err := d.service.SyncPull(ctx, app.SyncRequest{VaultPath: d.vault, Target: stringParam(req.Params, "target"), Yes: boolParam(req.Params, "yes"), DryRun: boolParam(req.Params, "dry_run"), BaseRevision: stringParam(req.Params, "base_revision"), RemoteRevision: stringParam(req.Params, "remote_revision")})
-		projection.Mode = "json"
-		return projection, err
-	// Agent memory runtime — experimental RPC routes (readonly context + recall).
-	case "Pinax.Agent.Context":
-		pack, err := d.agentMem.AgentContextRuntime(ctx, app.AgentContextRequest{
-			VaultPath: d.vault,
-			Principal: agentprotocol.DefaultAdapterPrincipal("rpc-client", "rpc"),
-			Scope:     agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: stringParam(req.Params, "workspace")},
-			MaxItems:  20,
-			MaxChars:  8000,
-		})
-		projection := domain.NewProjection("agent.context", "Agent context pack compiled via RPC.")
-		projection.Mode = "json"
-		projection.Facts["schema_version"] = pack.SchemaVersion
-		projection.Facts["entry_count"] = fmt.Sprintf("%d", pack.EntryCount())
-		projection.Data = pack
-		return projection, err
-	case "Pinax.Agent.Memory.Recall":
-		results, err := d.agentMem.AgentMemoryRecallQuery(ctx, d.vault, app.RecallQuery{
-			Scope: agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: stringParam(req.Params, "workspace")},
-		})
-		projection := domain.NewProjection("agent.memory.recall", fmt.Sprintf("Recalled %d agent memories via RPC.", len(results)))
-		projection.Mode = "json"
-		projection.Facts["count"] = fmt.Sprintf("%d", len(results))
-		projection.Data = results
-		return projection, err
-	// Agent continuity experience — experimental additive RPC routes (readonly).
-	case "Pinax.Agent.Continuity":
-		pack, err := d.agentMem.AgentContinuity(ctx, app.ContinuityRequest{
-			VaultPath: d.vault,
-			Principal: agentprotocol.DefaultAdapterPrincipal("rpc-client", "rpc"),
-			Scope:     parseRPCScope(req.Params),
-			Task:      stringParam(req.Params, "task"),
-			Intent:    stringParam(req.Params, "intent"),
-			MaxItems:  intParam(req.Params, "max_items"),
-			MaxChars:  intParam(req.Params, "max_chars"),
-		})
-		projection := domain.NewProjection("agent.continuity", "Continuity pack compiled via RPC.")
-		projection.Mode = "json"
-		projection.Facts["schema_version"] = pack.SchemaVersion
-		projection.Facts["section_count"] = fmt.Sprintf("%d", pack.SectionCount())
-		projection.Facts["handoff_status"] = string(pack.HandoffStatus)
-		projection.Facts["experimental"] = "true"
-		projection.Data = pack
-		return projection, err
-	case "Pinax.Agent.Inbox":
-		inbox, err := d.agentMem.MemoryInbox(ctx, app.InboxRequest{
-			VaultPath: d.vault,
-			Scope:     parseRPCScope(req.Params),
-			Limit:     intParam(req.Params, "limit"),
-		})
-		projection := domain.NewProjection("agent.inbox", "Memory inbox aggregated via RPC.")
-		projection.Mode = "json"
-		projection.Facts["total_items"] = fmt.Sprintf("%d", inbox.TotalItems)
-		projection.Facts["high_risk"] = fmt.Sprintf("%d", inbox.HighRiskCount)
-		projection.Facts["experimental"] = "true"
-		projection.Data = inbox
-		return projection, err
-	case "Pinax.Agent.TrustCenter":
-		tc, err := d.agentMem.AgentTrustCenter(ctx, app.TrustCenterRequest{
-			VaultPath: d.vault,
-			Scope:     parseRPCScope(req.Params),
-		})
-		projection := domain.NewProjection("agent.trust_center", "Trust center projection via RPC.")
-		projection.Mode = "json"
-		projection.Facts["experimental"] = "true"
-		projection.Data = tc
-		return projection, err
+		return d.service.SyncPull(ctx, app.SyncRequest{Operation: opID("rpc.sync.pull"), VaultPath: d.vault, Target: str("target"), Yes: bl("yes"), DryRun: bl("dry_run"), BaseRevision: str("base_revision"), RemoteRevision: str("remote_revision")})
+	case "Pinax.Sync.Status":
+		return d.service.SyncStatus(ctx, app.SyncStatusRequest{VaultPath: d.vault})
+	case "Pinax.Sync.Diff":
+		return d.service.SyncDiff(ctx, app.SyncRequest{VaultPath: d.vault, Target: str("target"), DryRun: true, BaseRevision: str("base_revision"), RemoteRevision: str("remote_revision"), ContentDiff: bl("content_diff")})
+	case "Pinax.Sync.Conflicts.List":
+		return d.service.SyncConflictsList(ctx, app.SyncConflictsListRequest{VaultPath: d.vault})
+	case "Pinax.Sync.Conflicts.Diff":
+		return d.service.SyncConflictsDiff(ctx, app.SyncConflictFileRequest{VaultPath: d.vault, File: str("file")})
+	case "Pinax.Sync.Conflicts.Resolve":
+		return d.service.SyncConflictsResolve(ctx, app.SyncConflictResolveRequest{Operation: opID("rpc.sync.conflicts.resolve"), VaultPath: d.vault, File: str("file"), KeepLocal: bl("keep_local"), KeepRemote: bl("keep_remote"), MergedPath: str("merged_path"), Yes: true})
 	default:
-		err := &domain.CommandError{Code: "rpc_method_not_found", Message: "RPC method not found", Hint: fmt.Sprintf("Check whether pinax api routes includes %s", req.Method)}
-		projection := domain.NewErrorProjection("api.rpc", err)
-		projection.Mode = "json"
-		return projection, err
+		cerr := &domain.CommandError{Code: "rpc_method_not_found", Message: "RPC method not found", Hint: fmt.Sprintf("Check whether pinax api routes includes %s", req.Method)}
+		return domain.NewErrorProjection("api.rpc", cerr), cerr
 	}
 }
 
-func (d *RPCDispatcher) ensureWriteAllowed(command string, params map[string]any) (domain.Projection, error) {
-	// Allow-write applies to dry runs too, mirroring the HTTP gate: a
-	// read-only dispatcher must not run preview-shaped write commands either.
+func (d *RPCDispatcher) ensureWriteAllowed(cmd string, params map[string]any) (domain.Projection, error) {
 	if !d.allowWrite {
 		err := &domain.CommandError{Code: "write_disabled", Message: "RPC dispatcher is currently read-only", Hint: "Start the API server in allow-write mode and retry"}
-		projection := domain.NewErrorProjection(command, err)
-		projection.Mode = "json"
-		return projection, err
+		return domain.NewErrorProjection(cmd, err), err
 	}
-	if boolParam(params, "dry_run") {
-		return domain.Projection{}, nil
-	}
-	if !boolParam(params, "yes") {
-		err := &domain.CommandError{Code: "approval_required", Message: "Remote folder writes require yes=true", Hint: "Preview with dry_run=true first, then append yes=true to confirm"}
-		projection := domain.NewErrorProjection(command, err)
-		projection.Mode = "json"
-		return projection, err
+	if !boolParam(params, "dry_run") && !boolParam(params, "yes") {
+		err := &domain.CommandError{Code: "approval_required", Message: "Remote writes require yes=true", Hint: "Preview with dry_run=true first, then append yes=true to confirm"}
+		return domain.NewErrorProjection(cmd, err), err
 	}
 	return domain.Projection{}, nil
 }
-
-func stringParam(params map[string]any, key string) string {
-	if params == nil {
-		return ""
+func stringParam(p map[string]any, k string) string { v, _ := p[k].(string); return v }
+func boolParam(p map[string]any, k string) bool {
+	if b, ok := p[k].(bool); ok {
+		return b
 	}
-	if value, ok := params[key].(string); ok {
-		return value
-	}
-	return ""
+	return p[k] == "true"
 }
-
-func boolParam(params map[string]any, key string) bool {
-	if params == nil {
-		return false
-	}
-	value, ok := params[key]
-	if !ok {
-		return false
-	}
-	switch typed := value.(type) {
-	case bool:
-		return typed
-	case string:
-		return typed == "true"
-	default:
-		return false
-	}
-}
-
-func stringSliceParam(params map[string]any, key string) []string {
-	if params == nil {
-		return nil
-	}
-	value, ok := params[key]
-	if !ok {
-		return nil
-	}
-	switch typed := value.(type) {
+func stringSliceParam(p map[string]any, k string) []string {
+	switch t := p[k].(type) {
 	case []string:
-		return typed
+		return t
 	case []any:
-		items := make([]string, 0, len(typed))
-		for _, item := range typed {
-			text, ok := item.(string)
-			if !ok || text == "" {
-				continue
+		out := make([]string, 0, len(t))
+		for _, item := range t {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
 			}
-			items = append(items, text)
 		}
-		return items
+		return out
 	case string:
-		if typed == "" {
-			return nil
+		if t != "" {
+			return []string{t}
 		}
-		return []string{typed}
-	default:
-		return nil
 	}
+	return nil
 }
-
-func intParam(params map[string]any, key string) int {
-	if params == nil {
-		return 0
-	}
-	value, ok := params[key]
-	if !ok {
-		return 0
-	}
-	switch typed := value.(type) {
+func intParam(p map[string]any, k string) int {
+	switch t := p[k].(type) {
 	case int:
-		return typed
+		return t
 	case int64:
-		return int(typed)
+		return int(t)
 	case float64:
-		return int(typed)
+		return int(t)
 	case string:
-		var parsed int
-		_, _ = fmt.Sscanf(typed, "%d", &parsed)
-		return parsed
-	default:
-		return 0
+		var n int
+		_, _ = fmt.Sscanf(t, "%d", &n)
+		return n
 	}
-}
-
-// parseRPCScope 解析 RPC params 中的 scope。
-// 支持 "scope" 参数格式 "kind:id"，默认为 workspace:default。
-func parseRPCScope(params map[string]any) agentprotocol.Scope {
-	s := stringParam(params, "scope")
-	if s == "" {
-		return agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: "default"}
-	}
-	parts := strings.SplitN(s, ":", 2)
-	if len(parts) == 2 {
-		return agentprotocol.Scope{Kind: agentprotocol.ScopeKind(parts[0]), ID: parts[1]}
-	}
-	return agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: s}
+	return 0
 }

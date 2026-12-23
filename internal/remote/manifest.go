@@ -1,10 +1,7 @@
 package remote
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io/fs"
 	"mime"
 	"os"
@@ -21,17 +18,14 @@ const (
 	ManifestSchemaVersionV1 = syncwire.ManifestSchemaVersionV1
 	ManifestSchemaVersionV2 = syncwire.ManifestSchemaVersionV2
 	ManifestSchemaVersion   = syncwire.ManifestSchemaVersion
+	MaxManifestFileBytes    = 100 * 1024 * 1024
 )
 
-// Wire types are owned by internal/syncwire; these aliases keep the existing
-// remote.* identifiers working while guaranteeing a single on-wire schema.
 type (
 	Manifest       = syncwire.Manifest
 	ManifestEntry  = syncwire.ManifestEntry
 	ManifestDelete = syncwire.ManifestDelete
 )
-
-const MaxManifestFileBytes = 100 * 1024 * 1024
 
 func BuildManifest(root string) (Manifest, error) {
 	root, err := cleanRoot(root)
@@ -43,11 +37,11 @@ func BuildManifest(root string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	entries := make([]ManifestEntry, 0)
-	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, err := filepath.Rel(root, path)
+		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
 		}
@@ -65,16 +59,13 @@ func BuildManifest(root string) (Manifest, error) {
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() {
 			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
 		}
 		if info.Size() > MaxManifestFileBytes {
 			return &ManifestFileTooLargeError{Path: rel, Size: info.Size(), Limit: MaxManifestFileBytes}
 		}
-		b, err := os.ReadFile(path)
+		b, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
@@ -82,14 +73,16 @@ func BuildManifest(root string) (Manifest, error) {
 		if err := writeBlobCache(root, blobID, b); err != nil {
 			return err
 		}
-		entries = append(entries, ManifestEntry{Path: rel, PathHash: PathHash(rel), BlobID: blobID, Size: int64(len(b)), SHA256: contentSHA256(b), ObjectKind: manifestObjectKind(rel), Mode: uint32(info.Mode().Perm()), MediaType: mediaType(rel), UpdatedAt: info.ModTime().UTC().Format(time.RFC3339Nano)})
+		entries = append(entries, ManifestEntry{
+			Path: rel, PathHash: PathHash(rel), BlobID: blobID, Size: int64(len(b)), SHA256: computeRev(b),
+			ObjectKind: manifestObjectKind(rel), Mode: uint32(info.Mode().Perm()), MediaType: mediaType(rel),
+			UpdatedAt: info.ModTime().UTC().Format(time.RFC3339Nano),
+		})
 		return nil
 	}); err != nil {
 		return Manifest{}, err
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].PathHash < entries[j].PathHash
-	})
+	sort.Slice(entries, func(i, j int) bool { return entries[i].PathHash < entries[j].PathHash })
 	deletes, err := buildManifestDeletes(root)
 	if err != nil {
 		return Manifest{}, err
@@ -103,36 +96,17 @@ type ManifestFileTooLargeError struct {
 	Limit int64
 }
 
-func (e *ManifestFileTooLargeError) Error() string {
-	return "content_file_too_large: " + e.Path
+func (e *ManifestFileTooLargeError) Error() string { return "content_file_too_large: " + e.Path }
+
+func PathHash(p string) string {
+	norm := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(p, "\\", "/"))), "./"))
+	return "path_" + computeRev([]byte(norm))
 }
 
-func PathHash(path string) string {
-	normalized := normalizeManifestPath(path)
-	h := sha256.Sum256([]byte(normalized))
-	return "path_" + hex.EncodeToString(h[:])
-}
-
-func BlobID(content []byte) string {
-	h := sha256.Sum256(content)
-	return "blob_" + hex.EncodeToString(h[:])
-}
-
-func normalizeManifestPath(path string) string {
-	path = strings.ReplaceAll(path, "\\", "/")
-	path = filepath.ToSlash(filepath.Clean(path))
-	path = strings.TrimPrefix(path, "./")
-	return strings.ToLower(path)
-}
-
-func contentSHA256(content []byte) string {
-	h := sha256.Sum256(content)
-	return hex.EncodeToString(h[:])
-}
+func BlobID(content []byte) string { return "blob_" + computeRev(content) }
 
 func manifestObjectKind(rel string) string {
-	lower := strings.ToLower(rel)
-	if strings.HasSuffix(lower, ".md") {
+	if strings.HasSuffix(strings.ToLower(rel), ".md") {
 		return "note"
 	}
 	if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "attachments/") {
@@ -149,8 +123,7 @@ func mediaType(rel string) string {
 }
 
 func buildManifestDeletes(root string) ([]ManifestDelete, error) {
-	path := filepath.Join(root, ".pinax", "records", "tombstones.json")
-	payload, err := os.ReadFile(path)
+	payload, err := os.ReadFile(filepath.Join(root, ".pinax", "records", "tombstones.json"))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -169,57 +142,54 @@ func buildManifestDeletes(root string) ([]ManifestDelete, error) {
 		return nil, err
 	}
 	deletes := make([]ManifestDelete, 0, len(tombstones))
-	for key, tombstone := range tombstones {
-		objectID := strings.TrimSpace(tombstone.ObjectID)
-		if objectID == "" {
-			objectID = key
+	for key, t := range tombstones {
+		objID := firstNonEmpty(t.ObjectID, key)
+		objKind := firstNonEmpty(t.ObjectKind, "note")
+		tombID := strings.TrimSpace(t.TombstoneID)
+		if tombID == "" {
+			tombID = "trash_" + strings.TrimPrefix(PathHash(objID), "path_")[:12]
 		}
-		objectKind := strings.TrimSpace(tombstone.ObjectKind)
-		if objectKind == "" {
-			objectKind = "note"
+		pathSrc := objID
+		if strings.TrimSpace(t.OldPath) != "" && objKind == "note" {
+			pathSrc = t.OldPath
 		}
-		tombstoneID := strings.TrimSpace(tombstone.TombstoneID)
-		if tombstoneID == "" {
-			tombstoneID = "trash_" + strings.TrimPrefix(PathHash(objectID), "path_")[:12]
-		}
-		pathHashSource := objectID
-		if strings.TrimSpace(tombstone.OldPath) != "" && objectKind == "note" {
-			pathHashSource = tombstone.OldPath
-		}
-		deleteMarker := ManifestDelete{PathHash: PathHash(pathHashSource), ObjectKind: objectKind, ObjectID: objectID, TombstoneID: tombstoneID, DeletedAt: tombstone.DeletedAt}
-		if strings.TrimSpace(tombstone.TrashPath) != "" {
-			trashPath, joinErr := safeManifestJoin(root, tombstone.TrashPath)
-			if joinErr != nil {
-				return nil, joinErr
+		dm := ManifestDelete{PathHash: PathHash(pathSrc), ObjectKind: objKind, ObjectID: objID, TombstoneID: tombID, DeletedAt: t.DeletedAt}
+		if strings.TrimSpace(t.TrashPath) != "" {
+			tp, err := safeManifestJoin(root, t.TrashPath)
+			if err != nil {
+				return nil, err
 			}
-			if info, statErr := os.Stat(trashPath); statErr == nil && !info.IsDir() {
-				content, readErr := os.ReadFile(trashPath)
-				if readErr != nil {
-					return nil, readErr
+			if info, statErr := os.Stat(tp); statErr == nil {
+				if info.IsDir() {
+					dm.TrashBlobID = PathHash(t.TrashPath)
+				} else {
+					content, err := os.ReadFile(tp)
+					if err != nil {
+						return nil, err
+					}
+					dm.TrashBlobID = BlobID(content)
+					if err := writeBlobCache(root, dm.TrashBlobID, content); err != nil {
+						return nil, err
+					}
 				}
-				deleteMarker.TrashBlobID = BlobID(content)
-				if err := writeBlobCache(root, deleteMarker.TrashBlobID, content); err != nil {
-					return nil, err
-				}
-			} else if statErr == nil && info.IsDir() {
-				deleteMarker.TrashBlobID = PathHash(tombstone.TrashPath)
 			}
 		}
-		deletes = append(deletes, deleteMarker)
+		deletes = append(deletes, dm)
 	}
 	sort.Slice(deletes, func(i, j int) bool { return deletes[i].PathHash < deletes[j].PathHash })
 	return deletes, nil
 }
 
 func safeManifestJoin(root, rel string) (string, error) {
-	if filepath.IsAbs(rel) || strings.Contains(filepath.ToSlash(rel), "../") || strings.HasPrefix(filepath.ToSlash(rel), "..") {
+	slash := filepath.ToSlash(rel)
+	if filepath.IsAbs(rel) || strings.Contains(slash, "../") || strings.HasPrefix(slash, "..") {
 		return "", &ManifestUnsafePathError{Path: rel}
 	}
-	path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
-	if path != root && !strings.HasPrefix(path, root+string(os.PathSeparator)) {
+	p := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+	if p != root && !strings.HasPrefix(p, root+string(os.PathSeparator)) {
 		return "", &ManifestUnsafePathError{Path: rel}
 	}
-	return path, nil
+	return p, nil
 }
 
 type ManifestUnsafePathError struct{ Path string }
@@ -227,57 +197,9 @@ type ManifestUnsafePathError struct{ Path string }
 func (e *ManifestUnsafePathError) Error() string { return "unsafe_manifest_path: " + e.Path }
 
 func writeBlobCache(root, blobID string, content []byte) error {
-	path := filepath.Join(root, ".pinax", "cloud", "blob-cache", blobID)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	p := filepath.Join(root, ".pinax", "cloud", "blob-cache", blobID)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, content, 0o600)
-}
-
-type ManifestIdentity struct {
-	ObjectID   string
-	ObjectKind string
-}
-
-func BuildManifestV2(root, deviceID string, identities map[string]ManifestIdentity) (Manifest, error) {
-	deviceID = strings.TrimSpace(deviceID)
-	if deviceID == "" {
-		return Manifest{}, fmt.Errorf("manifest_device_required")
-	}
-	manifest, err := BuildManifest(root)
-	if err != nil {
-		return Manifest{}, err
-	}
-	seenObjectIDs := make(map[string]string, len(manifest.Entries))
-	for index := range manifest.Entries {
-		entry := &manifest.Entries[index]
-		identityFact, ok := identities[entry.Path]
-		if !ok || strings.TrimSpace(identityFact.ObjectID) == "" || strings.TrimSpace(identityFact.ObjectKind) == "" {
-			return Manifest{}, fmt.Errorf("manifest_identity_required: %s", entry.Path)
-		}
-		objectID := strings.TrimSpace(identityFact.ObjectID)
-		if previousPath, duplicate := seenObjectIDs[objectID]; duplicate {
-			return Manifest{}, fmt.Errorf("manifest_duplicate_object_id: %s: %s, %s", objectID, previousPath, entry.Path)
-		}
-		seenObjectIDs[objectID] = entry.Path
-		entry.ObjectID = objectID
-		entry.ObjectKind = strings.TrimSpace(identityFact.ObjectKind)
-		entry.RevisionID = manifestEntryRevisionID(objectID, entry.BlobID)
-		entry.DeviceID = deviceID
-	}
-	for index := range manifest.Deletes {
-		deleteMarker := &manifest.Deletes[index]
-		if strings.TrimSpace(deleteMarker.ObjectID) == "" {
-			return Manifest{}, fmt.Errorf("manifest_tombstone_identity_required: %s", deleteMarker.TombstoneID)
-		}
-		deleteMarker.RevisionID = manifestEntryRevisionID(deleteMarker.ObjectID, deleteMarker.TombstoneID+":"+deleteMarker.TrashBlobID)
-		deleteMarker.DeviceID = deviceID
-	}
-	manifest.SchemaVersion = ManifestSchemaVersionV2
-	return manifest, manifest.ValidateV2()
-}
-
-func manifestEntryRevisionID(objectID, contentFact string) string {
-	digest := sha256.Sum256([]byte(strings.TrimSpace(objectID) + "\x00" + strings.TrimSpace(contentFact)))
-	return "revision_" + hex.EncodeToString(digest[:])
+	return os.WriteFile(p, content, 0o600)
 }

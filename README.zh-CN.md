@@ -60,48 +60,32 @@ Agent plan 会绑定 object ID、observed path、expected content revision 和 r
 - Go 1.26.1 或更新版本，或下载下方预编译 archive。
 - 可选：[Task](https://taskfile.dev/)，用于 `task check` 等开发快捷命令。
 
-通过公开镜像匿名安装当前稳定版 `v0.2.0`：
+匿名安装当前稳定版 `v0.2.0`（无需 GitHub token；公开镜像 [`yeisme/yeisme-dist`](https://github.com/yeisme/yeisme-dist)）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yeisme/yeisme-dist/main/install.sh | bash -s -- pinax
+curl -fsSL https://raw.githubusercontent.com/yeisme/yeisme-dist/main/install.sh | bash -s -- pinax v0.2.0
 export PATH="$HOME/.yeisme/bin:$PATH"
 pinax version
 ```
 
-macOS 或 Linux 可使用 Homebrew：
-
-```bash
-brew tap yeisme/dist https://github.com/yeisme/yeisme-dist
-brew install --cask yeisme/dist/pinax
-pinax version
-```
-
-Windows 可使用 Scoop：
-
-```powershell
-scoop bucket add yeisme-dist https://github.com/yeisme/yeisme-dist
-scoop install pinax
-pinax version
-```
-
-从源码安装需要能够访问私有 module 仓库：
+从源码安装（需要 Go，且能访问模块仓库）：
 
 ```bash
 go install github.com/yeisme/pinax/cmd/pinax@latest
 ```
 
-从 GitHub Release 下载预编译 archive（当前稳定 tag：`v0.2.0`）：
+从公开镜像下载预编译 archive（当前稳定 tag：`v0.2.0`）：
 
 ```bash
 # linux x86_64（请按你的平台调整 os/arch：darwin、windows；x86_64、aarch64）
-curl -L -o pinax.tar.gz https://github.com/yeisme/yeisme-dist/releases/download/pinax/v0.2.0/pinax_0.2.0_linux_x86_64.tar.gz
-curl -L -o checksums.txt https://github.com/yeisme/yeisme-dist/releases/download/pinax/v0.2.0/checksums.txt
+curl -fsSL -o pinax.tar.gz https://github.com/yeisme/yeisme-dist/releases/download/pinax/v0.2.0/pinax_0.2.0_linux_x86_64.tar.gz
+curl -fsSL -o checksums.txt https://github.com/yeisme/yeisme-dist/releases/download/pinax/v0.2.0/checksums.txt
 sha256sum -c checksums.txt --ignore-missing
 tar xzf pinax.tar.gz
 ./pinax version
 ```
 
-Windows 使用 `.zip` archive 而非 `.tar.gz`。完整 asset 列表见 release 页面（`darwin`、`linux`、`windows` × `x86_64`、`aarch64`）。
+Windows 使用 `.zip` archive 而非 `.tar.gz`。完整 asset 列表见 [镜像 release](https://github.com/yeisme/yeisme-dist/releases/tag/pinax/v0.2.0)。产品仓库 `yeisme/pinax` 保持私有。
 
 从本地 checkout 构建：
 
@@ -251,6 +235,25 @@ pinax api serve --readonly --no-auth --port 8787 --vault work
 pinax mcp serve --vault work
 ```
 
+Remote API 写入先通过 manifest 和 readiness 检查，再执行 dry-run 与显式确认：
+
+```bash
+pinax connection doctor --json
+pinax connection readiness --json
+pinax api manifest --vault work --json
+pinax api serve --vault work --allow-write --port 8787 \
+  --token-store ./work/.pinax/tokens/tokens.json
+pinax --api-url http://127.0.0.1:8787 \
+  --api-token-file ~/.config/pinax/owner-api.bearer \
+  inbox capture "Idea" --body "Draft note" --dry-run --json
+pinax --api-url http://127.0.0.1:8787 \
+  --api-token-file ~/.config/pinax/owner-api.bearer \
+  inbox capture "Idea" --body "Draft note" --yes \
+  --operation-id op_example_01 --idempotency-key idem_example_01 --json
+```
+
+如果响应超时或结果不明确，保留原 operation identity，执行 `operation show` 和 `operation reconcile`。MCP 默认只读，通过 `pinax://manifest` 提供 owner action，不把 vault 路径当作客户端本地文件。
+
 Capsa Sync preview：
 
 ```bash
@@ -303,4 +306,4 @@ openspec validate --all
 
 ## 许可证
 
-Pinax 使用 [MIT License](./LICENSE)。
+当前还没有选择公开开源许可证。在项目 owner 添加 `LICENSE` 文件前，请不要假设代码已授予再分发或复用权利。

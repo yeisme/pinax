@@ -1,34 +1,32 @@
 package cli
 
 import (
-	"encoding/json"
-	"errors"
+	"context"
 	"fmt"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"github.com/yeisme/cli-kit/uxkit"
+	"github.com/yeisme/pinax/internal/api"
+	"github.com/yeisme/pinax/internal/app"
+	pinaxconfig "github.com/yeisme/pinax/internal/config"
+	"github.com/yeisme/pinax/internal/domain"
+	"github.com/yeisme/pinax/internal/output"
+	"github.com/yeisme/pinax/internal/vaultregistry"
+	"golang.org/x/term"
 	"io"
-	"mime"
 	"os"
-	"path/filepath"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
-	"github.com/yeisme/pinax/internal/app"
-	pinaxassets "github.com/yeisme/pinax/internal/assets"
-	pinaxconfig "github.com/yeisme/pinax/internal/config"
-	"github.com/yeisme/pinax/internal/domain"
-	noteindex "github.com/yeisme/pinax/internal/index"
-	"github.com/yeisme/pinax/internal/output"
-	"github.com/yeisme/pinax/internal/remoteapi"
-	"github.com/yeisme/pinax/internal/vaultregistry"
-	"golang.org/x/term"
 )
 
 type Deps struct {
-	Service *app.Service
-	Version string
+	Service        *app.Service
+	ServiceFactory func() *app.Service
+	Version        string
+	Commit         string
+	BuiltAt        string
 }
 
 const (
@@ -67,268 +65,147 @@ const pinaxHelpTemplate = `{{with (or .Long .Short)}}Summary
 
 {{end}}{{if .HasSubCommands}}Use "{{.CommandPath}} [command] --help" for more information about a command.
 {{if eq .CommandPath "pinax"}}Run "pinax commands" to see the complete command catalog.
-{{end}}
-{{end}}`
+{{end}}{{end}}
+Docs: pinax docs quickstart | pinax docs search <keyword>
+`
 
-func NewRootCommand(version string) *cobra.Command {
-	return NewRootCommandWithDeps(Deps{Version: version})
+var enableCommandSortingOnce sync.Once
+
+type commandBuilder func(*cobra.Command, commandBuildContext)
+
+// NewRootCommandForArgs constructs the full Pinax V5 CLI command tree.
+func NewRootCommandForArgs(deps Deps, _ []string) *cobra.Command {
+	return buildRootCommand(deps)
 }
 
-func NewRootCommandWithDeps(deps Deps) *cobra.Command {
-	cobra.EnableCommandSorting = false
+func newCommandBuildContext(svc *app.Service, version string) commandBuildContext {
+	cfg := pinaxconfig.LoadResult{Config: pinaxconfig.DefaultConfig()}
+	return commandBuildContext{
+		svc: svc, version: version, configResult: &cfg, renderOptions: new(output.RenderOptions),
+		jsonMode: new(bool), agentMode: new(bool), eventsMode: new(bool), explainMode: new(bool),
+		vaultPath: new(string), apiURL: new(string), connectionMode: new(string), apiToken: new(string), apiTokenFile: new(string),
+		colorMode: new(string), outputStyle: new(string), themeName: new(string), renderWidth: new(int), markdownStyle: new(string),
+		yes: new(bool), snapshotMessage: new(string), title: new(string),
+		projectName: new(string), projectDescription: new(string), projectNotesPrefix: new(string), storageRoot: new(string),
+		s3Bucket: new(string), s3Region: new(string), s3Prefix: new(string), s3Endpoint: new(string), s3Profile: new(string), s3AddressingStyle: new(string),
+		noteProject: new(string), noteGroup: new(string), noteFolder: new(string), noteKind: new(string), noteTags: new(string),
+		noteTemplate: new(string), noteBody: new(string), noteFrom: new(string), noteDir: new(string), noteSlug: new(string), noteStatus: new(string),
+		noteUseStdin: new(bool), noteDryRun: new(bool), noteOpen: new(bool), noteView: new(string), noteDisplay: new(string),
+		noteRefreshRendered: new(bool), noteSnapshot: new(string), noteRuns: new(bool),
+		noteListTag: new(string), noteListProject: new(string), noteListStatus: new(string), noteListSort: new(string), noteListPathPrefix: new(string),
+		noteListProperties: new([]string), noteVerifyActor: new(string), noteVerifyNote: new(string),
+		metadataTrustFields: new(bool), metadataTrustStaleAfter: new(string), searchTrust: new(string), searchStale: new(string), searchFacets: new(bool),
+		noteStrictProperties: new(bool), noteListCreatedAfter: new(string), noteListUpdatedBefore: new(string),
+		noteRecent: new(bool), noteLimit: new(int), noteEditor: new(string), noteHard: new(bool),
+		journalDate: new(string), journalPrev: new(bool), journalNext: new(bool),
+		templateSourcePath: new(string), templateBody: new(string), templateUseStdin: new(bool), templateOverwrite: new(bool),
+		templateEngine: new(string), templateSaveRun: new(string), templateRun: new(string), templateRuns: new(bool),
+		renderKeep: new(int), renderDryRun: new(bool), templateVars: new([]string),
+		queryLazyIndex: new(bool), queryCursor: new(string),
+		databaseViewQuery: new(string), databaseViewColumns: new([]string), databaseViewLanguage: new(string),
+		databaseViewDisplay: new(string), databaseViewGroupBy: new(string), databaseViewCalendar: new(string), databaseViewBoardColumn: new(string),
+		databaseSchemaType: new(string), databaseSchemaValues: new(string),
+		syncTarget: new(string), syncDryRun: new(bool), syncBaseRevision: new(string), syncRemoteRevision: new(string),
+		syncPreview: new(string), syncLimit: new(int), syncLimitSet: new(bool), syncContentDiff: new(bool), syncProgress: new(string),
+		cloudEndpoint: new(string), cloudWorkspace: new(string), cloudDevice: new(string), cloudSecretRef: new(string), cloudEncryptionSecretRef: new(string),
+		staleAfter: new(string), repairSave: new(bool), repairPlanID: new(string), organizeSave: new(bool),
+		searchLinkTarget: new(string), searchHasAttachment: new(bool), searchCreatedAfter: new(string), searchUpdatedAfter: new(string),
+		searchAllowStale: new(bool), searchEngine: new(string), searchLazyIndex: new(string), searchAt: new(string),
+		searchChangedSince: new(string), searchRevision: new(string), searchIncludeDirty: new(bool),
+		importConflict: new(string), importDryRun: new(bool),
+	}
+}
+
+func buildRootCommand(deps Deps) *cobra.Command {
+	enableCommandSortingOnce.Do(func() { cobra.EnableCommandSorting = false })
 	svc := deps.Service
 	if svc == nil {
-		svc = app.NewService()
+		if deps.ServiceFactory != nil {
+			svc = deps.ServiceFactory()
+		} else {
+			svc = app.NewService()
+		}
 	}
-	version := deps.Version
-	if version == "" {
-		version = "dev"
+	ver, commit, builtAt := deps.Version, deps.Commit, deps.BuiltAt
+	if ver == "" || ver == "dev" {
+		ver = uxkit.CanonicalVersion
 	}
-	var jsonMode bool
-	var agentMode bool
-	var eventsMode bool
-	var explainMode bool
-	var vaultPath string
-	var apiURL string
-	var apiToken string
-	var apiTokenFile string
-	var colorMode string
-	var outputStyle string
-	var themeName string
-	var renderWidth int
-	var markdownStyle string
-	configResult := pinaxconfig.LoadResult{Config: pinaxconfig.DefaultConfig()}
-	renderOptions := output.RenderOptions{}
-	var yes bool
-	var snapshotMessage string
-	var title string
-	var projectName string
-	var projectDescription string
-	var projectNotesPrefix string
-	var storageRoot string
-	var s3Bucket string
-	var s3Region string
-	var s3Prefix string
-	var s3Endpoint string
-	var s3Profile string
-	var s3AddressingStyle string
-	var noteProject string
-	var noteGroup string
-	var noteFolder string
-	var noteKind string
-	var noteTags string
-	var noteTemplate string
-	var noteBody string
-	var noteFrom string
-	var noteDir string
-	var noteSlug string
-	var noteStatus string
-	var noteUseStdin bool
-	var noteDryRun bool
-	var noteOpen bool
-	var noteView string
-	var noteDisplay string
-	var noteRefreshRendered bool
-	var noteSnapshot string
-	var noteRuns bool
-	var noteListTag string
-	var noteListProject string
-	var noteListStatus string
-	var noteListSort string
-	var noteListPathPrefix string
-	var noteListProperties []string
-	var noteStrictProperties bool
-	var noteListCreatedAfter string
-	var noteListUpdatedBefore string
-	var noteRecent bool
-	var noteLimit int
-	var noteEditor string
-	var noteHard bool
-	var journalDate string
-	var journalPrev bool
-	var journalNext bool
-	var templateSourcePath string
-	var templateBody string
-	var templateUseStdin bool
-	var templateOverwrite bool
-	var templateEngine string
-	var templateSaveRun string
-	var templateRun string
-	var templateRuns bool
-	var renderKeep int
-	var renderDryRun bool
-	var templateVars []string
-	var queryLazyIndex bool
-	var queryCursor string
-	var databaseViewQuery string
-	var databaseViewColumns []string
-	var databaseViewLanguage string
-	var databaseViewDisplay string
-	var databaseViewGroupBy string
-	var databaseViewCalendar string
-	var databaseViewBoardColumn string
-	var databaseSchemaType string
-	var databaseSchemaValues string
-	var syncTarget string
-	var syncDryRun bool
-	var syncBaseRevision string
-	var syncRemoteRevision string
-	var syncPreview string
-	var syncLimit int
-	var syncLimitSet bool
-	var syncContentDiff bool
-	var syncProgress string
-	var cloudEndpoint string
-	var cloudWorkspace string
-	var cloudDevice string
-	var cloudSecretRef string
-	var cloudEncryptionSecretRef string
-	var staleAfter string
-	var repairSave bool
-	var repairPlanID string
-	var organizeSave bool
-	var searchLinkTarget string
-	var searchHasAttachment bool
-	var searchCreatedAfter string
-	var searchUpdatedAfter string
-	var searchAllowStale bool
-	var searchEngine string
-	var searchLazyIndex string
-	var searchAt string
-	var searchChangedSince string
-	var searchRevision string
-	var searchIncludeDirty bool
-	var importConflict string
-	var importDryRun bool
-	var dashboardPort int
-	var backendName string
-	var backendRoot string
-	var backendRemote string
-	var planFromPeriod string
-	var planTaskReview bool
-	var planDryRun bool
-	var planSave bool
-	var briefingTopic string
-	var briefingSource string
-	var briefingLimit int
-	var briefingDryRun bool
-	var feishuWebhook string
-	var feishuSecretRef string
-	var feishuTitle string
-	var feishuText string
-	var deliveryDryRun bool
-
-	ctx := commandBuildContext{svc: svc, version: version, jsonMode: &jsonMode, agentMode: &agentMode, eventsMode: &eventsMode, explainMode: &explainMode, vaultPath: &vaultPath, apiURL: &apiURL, apiToken: &apiToken, apiTokenFile: &apiTokenFile, colorMode: &colorMode, outputStyle: &outputStyle, themeName: &themeName, renderWidth: &renderWidth, markdownStyle: &markdownStyle, configResult: &configResult, renderOptions: &renderOptions, yes: &yes, snapshotMessage: &snapshotMessage, title: &title, projectName: &projectName, projectDescription: &projectDescription, projectNotesPrefix: &projectNotesPrefix, storageRoot: &storageRoot, s3Bucket: &s3Bucket, s3Region: &s3Region, s3Prefix: &s3Prefix, s3Endpoint: &s3Endpoint, s3Profile: &s3Profile, s3AddressingStyle: &s3AddressingStyle, noteProject: &noteProject, noteGroup: &noteGroup, noteFolder: &noteFolder, noteKind: &noteKind, noteTags: &noteTags, noteTemplate: &noteTemplate, noteBody: &noteBody, noteFrom: &noteFrom, noteDir: &noteDir, noteSlug: &noteSlug, noteStatus: &noteStatus, noteUseStdin: &noteUseStdin, noteDryRun: &noteDryRun, noteOpen: &noteOpen, noteView: &noteView, noteDisplay: &noteDisplay, noteRefreshRendered: &noteRefreshRendered, noteSnapshot: &noteSnapshot, noteRuns: &noteRuns, noteListTag: &noteListTag, noteListProject: &noteListProject, noteListStatus: &noteListStatus, noteListSort: &noteListSort, noteListPathPrefix: &noteListPathPrefix, noteListProperties: &noteListProperties, noteStrictProperties: &noteStrictProperties, noteListCreatedAfter: &noteListCreatedAfter, noteListUpdatedBefore: &noteListUpdatedBefore, noteRecent: &noteRecent, noteLimit: &noteLimit, noteEditor: &noteEditor, noteHard: &noteHard, journalDate: &journalDate, journalPrev: &journalPrev, journalNext: &journalNext, templateSourcePath: &templateSourcePath, templateBody: &templateBody, templateUseStdin: &templateUseStdin, templateOverwrite: &templateOverwrite, templateEngine: &templateEngine, templateSaveRun: &templateSaveRun, templateRun: &templateRun, templateRuns: &templateRuns, renderKeep: &renderKeep, renderDryRun: &renderDryRun, templateVars: &templateVars, queryLazyIndex: &queryLazyIndex, queryCursor: &queryCursor, databaseViewQuery: &databaseViewQuery, databaseViewColumns: &databaseViewColumns, databaseViewLanguage: &databaseViewLanguage, databaseViewDisplay: &databaseViewDisplay, databaseViewGroupBy: &databaseViewGroupBy, databaseViewCalendar: &databaseViewCalendar, databaseViewBoardColumn: &databaseViewBoardColumn, databaseSchemaType: &databaseSchemaType, databaseSchemaValues: &databaseSchemaValues, syncTarget: &syncTarget, syncDryRun: &syncDryRun, syncBaseRevision: &syncBaseRevision, syncRemoteRevision: &syncRemoteRevision, syncPreview: &syncPreview, syncLimit: &syncLimit, syncLimitSet: &syncLimitSet, syncContentDiff: &syncContentDiff, syncProgress: &syncProgress, cloudEndpoint: &cloudEndpoint, cloudWorkspace: &cloudWorkspace, cloudDevice: &cloudDevice, cloudSecretRef: &cloudSecretRef, cloudEncryptionSecretRef: &cloudEncryptionSecretRef, staleAfter: &staleAfter, repairSave: &repairSave, repairPlanID: &repairPlanID, organizeSave: &organizeSave, searchLinkTarget: &searchLinkTarget, searchHasAttachment: &searchHasAttachment, searchCreatedAfter: &searchCreatedAfter, searchUpdatedAfter: &searchUpdatedAfter, searchAllowStale: &searchAllowStale, searchEngine: &searchEngine, searchLazyIndex: &searchLazyIndex, searchAt: &searchAt, searchChangedSince: &searchChangedSince, searchRevision: &searchRevision, searchIncludeDirty: &searchIncludeDirty, importConflict: &importConflict, importDryRun: &importDryRun, dashboardPort: &dashboardPort, backendName: &backendName, backendRoot: &backendRoot, backendRemote: &backendRemote, planFromPeriod: &planFromPeriod, planTaskReview: &planTaskReview, planDryRun: &planDryRun, planSave: &planSave, briefingTopic: &briefingTopic, briefingSource: &briefingSource, briefingLimit: &briefingLimit, briefingDryRun: &briefingDryRun, feishuWebhook: &feishuWebhook, feishuSecretRef: &feishuSecretRef, feishuTitle: &feishuTitle, feishuText: &feishuText, deliveryDryRun: &deliveryDryRun}
+	if commit == "" {
+		commit = "unknown"
+	}
+	if builtAt == "" {
+		builtAt = "unknown"
+	}
+	ctx := newCommandBuildContext(svc, ver)
+	ctx.commit, ctx.builtAt = commit, builtAt
 
 	cmd := &cobra.Command{
-		Use:           "pinax",
-		Short:         "Personal local knowledge CLI for Markdown",
+		Use: "pinax", Version: ver, Short: "Personal local knowledge CLI for Markdown",
 		Long:          "Pinax helps one person capture, find, organize, and protect a local Markdown knowledge base. Run pinax commands when you need optional advanced integrations.",
-		SilenceErrors: true,
-		SilenceUsage:  true,
-		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		SilenceErrors: true, SilenceUsage: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.HasPrefix(cmd.Name(), "__complete") {
+				cmd.Root().SetErr(io.Discard)
+				return nil
+			}
 			if cmd.Name() == "help" || cmd.CommandPath() == "pinax completion" {
 				return nil
 			}
-			if err := validateOutputMode(cmd, jsonMode, agentMode, eventsMode, explainMode); err != nil {
+			if err := validateOutputMode(cmd, *ctx.jsonMode, *ctx.agentMode, *ctx.eventsMode, *ctx.explainMode); err != nil {
 				return err
+			}
+			if shouldSkipConfigLoad(cmd) {
+				*ctx.renderOptions = output.RenderOptions{Style: "table", ColorMode: "auto", IsTerminal: isTerminalIO(cmd)}
+				return nil
 			}
 			return loadCommandConfig(cmd, &ctx)
 		},
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return cmd.Help()
-		},
+		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	cmd.CompletionOptions.HiddenDefaultCmd = true
-	cmd.PersistentFlags().BoolVar(&jsonMode, "json", false, "Emit a JSON envelope")
-	cmd.PersistentFlags().BoolVar(&agentMode, "agent", false, "Emit agent key=value output")
-	cmd.PersistentFlags().BoolVar(&eventsMode, "events", false, "Emit an NDJSON event stream")
-	cmd.PersistentFlags().BoolVar(&explainMode, "explain", false, "Emit an English reviewable explanation")
-	cmd.PersistentFlags().StringVar(&vaultPath, "vault", ".", "Pinax vault path")
+	pf := cmd.PersistentFlags()
+	pf.BoolVar(ctx.jsonMode, "json", false, "Emit a JSON envelope")
+	pf.BoolVar(ctx.agentMode, "agent", false, "Emit agent key=value output")
+	pf.BoolVar(ctx.eventsMode, "events", false, "Emit an NDJSON event stream")
+	pf.BoolVar(ctx.explainMode, "explain", false, "Emit an English reviewable explanation")
+	pf.StringVar(ctx.vaultPath, "vault", ".", "Pinax vault path")
+	pf.StringVar(ctx.apiURL, "api-url", "", "Remote Pinax API URL; also PINAX_API_URL")
+	pf.StringVar(ctx.connectionMode, "connection-mode", "", "Connection owner mode: local-vault, remote-service, or self-hosted-service")
+	pf.StringVar(ctx.apiToken, "api-token", "", "Remote Pinax API bearer token; prefer PINAX_API_TOKEN or --api-token-file")
+	pf.StringVar(ctx.apiTokenFile, "api-token-file", "", "Read remote Pinax API bearer token from a file")
+	pf.StringVar(ctx.colorMode, "color", "", "Human output color mode: auto, always, or never")
+	pf.StringVar(ctx.outputStyle, "output-style", "", "Human output layout: table or compact")
+	pf.StringVar(ctx.themeName, "theme", "", "Human output theme: pinax, mono, high-contrast, or custom")
+	pf.IntVar(ctx.renderWidth, "width", 0, "Human output width; 0 uses the configured default")
+	pf.StringVar(ctx.markdownStyle, "markdown-style", "", "Markdown render style: auto, ascii, dark, light, or notty")
 	_ = cmd.RegisterFlagCompletionFunc("vault", vaultFlagCompletion)
-	cmd.PersistentFlags().StringVar(&apiURL, "api-url", "", "Remote Pinax API URL; also PINAX_API_URL")
-	cmd.PersistentFlags().StringVar(&apiToken, "api-token", "", "Remote Pinax API bearer token; prefer PINAX_API_TOKEN or --api-token-file")
-	cmd.PersistentFlags().StringVar(&apiTokenFile, "api-token-file", "", "Read remote Pinax API bearer token from a file")
-	cmd.PersistentFlags().StringVar(&colorMode, "color", "", "Human output color mode: auto, always, or never")
-	cmd.PersistentFlags().StringVar(&outputStyle, "output-style", "", "Human output layout: table or compact")
-	cmd.PersistentFlags().StringVar(&themeName, "theme", "", "Human output theme: pinax, mono, high-contrast, or custom")
-	cmd.PersistentFlags().IntVar(&renderWidth, "width", 0, "Human output width; 0 uses the configured default")
-	cmd.PersistentFlags().StringVar(&markdownStyle, "markdown-style", "", "Markdown render style: auto, ascii, dark, light, or notty")
-	_ = cmd.RegisterFlagCompletionFunc("color", staticCompletion("color", "auto", "always", "never"))
-	_ = cmd.RegisterFlagCompletionFunc("output-style", staticCompletion("output-style", "table", "compact"))
-	_ = cmd.RegisterFlagCompletionFunc("theme", staticCompletion("theme", "pinax", "mono", "high-contrast", "custom"))
-	_ = cmd.RegisterFlagCompletionFunc("markdown-style", staticCompletion("markdown-style", "auto", "ascii", "dark", "light", "notty"))
+	for name, vals := range map[string][]string{
+		"color": {"auto", "always", "never"}, "output-style": {"table", "compact"},
+		"theme": {"pinax", "mono", "high-contrast", "custom"}, "markdown-style": {"auto", "ascii", "dark", "light", "notty"},
+		"connection-mode": {"local-vault", "remote-service", "self-hosted-service"},
+	} {
+		_ = cmd.RegisterFlagCompletionFunc(name, staticCompletion(name, vals...))
+	}
 	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		return renderCommandError(cmd, selectedMode(jsonMode, agentMode, eventsMode, explainMode), "cli.flag", "flag_error", err.Error(), cmd.CommandPath()+" --help")
+		if cmd.Name() == "serve" && cmd.Parent() != nil && cmd.Parent().Name() == "api" && rawArgsEnableSupervisedSession(cmd, os.Args[1:]) {
+			return sessionPreRunError(cmd, "flag_error", "The command line arguments could not be parsed", cmd.CommandPath()+" --help", err)
+		}
+		return renderCommandError(cmd, ctx.outputMode(), "cli.flag", "flag_error", err.Error(), cmd.CommandPath()+" --help")
 	})
 
-	addConfigCommands(cmd, ctx)
-
-	addVersionCommands(cmd, ctx)
-	addBackupCommands(cmd, ctx)
-	addAssetCommands(cmd, ctx)
-	addPromptCommands(cmd, ctx)
-	addCollectionCommands(cmd, ctx)
-	addGraphCommands(cmd, ctx)
-	addPublishCommands(cmd, ctx)
-	addShareCommands(cmd, ctx)
-	addPluginCommands(cmd, ctx)
-
-	addVaultCommands(cmd, ctx)
-	addRecordCommands(cmd, ctx)
-	addActivityCommands(cmd, ctx)
-	addMonitorCommands(cmd, ctx)
-
-	addJournalCommands(cmd, ctx)
-
-	addInboxCommands(cmd, ctx)
-	addDraftCommands(cmd, ctx)
-	addDimensionRootCommands(cmd, ctx)
-	addViewCommands(cmd, ctx)
-	addFolderCommands(cmd, ctx)
-
-	addNoteCommands(cmd, ctx)
-
-	addSearchCommand(cmd, ctx)
-	addMemoryCommands(cmd, ctx)
-	addBrainCommands(cmd, ctx)
-	addAgentCommands(cmd, ctx)
-	addContinueCommands(cmd, ctx)
-	addReviewCommands(cmd, ctx)
-	addQueryCommands(cmd, ctx)
-	addDataviewCommands(cmd, ctx)
-	addDatabaseCommands(cmd, ctx)
-	addImportExportCommands(cmd, ctx)
-
-	addProjectCommands(cmd, ctx)
-	addTrashCommands(cmd, ctx)
-	addTaskCommands(cmd, ctx)
-
-	addStorageCommands(cmd, ctx)
-	addAPICommands(cmd, ctx)
-	addProfileCommands(cmd, ctx)
-
-	addTemplateCommands(cmd, ctx)
-
-	addIndexCommands(cmd, ctx)
-
-	addBriefingCommands(cmd, ctx)
-	addCapsaCommands(cmd, ctx)
-
-	addSyncCommands(cmd, ctx)
-
-	addMetadataRepairOrganizeCommands(cmd, ctx)
-
-	addProofCommands(cmd, ctx)
-
-	addPlanningCommands(cmd, ctx)
-	addBackendCommands(cmd, ctx)
-
-	addMCPCommands(cmd, ctx)
-	addCommandsCommand(cmd, ctx)
-
-	installRemoteMode(cmd, ctx)
-
+	for _, add := range []commandBuilder{
+		addConfigCommands, addOperationCommands, addVersionCommands, addBackupCommands, addAssetCommands,
+		addPromptCommands, addGraphCommands, addVaultCommands, addRecordCommands, addJournalCommands,
+		addInboxCommands, addDraftCommands, addDimensionRootCommands, addViewCommands, addFolderCommands,
+		addNoteCommands, addSearchCommand, addBrowseCommand, addQueryCommands, addDataviewCommands,
+		addDatabaseCommands, addImportExportCommands, addProjectCommands,
+		addTrashCommands, addStorageCommands, addAPICommands, addTemplateCommands,
+		addIndexCommands, addCapsaCommands, addSyncCommands, addMetadataRepairOrganizeCommands,
+		addBackendCommands, addMCPCommands, addCommandsCommand,
+	} {
+		add(cmd, ctx)
+	}
+	registerV5OpCLI(cmd, ctx)
 	annotateRootHelpGroups(cmd)
 	annotateRootHelpVisibility(cmd)
 	applyHelpTemplate(cmd)
@@ -336,89 +213,57 @@ func NewRootCommandWithDeps(deps Deps) *cobra.Command {
 }
 
 func annotateRootHelpGroups(cmd *cobra.Command) {
-	groups := map[string]string{
-		"init":       "Start here",
-		"vault":      "Start here",
-		"project":    "Find and organize",
-		"trash":      "Local vault",
-		"task":       "Local vault",
-		"record":     "Local vault",
-		"activity":   "Configuration and maintenance",
-		"note":       "Capture and write",
-		"journal":    "Capture and write",
-		"inbox":      "Capture and write",
-		"draft":      "Note workflows",
-		"template":   "Note workflows",
-		"import":     "Note workflows",
-		"export":     "Note workflows",
-		"search":     "Find and organize",
-		"memory":     "Organization and search",
-		"brain":      "Organization and search",
-		"agent":      "Organization and search",
-		"continue":   "Organization and search",
-		"review":     "Organization and search",
-		"graph":      "Organization and search",
-		"dataview":   "Organization and search",
-		"proof":      "Organization and search",
-		"view":       "Organization and search",
-		"folder":     "Organization and search",
-		"query":      "Organization and search",
-		"database":   "Organization and search",
-		"organize":   "Organization and search",
-		"metadata":   "Organization and search",
-		"repair":     "Organization and search",
-		"plan":       "Automation and integrations",
-		"prompt":     "Automation and integrations",
-		"collection": "Automation and integrations",
-		"briefing":   "Automation and integrations",
-		"capsa":      "Automation and integrations",
-		"sync":       "Automation and integrations",
-		"backend":    "Automation and integrations",
-		"cloud":      "Automation and integrations",
-		"publish":    "Automation and integrations",
-		"share":      "Automation and integrations",
-		"plugin":     "Automation and integrations",
-		"api":        "Automation and integrations",
-		"token":      "Automation and integrations",
-		"profile":    "Automation and integrations",
-		"mcp":        "Automation and integrations",
-		"git":        "Automation and integrations",
-		"config":     "Configuration and maintenance",
-		"monitor":    "Configuration and maintenance",
-		"storage":    "Configuration and maintenance",
-		"index":      "Configuration and maintenance",
-		"asset":      "Configuration and maintenance",
-		"backup":     "Local safety",
-		"version":    "Configuration and maintenance",
-		"commands":   "More commands",
-		"completion": "Configuration and maintenance",
+	groups := map[string]string{}
+	for g, names := range map[string][]string{
+		"Start here":                    {"init", "vault", "docs"},
+		"Find and organize":             {"project", "search"},
+		"Local vault":                   {"trash", "task", "record"},
+		"Capture and write":             {"note", "journal", "inbox"},
+		"Note workflows":                {"draft", "template", "import", "export"},
+		"Organization and search":       {"memory", "brain", "agent", "continue", "review", "graph", "dataview", "proof", "view", "folder", "query", "database", "organize", "metadata", "repair", "pipeline"},
+		"Automation and integrations":   {"knowledge", "plan", "prompt", "collection", "briefing", "capsa", "sync", "backend", "cloud", "publish", "share", "plugin", "api", "token", "profile", "mcp", "git"},
+		"Configuration and maintenance": {"activity", "config", "connection", "monitor", "storage", "index", "asset", "version", "update", "completion"},
+		"Local safety":                  {"backup"},
+		"More commands":                 {"commands"},
+	} {
+		for _, n := range names {
+			groups[n] = g
+		}
 	}
-	for _, child := range cmd.Commands() {
-		group, ok := groups[child.Name()]
-		if !ok {
-			continue
+	for _, ch := range cmd.Commands() {
+		if g, ok := groups[ch.Name()]; ok {
+			if ch.Annotations == nil {
+				ch.Annotations = map[string]string{}
+			}
+			ch.Annotations[rootHelpGroupAnnotation] = g
 		}
-		if child.Annotations == nil {
-			child.Annotations = map[string]string{}
-		}
-		child.Annotations[rootHelpGroupAnnotation] = group
 	}
 }
 
-func annotateRootHelpVisibility(cmd *cobra.Command) {
-	core := map[string]bool{
-		"init": true, "vault": true, "note": true, "inbox": true, "journal": true,
-		"search": true, "project": true, "backup": true, "commands": true,
+func shouldSkipConfigLoad(cmd *cobra.Command) bool {
+	p := cmd.CommandPath()
+	for _, prefix := range []string{
+		"pinax version", "pinax provider", "pinax channel", "pinax model",
+		"pinax doctor", "pinax completion", "pinax mcp doctor",
+	} {
+		if p == prefix || strings.HasPrefix(p, prefix+" ") {
+			return true
+		}
 	}
-	for _, child := range cmd.Commands() {
-		if child.Annotations == nil {
-			child.Annotations = map[string]string{}
+	return false
+}
+
+func annotateRootHelpVisibility(cmd *cobra.Command) {
+	core := map[string]bool{"init": true, "vault": true, "note": true, "inbox": true, "journal": true, "search": true, "project": true, "backup": true, "commands": true}
+	for _, ch := range cmd.Commands() {
+		if ch.Annotations == nil {
+			ch.Annotations = map[string]string{}
 		}
-		visibility := rootHelpVisibilityAdvanced
-		if core[child.Name()] {
-			visibility = rootHelpVisibilityCore
+		if core[ch.Name()] {
+			ch.Annotations[rootHelpVisibilityAnnotation] = rootHelpVisibilityCore
+		} else {
+			ch.Annotations[rootHelpVisibilityAnnotation] = rootHelpVisibilityAdvanced
 		}
-		child.Annotations[rootHelpVisibilityAnnotation] = visibility
 	}
 }
 
@@ -426,63 +271,56 @@ func groupedCommandHelp(cmd *cobra.Command) []helpCommandGroup {
 	if cmd.CommandPath() != "pinax" {
 		return nil
 	}
-	order := []string{"Start here", "Capture and write", "Find and organize", "Local safety", "More commands"}
-	groups := make(map[string][]*cobra.Command, len(order))
-	for _, child := range cmd.Commands() {
-		if !child.IsAvailableCommand() || child.Annotations[rootHelpVisibilityAnnotation] != rootHelpVisibilityCore {
+	order := []string{"Start here", "Capture and write", "Find and organize", "Local safety", "More commands", "Other"}
+	groups := map[string][]*cobra.Command{}
+	for _, ch := range cmd.Commands() {
+		if !ch.IsAvailableCommand() || ch.Annotations[rootHelpVisibilityAnnotation] != rootHelpVisibilityCore {
 			continue
 		}
-		group := child.Annotations[rootHelpGroupAnnotation]
-		if group == "" && child.Name() == "completion" {
-			group = "Configuration and maintenance"
+		g := ch.Annotations[rootHelpGroupAnnotation]
+		if g == "" && ch.Name() == "completion" {
+			g = "Configuration and maintenance"
 		}
-		if group == "" {
-			group = "Other"
+		if g == "" {
+			g = "Other"
 		}
-		groups[group] = append(groups[group], child)
+		groups[g] = append(groups[g], ch)
 	}
-	result := make([]helpCommandGroup, 0, len(order))
-	for _, title := range order {
-		if len(groups[title]) == 0 {
-			continue
+	var out []helpCommandGroup
+	for _, t := range order {
+		if len(groups[t]) > 0 {
+			out = append(out, helpCommandGroup{Title: t, Commands: groups[t]})
 		}
-		result = append(result, helpCommandGroup{Title: title, Commands: groups[title]})
-		delete(groups, title)
 	}
-	if len(groups["Other"]) > 0 {
-		result = append(result, helpCommandGroup{Title: "Other", Commands: groups["Other"]})
-	}
-	return result
+	return out
 }
 
-// helpTemplateFuncsOnce guards cobra.AddTemplateFunc: it mutates a package
-// global template-func map, so concurrent root-command construction (parallel
-// tests, in-process API servers) crashes with concurrent map writes.
 var helpTemplateFuncsOnce sync.Once
 
 func applyHelpTemplate(cmd *cobra.Command) {
 	helpTemplateFuncsOnce.Do(func() {
 		cobra.AddTemplateFunc("groupedCommandHelp", groupedCommandHelp)
-		cobra.AddTemplateFunc("helpLocalFlagUsages", helpLocalFlagUsages)
-		cobra.AddTemplateFunc("helpInheritedFlagUsages", helpInheritedFlagUsages)
+		cobra.AddTemplateFunc("helpLocalFlagUsages", func(c *cobra.Command) string {
+			if c.CommandPath() == "pinax" {
+				return personalFlagUsages(c.LocalFlags())
+			}
+			return c.LocalFlags().FlagUsages()
+		})
+		cobra.AddTemplateFunc("helpInheritedFlagUsages", func(c *cobra.Command) string {
+			if isPersonalHelpCommand(c) {
+				return personalFlagUsages(c.InheritedFlags())
+			}
+			return c.InheritedFlags().FlagUsages()
+		})
 	})
-	applyHelpTemplateRecursive(cmd)
-}
-
-func helpLocalFlagUsages(cmd *cobra.Command) string {
-	flags := cmd.LocalFlags()
-	if cmd.CommandPath() == "pinax" {
-		return personalFlagUsages(flags)
+	var set func(*cobra.Command)
+	set = func(c *cobra.Command) {
+		c.SetHelpTemplate(pinaxHelpTemplate)
+		for _, ch := range c.Commands() {
+			set(ch)
+		}
 	}
-	return flags.FlagUsages()
-}
-
-func helpInheritedFlagUsages(cmd *cobra.Command) string {
-	flags := cmd.InheritedFlags()
-	if isPersonalHelpCommand(cmd) {
-		return personalFlagUsages(flags)
-	}
-	return flags.FlagUsages()
+	set(cmd)
 }
 
 func isPersonalHelpCommand(cmd *cobra.Command) bool {
@@ -497,54 +335,47 @@ func isPersonalHelpCommand(cmd *cobra.Command) bool {
 }
 
 func personalFlagUsages(flags *pflag.FlagSet) string {
-	allowed := map[string]bool{
-		"agent": true, "events": true, "explain": true, "help": true, "json": true, "output-style": true, "vault": true,
-	}
+	allowed := map[string]bool{"agent": true, "events": true, "explain": true, "help": true, "json": true, "output-style": true, "vault": true}
 	filtered := pflag.NewFlagSet("personal-help", pflag.ContinueOnError)
-	flags.VisitAll(func(flag *pflag.Flag) {
-		if allowed[flag.Name] {
-			filtered.AddFlag(flag)
+	flags.VisitAll(func(f *pflag.Flag) {
+		if allowed[f.Name] {
+			filtered.AddFlag(f)
 		}
 	})
 	return filtered.FlagUsages()
 }
 
-func applyHelpTemplateRecursive(cmd *cobra.Command) {
-	cmd.SetHelpTemplate(pinaxHelpTemplate)
-	for _, child := range cmd.Commands() {
-		applyHelpTemplateRecursive(child)
-	}
-}
-
 func loadCommandConfig(cmd *cobra.Command, ctx *commandBuildContext) error {
-	registryPaths := vaultregistry.DefaultPaths()
+	regPaths := vaultregistry.DefaultPaths()
 	flags := explicitConfigFlags(cmd)
-	initUsesCurrentDirDefault := cmd.CommandPath() == "pinax init" && flags["vault"] == ""
-	if _, explicitVault := flags["vault"]; !initUsesCurrentDirDefault && !explicitVault && strings.TrimSpace(os.Getenv("PINAX_VAULT")) == "" && strings.TrimSpace(*ctx.vaultPath) == "." {
+	initUsesCurrent := cmd.CommandPath() == "pinax init" && flags["vault"] == ""
+	if _, explicit := flags["vault"]; !initUsesCurrent && !explicit && strings.TrimSpace(os.Getenv("PINAX_VAULT")) == "" && strings.TrimSpace(*ctx.vaultPath) == "." {
 		userPaths := pinaxconfig.ResolvePaths(pinaxconfig.PathOptions{XDGConfigHome: os.Getenv("XDG_CONFIG_HOME")})
-		userOnly, err := pinaxconfig.Load(pinaxconfig.LoadOptions{UserConfigPath: userPaths.User})
-		if err == nil && strings.TrimSpace(userOnly.Config.Vault) != "" {
-			*ctx.vaultPath = userOnly.Config.Vault
-		} else if alias := vaultregistry.DefaultAlias(registryPaths); alias != "" {
+		if u, err := pinaxconfig.Load(pinaxconfig.LoadOptions{UserConfigPath: userPaths.User}); err == nil && strings.TrimSpace(u.Config.Vault) != "" {
+			*ctx.vaultPath = u.Config.Vault
+		} else if alias := vaultregistry.DefaultAlias(regPaths); alias != "" {
 			*ctx.vaultPath = alias
 		}
 	}
-	if resolved, _, err := vaultregistry.ResolveSelector(registryPaths, *ctx.vaultPath); err == nil && !vaultregistry.IsRemoteSelector(resolved) {
+	if resolved, _, err := vaultregistry.ResolveSelector(regPaths, *ctx.vaultPath); err == nil {
 		*ctx.vaultPath = resolved
 	}
 	paths := pinaxconfig.ResolvePaths(pinaxconfig.PathOptions{VaultPath: *ctx.vaultPath, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME")})
-	// Cobra/pflag defaults do not mean the user chose a value explicitly; do not blindly BindPFlag or flag defaults will override user/project config.
 	result, err := pinaxconfig.Load(pinaxconfig.LoadOptions{VaultPath: *ctx.vaultPath, UserConfigPath: paths.User, ProjectConfigPath: paths.Project, ExplicitFlags: flags})
 	if err != nil {
+		if isSupervisedSessionCmd(cmd) {
+			code := pinaxconfig.ErrorCode(err)
+			if code == "" {
+				code = "config_error"
+			}
+			return sessionPreRunError(cmd, code, "The command configuration could not be loaded", "Fix the reported configuration field and retry", err)
+		}
 		return renderConfigError(cmd, ctx.outputMode(), err)
 	}
-	if initUsesCurrentDirDefault {
+	if initUsesCurrent {
 		result.Config.Vault = *ctx.vaultPath
 	}
-	if resolved, _, err := vaultregistry.ResolveSelector(registryPaths, result.Config.Vault); err == nil {
-		if vaultregistry.IsRemoteSelector(resolved) {
-			return renderCommandError(cmd, ctx.outputMode(), "vault.select", "remote_vault_readonly", "remote vault selectors are discovery-only and cannot be used as a local vault", "Run pinax vault remote list, then sync or register a local vault path")
-		}
+	if resolved, _, err := vaultregistry.ResolveSelector(regPaths, result.Config.Vault); err == nil {
 		result.Config.Vault = resolved
 	}
 	*ctx.configResult = result
@@ -561,24 +392,22 @@ func loadCommandConfig(cmd *cobra.Command, ctx *commandBuildContext) error {
 
 func explicitConfigFlags(cmd *cobra.Command) map[string]string {
 	flags := map[string]string{}
-	add := func(flagName, key string) {
-		flag := cmd.Flags().Lookup(flagName)
-		if flag == nil {
-			flag = cmd.InheritedFlags().Lookup(flagName)
+	for _, pair := range [][2]string{
+		{"vault", "vault"}, {"api-url", "remote.api_url"}, {"connection-mode", "remote.mode"},
+		{"color", "output.color"}, {"output-style", "output.style"}, {"theme", "output.theme"},
+		{"width", "output.width"}, {"markdown-style", "output.markdown.style"},
+	} {
+		if pair[0] == "theme" && cmd.CommandPath() == "pinax publish profile init" {
+			continue
 		}
-		if flag != nil && flag.Changed {
-			flags[key] = flag.Value.String()
+		f := cmd.Flags().Lookup(pair[0])
+		if f == nil {
+			f = cmd.InheritedFlags().Lookup(pair[0])
+		}
+		if f != nil && f.Changed {
+			flags[pair[1]] = f.Value.String()
 		}
 	}
-	add("vault", "vault")
-	add("api-url", "remote.api_url")
-	add("color", "output.color")
-	add("output-style", "output.style")
-	if cmd.CommandPath() != "pinax publish profile init" {
-		add("theme", "output.theme")
-	}
-	add("width", "output.width")
-	add("markdown-style", "output.markdown.style")
 	return flags
 }
 
@@ -591,16 +420,12 @@ func renderConfigError(cmd *cobra.Command, mode output.Mode, err error) error {
 }
 
 func parseDurationDays(value string) (time.Duration, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
+	if value = strings.TrimSpace(value); value == "" {
 		return 90 * 24 * time.Hour, nil
 	}
-	if strings.HasSuffix(value, "d") {
-		days, err := time.ParseDuration(strings.TrimSuffix(value, "d") + "h")
-		if err != nil {
-			return 0, err
-		}
-		return days * 24, nil
+	if days, ok := strings.CutSuffix(value, "d"); ok {
+		d, err := time.ParseDuration(days + "h")
+		return d * 24, err
 	}
 	return time.ParseDuration(value)
 }
@@ -620,268 +445,125 @@ func selectedMode(jsonMode, agentMode, eventsMode, explainMode bool) output.Mode
 	}
 }
 
+func isSupervisedSessionCmd(cmd *cobra.Command) bool {
+	if cmd.Name() != "serve" || cmd.Parent() == nil || cmd.Parent().Name() != "api" {
+		return false
+	}
+	if enabled, err := cmd.Flags().GetBool("session-stdin"); err == nil && cmd.Flags().Changed("session-stdin") {
+		return enabled
+	}
+	return rawArgsEnableSupervisedSession(cmd, os.Args[1:])
+}
+
+func rawArgsEnableSupervisedSession(cmd *cobra.Command, args []string) bool {
+	consumesValue := map[string]bool{}
+	cmd.Flags().VisitAll(func(f *pflag.Flag) {
+		if f.Value.Type() != "bool" {
+			consumesValue["--"+f.Name] = true
+		}
+	})
+	enabled := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "--") {
+			continue
+		}
+		name, inline, hasInline := strings.Cut(arg, "=")
+		if name == "--session-stdin" {
+			if hasInline {
+				if v, err := strconv.ParseBool(inline); err == nil {
+					enabled = v
+				}
+			} else {
+				enabled = true
+			}
+			continue
+		}
+		if consumesValue[name] && !hasInline {
+			i++
+		}
+	}
+	return enabled
+}
+
+func sessionPreRunError(cmd *cobra.Command, code, message, hint string, detail error) error {
+	_ = api.WriteSessionError(cmd.OutOrStdout(), code, message)
+	if detail != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s (%v); %s\n", code, message, detail, hint)
+	} else {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s; %s\n", code, message, hint)
+	}
+	return &domain.CommandError{Code: code, Message: message, Hint: hint}
+}
+
 func validateOutputMode(cmd *cobra.Command, jsonMode, agentMode, eventsMode, explainMode bool) error {
 	selected := 0
-	for _, enabled := range []bool{jsonMode, agentMode, eventsMode, explainMode} {
-		if enabled {
+	for _, on := range []bool{jsonMode, agentMode, eventsMode, explainMode} {
+		if on {
 			selected++
 		}
 	}
 	if selected <= 1 {
 		return nil
 	}
-	errMode := selectedMode(jsonMode, agentMode, eventsMode, explainMode)
-	return renderCommandError(cmd, errMode, "cli.output_mode", "output_mode_conflict", "Choose only one output mode", "Keep only one output mode: --json, --agent, --events, or --explain")
+	const msg, hint = "Choose only one output mode", "Keep only one output mode: --json, --agent, --events, or --explain"
+	if isSupervisedSessionCmd(cmd) {
+		return sessionPreRunError(cmd, "output_mode_conflict", msg, hint, nil)
+	}
+	return renderCommandError(cmd, selectedMode(jsonMode, agentMode, eventsMode, explainMode), "cli.output_mode", "output_mode_conflict", msg, hint)
 }
 
 func renderCommandError(cmd *cobra.Command, mode output.Mode, command, code, message, hint string) error {
 	err := &domain.CommandError{Code: code, Message: message, Hint: hint}
-	projection := domain.NewErrorProjection(command, err)
-	projection.Actions = []domain.Action{{Name: "help", Command: hint}}
-	return renderProjection(cmd.OutOrStdout(), mode, projection, err)
+	p := domain.NewErrorProjection(command, err)
+	p.Actions = []domain.Action{{Name: "help", Command: hint}}
+	return renderProjection(cmd.OutOrStdout(), mode, p, err)
 }
 
 func splitKeyValueVars(values []string) (map[string]string, *domain.CommandError) {
 	vars := map[string]string{}
-	for _, value := range values {
-		key, val, ok := strings.Cut(value, "=")
-		key = strings.TrimSpace(key)
-		if !ok || key == "" {
+	for _, v := range values {
+		k, val, ok := strings.Cut(v, "=")
+		if k = strings.TrimSpace(k); !ok || k == "" {
 			return nil, &domain.CommandError{Code: "template_variable_invalid", Message: "Template variables must use key=value", Hint: "Use --var client=Acme"}
 		}
-		vars[key] = val
+		vars[k] = val
 	}
 	return vars, nil
 }
 
 func splitCSV(value string) []string {
-	parts := strings.Split(value, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, part)
+	var out []string
+	for _, p := range strings.Split(value, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
 		}
 	}
 	return out
 }
 
-func (ctx commandBuildContext) renderProjection(cmd *cobra.Command, projection domain.Projection, err error) error {
-	return renderProjectionWithOptions(cmd.OutOrStdout(), ctx.outputMode(), *ctx.renderOptions, projection, err)
+func (ctx commandBuildContext) renderProjection(cmd *cobra.Command, p domain.Projection, err error) error {
+	return renderProjectionWithOptions(cmd.OutOrStdout(), ctx.outputMode(), *ctx.renderOptions, p, err)
 }
 
-func renderProjection(w io.Writer, mode output.Mode, projection domain.Projection, err error) error {
-	return renderProjectionWithOptions(w, mode, output.RenderOptions{}, projection, err)
-}
-
-func installRemoteMode(root *cobra.Command, ctx commandBuildContext) {
-	var wrap func(*cobra.Command)
-	wrap = func(c *cobra.Command) {
-		if c.RunE != nil {
-			localRun := c.RunE
-			c.RunE = func(cmd *cobra.Command, args []string) error {
-				apiURL, source := remoteAPIURLSource(cmd, ctx)
-				if apiURL == "" || remoteModeLocalCommand(cmd, source) {
-					return localRun(cmd, args)
-				}
-				return runRemoteCommand(cmd, args, ctx)
-			}
-		}
-		for _, child := range c.Commands() {
-			wrap(child)
-		}
-	}
-	wrap(root)
-}
-
-var errRemoteTokenConflict = errors.New("remote token source conflict")
-
-func runRemoteCommand(cmd *cobra.Command, args []string, ctx commandBuildContext) error {
-	if vaultFlag := cmd.Root().PersistentFlags().Lookup("vault"); vaultFlag != nil && vaultFlag.Changed {
-		return renderCommandError(cmd, ctx.outputMode(), "remote.api", "remote_vault_conflict", "Remote API mode cannot be combined with an explicit --vault", "Remove --vault or omit --api-url")
-	}
-	rpc, ok := remoteRPCRequestForCommand(cmd, args)
-	if !ok {
-		return renderCommandError(cmd, ctx.outputMode(), "remote.api", "remote_command_unsupported", "Command is not supported by remote API mode", "Run pinax api routes to list supported remote commands")
-	}
-	token, err := remoteAPIToken(ctx)
-	if errors.Is(err, errRemoteTokenConflict) {
-		return renderCommandError(cmd, ctx.outputMode(), "remote.api", "remote_token_conflict", "Choose only one remote API token source", "Use only one of --api-token, --api-token-file, PINAX_API_TOKEN, or PINAX_API_TOKEN_FILE")
-	}
-	if err != nil {
-		return renderCommandError(cmd, ctx.outputMode(), "remote.api", "remote_api_token_unreadable", "Remote API token file could not be read", "Check --api-token-file permissions")
-	}
-	client := remoteapi.NewClient(remoteapi.Config{BaseURL: remoteAPIURL(ctx), Token: token})
-	projection, callErr := client.Call(cmd.Context(), rpc)
-	return ctx.renderProjection(cmd, projection, callErr)
-}
-
-func remoteAPIURL(ctx commandBuildContext) string {
-	url, _ := remoteAPIURLSource(nil, ctx)
-	return url
-}
-
-func remoteAPIURLSource(cmd *cobra.Command, ctx commandBuildContext) (string, string) {
-	if ctx.apiURL != nil && strings.TrimSpace(*ctx.apiURL) != "" {
-		if cmd == nil {
-			return strings.TrimSpace(*ctx.apiURL), "flag"
-		}
-		if flag := cmd.Root().PersistentFlags().Lookup("api-url"); flag != nil && flag.Changed {
-			return strings.TrimSpace(*ctx.apiURL), "flag"
-		}
-	}
-	if value := strings.TrimSpace(os.Getenv("PINAX_API_URL")); value != "" {
-		return value, "env"
-	}
-	if ctx.configResult != nil {
-		if value := strings.TrimSpace(ctx.configResult.Config.Remote.APIURL); value != "" {
-			return value, "config"
-		}
-	}
-	return "", ""
-}
-
-func remoteModeLocalCommand(cmd *cobra.Command, source string) bool {
-	path := strings.TrimPrefix(cmd.CommandPath(), "pinax ")
-	if path == "pinax" {
-		return true
-	}
-	root, _, _ := strings.Cut(path, " ")
-	if root == "backup" || root == "capsa" || root == "sync" || root == "commands" {
-		return true
-	}
-	if source != "config" {
-		return false
-	}
-	switch root {
-	case "api", "backup", "commands", "config", "token", "profile", "vault", "completion", "help":
-		return true
-	default:
-		return false
-	}
-}
-
-type RemoteCommandCoverageEntry struct {
-	CommandPath string
-	Status      string
-	Reason      string
-	RPCMethod   string
-}
-
-func RemoteCommandCoverage(root *cobra.Command) []RemoteCommandCoverageEntry {
-	entries := []RemoteCommandCoverageEntry{}
-	var walk func(*cobra.Command)
-	walk = func(cmd *cobra.Command) {
-		if cmd.IsAvailableCommand() && cmd.Runnable() {
-			entries = append(entries, classifyRemoteCommand(cmd.CommandPath()))
-		}
-		for _, child := range cmd.Commands() {
-			walk(child)
-		}
-	}
-	walk(root)
-	sort.Slice(entries, func(i, j int) bool { return entries[i].CommandPath < entries[j].CommandPath })
-	return entries
-}
-
-func classifyRemoteCommand(commandPath string) RemoteCommandCoverageEntry {
-	rel := strings.TrimPrefix(commandPath, "pinax ")
-	if rel == "pinax" {
-		return RemoteCommandCoverageEntry{CommandPath: commandPath, Status: "local_only", Reason: "root_help"}
-	}
-	if method, ok := remoteSupportedRPCMethods()[rel]; ok {
-		return RemoteCommandCoverageEntry{CommandPath: commandPath, Status: "remote_supported", RPCMethod: method}
-	}
-	root, _, _ := strings.Cut(rel, " ")
-	switch root {
-	case "api", "backup", "commands", "config", "token", "profile", "vault", "completion", "help":
-		return RemoteCommandCoverageEntry{CommandPath: commandPath, Status: "local_only", Reason: "local_runtime_or_configuration"}
-	case "cloud", "sync":
-		return RemoteCommandCoverageEntry{CommandPath: commandPath, Status: "local_only", Reason: "cloud_sync_runs_locally"}
-	default:
-		return RemoteCommandCoverageEntry{CommandPath: commandPath, Status: "unsupported", Reason: "not_in_remote_capability_registry"}
-	}
-}
-
-func remoteAPIToken(ctx commandBuildContext) (string, error) {
-	flagToken := ""
-	if ctx.apiToken != nil {
-		flagToken = strings.TrimSpace(*ctx.apiToken)
-	}
-	flagTokenFile := ""
-	if ctx.apiTokenFile != nil {
-		flagTokenFile = strings.TrimSpace(*ctx.apiTokenFile)
-	}
-	envToken := strings.TrimSpace(os.Getenv("PINAX_API_TOKEN"))
-	envTokenFile := strings.TrimSpace(os.Getenv("PINAX_API_TOKEN_FILE"))
-	sources := 0
-	for _, value := range []string{flagToken, flagTokenFile, envToken, envTokenFile} {
-		if value != "" {
-			sources++
-		}
-	}
-	if sources > 1 {
-		return "", errRemoteTokenConflict
-	}
-	if flagToken != "" {
-		return flagToken, nil
-	}
-	if flagTokenFile != "" {
-		return readRemoteAPITokenFile(flagTokenFile)
-	}
-	if envToken != "" {
-		return envToken, nil
-	}
-	if envTokenFile != "" {
-		return readRemoteAPITokenFile(envTokenFile)
-	}
-	return "", nil
-}
-
-func readRemoteAPITokenFile(path string) (string, error) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(content)), nil
+func renderProjection(w io.Writer, mode output.Mode, p domain.Projection, err error) error {
+	return renderProjectionWithOptions(w, mode, output.RenderOptions{}, p, err)
 }
 
 func stringFlag(cmd *cobra.Command, name string) string {
-	flag := cmd.Flags().Lookup(name)
-	if flag == nil {
-		return ""
+	if f := cmd.Flags().Lookup(name); f != nil {
+		return f.Value.String()
 	}
-	return flag.Value.String()
+	return ""
 }
+func boolFlag(cmd *cobra.Command, name string) bool { return stringFlag(cmd, name) == "true" }
 
-func boolFlag(cmd *cobra.Command, name string) bool {
-	return stringFlag(cmd, name) == "true"
-}
-
-func intFlag(cmd *cobra.Command, name string) int {
-	value := stringFlag(cmd, name)
-	if value == "" {
-		return 0
-	}
-	var parsed int
-	_, _ = fmt.Sscanf(value, "%d", &parsed)
-	return parsed
-}
-
-func stringArrayFlag(cmd *cobra.Command, name string) []string {
-	flag := cmd.Flags().Lookup(name)
-	if flag == nil {
-		return nil
-	}
-	if value, ok := flag.Value.(interface{ GetSlice() []string }); ok {
-		return value.GetSlice()
-	}
-	return nil
-}
-
-func renderProjectionWithOptions(w io.Writer, mode output.Mode, opts output.RenderOptions, projection domain.Projection, err error) error {
-	if renderErr := output.RenderWithOptions(w, mode, projection, opts); renderErr != nil {
-		return renderErr
+func renderProjectionWithOptions(w io.Writer, mode output.Mode, opts output.RenderOptions, p domain.Projection, err error) error {
+	if rErr := output.RenderWithOptions(w, mode, p, opts); rErr != nil {
+		return rErr
 	}
 	return err
 }
@@ -892,584 +574,134 @@ func isTerminalIO(cmd *cobra.Command) bool {
 	return inOK && outOK && term.IsTerminal(int(in.Fd())) && term.IsTerminal(int(out.Fd()))
 }
 
-func isoWeekDate(key string) (time.Time, error) {
-	var year int
-	var week int
-	if _, err := fmt.Sscanf(key, "%d-W%d", &year, &week); err != nil {
-		return time.Time{}, err
-	}
-	jan4 := time.Date(year, 1, 4, 0, 0, 0, 0, time.UTC)
-	monday := jan4.AddDate(0, 0, -int(jan4.Weekday()+6)%7)
-	return monday.AddDate(0, 0, (week-1)*7), nil
+type commandBuildContext struct {
+	svc                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                *app.Service
+	version, commit, builtAt                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           string
+	configResult                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       *pinaxconfig.LoadResult
+	renderOptions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      *output.RenderOptions
+	jsonMode, agentMode, eventsMode, explainMode, yes, noteUseStdin, noteDryRun, noteOpen, noteRefreshRendered, noteRuns, metadataTrustFields, searchFacets, noteStrictProperties, noteRecent, noteHard, journalPrev, journalNext, templateUseStdin, templateOverwrite, templateRuns, renderDryRun, queryLazyIndex, syncDryRun, syncLimitSet, syncContentDiff, repairSave, organizeSave, searchHasAttachment, searchAllowStale, searchIncludeDirty, importDryRun                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       *bool
+	vaultPath, apiURL, connectionMode, apiToken, apiTokenFile, colorMode, outputStyle, themeName, markdownStyle, snapshotMessage, title, projectName, projectDescription, projectNotesPrefix, storageRoot, s3Bucket, s3Region, s3Prefix, s3Endpoint, s3Profile, s3AddressingStyle, noteProject, noteGroup, noteFolder, noteKind, noteTags, noteTemplate, noteBody, noteFrom, noteDir, noteSlug, noteStatus, noteView, noteDisplay, noteSnapshot, noteListTag, noteListProject, noteListStatus, noteListSort, noteListPathPrefix, noteVerifyActor, noteVerifyNote, metadataTrustStaleAfter, searchTrust, searchStale, noteListCreatedAfter, noteListUpdatedBefore, noteEditor, journalDate, templateSourcePath, templateBody, templateEngine, templateSaveRun, templateRun, queryCursor, databaseViewQuery, databaseViewLanguage, databaseViewDisplay, databaseViewGroupBy, databaseViewCalendar, databaseViewBoardColumn, databaseSchemaType, databaseSchemaValues, syncTarget, syncBaseRevision, syncRemoteRevision, syncPreview, syncProgress, cloudEndpoint, cloudWorkspace, cloudDevice, cloudSecretRef, cloudEncryptionSecretRef, staleAfter, repairPlanID, searchLinkTarget, searchCreatedAfter, searchUpdatedAfter, searchEngine, searchLazyIndex, searchAt, searchChangedSince, searchRevision, importConflict *string
+	renderWidth, noteLimit, renderKeep, syncLimit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      *int
+	noteListProperties, templateVars, databaseViewColumns                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              *[]string
 }
 
-func templateRenderRunCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) == 0 {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		root := completionVaultRoot(vaultPathValue())
-		items, err := renderRunCompletionItems(filepath.Join(root, ".pinax", "renders", "templates", args[0], "index.json"))
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
-	}
+type cmdOpt func(*cobra.Command)
+type sf struct {
+	p       *string
+	n, d, u string
+}
+type bf struct {
+	p *bool
+	n string
+	d bool
+	u string
 }
 
-func noteRenderRunCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) == 0 {
-			return nil, cobra.ShellCompDirectiveNoFileComp
+func (ctx commandBuildContext) outputMode() output.Mode {
+	return selectedMode(*ctx.jsonMode, *ctx.agentMode, *ctx.eventsMode, *ctx.explainMode)
+}
+func (ctx commandBuildContext) vault() string          { return *ctx.vaultPath }
+func (ctx commandBuildContext) vaultFn() func() string { return ctx.vault }
+
+func withArgs(a cobra.PositionalArgs) cmdOpt { return func(c *cobra.Command) { c.Args = a } }
+func withLong(s string) cmdOpt               { return func(c *cobra.Command) { c.Long = s } }
+func withExample(s string) cmdOpt            { return func(c *cobra.Command) { c.Example = s } }
+func withHidden() cmdOpt                     { return func(c *cobra.Command) { c.Hidden = true } }
+func withValidArgs(fn cobra.CompletionFunc) cmdOpt {
+	return func(c *cobra.Command) { c.ValidArgsFunction = fn }
+}
+func withFlagComp(name string, fn cobra.CompletionFunc) cmdOpt {
+	return func(c *cobra.Command) { _ = c.RegisterFlagCompletionFunc(name, fn) }
+}
+func withStaticFlagComp(name, desc string, vals ...string) cmdOpt {
+	return withFlagComp(name, staticCompletion(desc, vals...))
+}
+func strFlag(dst *string, name, def, usage string) cmdOpt {
+	return func(c *cobra.Command) { c.Flags().StringVar(dst, name, def, usage) }
+}
+func boolFlagOpt(dst *bool, name string, def bool, usage string) cmdOpt {
+	return func(c *cobra.Command) { c.Flags().BoolVar(dst, name, def, usage) }
+}
+func intFlagOpt(dst *int, name string, def int, usage string) cmdOpt {
+	return func(c *cobra.Command) { c.Flags().IntVar(dst, name, def, usage) }
+}
+func strArrFlag(dst *[]string, name, usage string) cmdOpt {
+	return func(c *cobra.Command) { c.Flags().StringArrayVar(dst, name, nil, usage) }
+}
+func sFlags(fs ...sf) cmdOpt {
+	return func(c *cobra.Command) {
+		for _, f := range fs {
+			c.Flags().StringVar(f.p, f.n, f.d, f.u)
 		}
-		root := completionVaultRoot(vaultPathValue())
-		notePath, err := completionNotePath(root, args[0])
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		mirror := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(notePath), "notes/"), filepath.Ext(notePath))
-		items, err := renderRunCompletionItems(filepath.Join(root, ".pinax", "renders", filepath.FromSlash(mirror), "index.json"))
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
 	}
 }
-
-func renderRunCompletionItems(indexPath string) ([]string, error) {
-	b, err := os.ReadFile(indexPath)
-	if err != nil {
-		return nil, err
-	}
-	var idx struct {
-		Latest  string            `json:"latest"`
-		Aliases map[string]string `json:"aliases"`
-		Runs    []struct {
-			RunID     string `json:"run_id"`
-			Name      string `json:"name"`
-			CreatedAt string `json:"created_at"`
-		} `json:"runs"`
-	}
-	if err := json.Unmarshal(b, &idx); err != nil {
-		return nil, err
-	}
-	items := []string{}
-	if idx.Latest != "" {
-		items = append(items, "latest\trender-run")
-	}
-	seen := map[string]bool{"latest": idx.Latest != ""}
-	aliases := make([]string, 0, len(idx.Aliases))
-	for alias := range idx.Aliases {
-		aliases = append(aliases, alias)
-	}
-	sort.Strings(aliases)
-	for _, alias := range aliases {
-		if alias != "" && !seen[alias] {
-			items = append(items, alias+"\trender-run")
-			seen[alias] = true
+func bFlags(fs ...bf) cmdOpt {
+	return func(c *cobra.Command) {
+		for _, f := range fs {
+			c.Flags().BoolVar(f.p, f.n, f.d, f.u)
 		}
-	}
-	for _, run := range idx.Runs {
-		if run.RunID != "" && !seen[run.RunID] {
-			desc := "render-run"
-			if run.CreatedAt != "" {
-				desc = "render-run " + run.CreatedAt
-			}
-			items = append(items, run.RunID+"\t"+desc)
-			seen[run.RunID] = true
-		}
-	}
-	return items, nil
-}
-
-func completionNotePath(root, ref string) (string, error) {
-	var matched string
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil || matched != "" {
-			return nil
-		}
-		if entry.IsDir() {
-			if path != root && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "dist") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.EqualFold(filepath.Ext(path), ".md") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		b, err := os.ReadFile(path)
-		if err != nil || !strings.Contains(string(b), "schema_version: pinax.note.v1") {
-			return nil
-		}
-		stem := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
-		title := completionNoteTitle(rel, entry.Name(), string(b))
-		if rel == ref || strings.TrimPrefix(rel, "notes/") == strings.TrimPrefix(ref, "notes/") || stem == ref || title == ref {
-			matched = rel
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	if matched == "" {
-		return "", os.ErrNotExist
-	}
-	return matched, nil
-}
-
-func templateNameCompletion(vaultPathValue func() string, kind string, includeBuiltins bool) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		// Template completion reads metadata only: it does not render templates, execute SQL, or write the vault; it only returns names and source descriptions.
-		root := completionVaultRoot(vaultPathValue())
-		items := app.TemplateCompletionItems(root, kind, includeBuiltins, true)
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
 	}
 }
 
-func templateVarCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) == 0 {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		items := app.TemplateVariableCompletionItems(completionVaultRoot(vaultPathValue()), args[0])
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
+func (ctx commandBuildContext) run(fn func(*cobra.Command, []string) (domain.Projection, error)) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		p, err := fn(cmd, args)
+		return ctx.renderProjection(cmd, p, err)
 	}
 }
 
-func staticCompletion(description string, values ...string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		items := make([]string, 0, len(values))
-		for _, value := range values {
-			if toComplete == "" || strings.HasPrefix(value, toComplete) {
-				items = append(items, value+"\t"+description)
-			}
-		}
-		return items, cobra.ShellCompDirectiveNoFileComp
+func (ctx commandBuildContext) cmd(use, short string, fn func(*cobra.Command, []string) (domain.Projection, error), opts ...cmdOpt) *cobra.Command {
+	c := &cobra.Command{Use: use, Short: short}
+	if fn != nil {
+		c.RunE = ctx.run(fn)
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
-func savedViewCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		root := completionVaultRoot(vaultPathValue())
-		items, err := savedViewCompletionItems(root)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
-	}
+func (ctx commandBuildContext) vaultCmd(use, short string, fn func(context.Context, string) (domain.Projection, error), opts ...cmdOpt) *cobra.Command {
+	return ctx.cmd(use, short, func(cmd *cobra.Command, _ []string) (domain.Projection, error) {
+		return fn(cmd.Context(), *ctx.vaultPath)
+	}, opts...)
 }
 
-func noteRefCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		root := completionVaultRoot(vaultPathValue())
-		items, err := noteCompletionItems(root)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
-	}
+func (ctx commandBuildContext) vReq(use, short string, fn func(context.Context, app.VaultRequest) (domain.Projection, error), opts ...cmdOpt) *cobra.Command {
+	return ctx.cmd(use, short, func(cmd *cobra.Command, _ []string) (domain.Projection, error) {
+		return fn(cmd.Context(), app.VaultRequest{VaultPath: *ctx.vaultPath})
+	}, opts...)
 }
 
-func firstNoteRefCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) > 0 {
-			return nil, cobra.ShellCompDirectiveDefault
-		}
-		return noteRefCompletion(vaultPathValue)(cmd, args, toComplete)
-	}
+func groupCmd(use, short string, children ...*cobra.Command) *cobra.Command {
+	c := &cobra.Command{Use: use, Short: short}
+	c.AddCommand(children...)
+	return c
 }
 
-func projectSubprojectCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) == 0 {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		root := completionVaultRoot(vaultPathValue())
-		items, err := projectSubprojectCompletionItems(root, args[0])
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
-	}
-}
-
-func assetRefCompletion(vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) > 0 {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		root := completionVaultRoot(vaultPathValue())
-		items := assetCompletionItems(root)
-		return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveNoFileComp
-	}
-}
-
-func assetCompletionItems(root string) []string {
-	assets, _, err := noteindex.ListAssets(root)
-	if err != nil || len(assets) == 0 {
-		manifest, manifestErr := pinaxassets.Load(root)
-		if manifestErr == nil && len(manifest.Assets) > 0 {
-			assets = manifest.Assets
-		} else {
-			assets = scanAssetCompletionAssets(root)
-		}
-	}
-	linkedNotes := map[string]int{}
-	if links, _, linkErr := noteindex.ListAssetLinks(root); linkErr == nil {
-		seen := map[string]map[string]bool{}
-		for _, link := range links {
-			if link.Status != "resolved" || link.AssetPath == "" || link.SourcePath == "" {
-				continue
-			}
-			if seen[link.AssetPath] == nil {
-				seen[link.AssetPath] = map[string]bool{}
-			}
-			seen[link.AssetPath][link.SourcePath] = true
-		}
-		for path, sources := range seen {
-			linkedNotes[path] = len(sources)
-		}
-	}
-	seenItems := map[string]bool{}
-	items := make([]string, 0, len(assets)*3)
-	for _, asset := range assets {
-		description := asset.MediaType
-		if extType := mime.TypeByExtension("." + asset.Extension); extType != "" && !strings.Contains(description, "/") {
-			description = extType
-		}
-		if description == "" {
-			description = "asset"
-		}
-		linked := linkedNotes[asset.Path]
-		description += " linked_notes=" + fmt.Sprint(linked)
-		if linked == 0 {
-			description += " orphan"
-		}
-		for _, value := range []string{asset.Filename, asset.Path, asset.Stem} {
-			value = strings.TrimSpace(value)
-			if value == "" || seenItems[value] {
-				continue
-			}
-			seenItems[value] = true
-			items = append(items, value+"\t"+description)
-		}
-	}
-	sort.Strings(items)
-	return items
-}
-
-func projectSubprojectCompletionItems(root, project string) ([]string, error) {
-	project = strings.TrimSpace(project)
-	if project == "" || strings.ContainsAny(project, `/\`) || strings.Contains(project, "..") {
-		return []string{}, nil
-	}
-	dir := filepath.Join(root, ".pinax", "project-workspaces", project)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []string{}, nil
-		}
-		return nil, err
-	}
-	items := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			continue
-		}
-		var workspace domain.ProjectWorkspace
-		if err := json.Unmarshal(b, &workspace); err != nil {
-			continue
-		}
-		subproject := strings.TrimSpace(workspace.Subproject)
-		if subproject == "" {
-			subproject = strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-		}
-		description := strings.TrimSpace(workspace.Title)
-		if description == "" {
-			description = "subproject"
-		}
-		items = append(items, subproject+"\t"+description)
-	}
-	sort.Strings(items)
-	return items, nil
-}
-
-func scanAssetCompletionAssets(root string) []domain.Asset {
-	assets := make([]domain.Asset, 0)
-	for _, relRoot := range []string{"assets", "attachments"} {
-		base := filepath.Join(root, relRoot)
-		_ = filepath.WalkDir(base, func(path string, entry os.DirEntry, walkErr error) error {
-			if walkErr != nil || entry.IsDir() {
-				return nil
-			}
-			rel, err := filepath.Rel(root, path)
-			if err != nil {
-				return nil
-			}
-			rel = filepath.ToSlash(rel)
-			ext := filepath.Ext(entry.Name())
-			if strings.EqualFold(ext, ".md") {
-				return nil
-			}
-			mediaType := mime.TypeByExtension(ext)
-			if mediaType == "" {
-				mediaType = "application/octet-stream"
-			}
-			assets = append(assets, domain.Asset{Path: rel, Filename: entry.Name(), Stem: strings.TrimSuffix(entry.Name(), ext), Extension: strings.TrimPrefix(ext, "."), MediaType: mediaType, ManagedStatus: domain.ManagedStatusUnmanaged})
-			return nil
-		})
-	}
-	return assets
-}
-
-func completionVaultRoot(vaultPath string) string {
-	root := strings.TrimSpace(vaultPath)
-	resolved, _, err := vaultregistry.ResolveSelector(vaultregistry.DefaultPaths(), root)
-	if err == nil && resolved != "" && !vaultregistry.IsRemoteSelector(resolved) {
-		return resolved
-	}
-	if root == "" {
-		return "."
-	}
-	return root
-}
-
-func savedViewCompletionItems(root string) ([]string, error) {
-	path := filepath.Join(root, ".pinax", "views.json")
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []string{}, nil
-		}
-		return nil, err
-	}
-	var registry domain.SavedViewRegistry
-	if err := json.Unmarshal(b, &registry); err != nil {
-		return nil, err
-	}
-	items := make([]string, 0, len(registry.Views))
-	for _, view := range registry.Views {
-		if strings.TrimSpace(view.Name) != "" {
-			items = append(items, view.Name+"\tview")
-		}
-	}
-	sort.Strings(items)
-	return items, nil
-}
-
-func noteCompletionItems(root string) ([]string, error) {
-	items := make([]string, 0)
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if entry.IsDir() {
-			if path != root && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "dist") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.EqualFold(filepath.Ext(path), ".md") {
-			return nil
-		}
-		b, err := os.ReadFile(path)
-		if err != nil || !strings.Contains(string(b), "schema_version: pinax.note.v1") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		title := completionNoteTitle(rel, entry.Name(), string(b))
-		items = append(items, title+"\tnote")
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(items)
-	return items, nil
-}
-
-func completionNoteTitle(rel, filename, content string) string {
-	title := strings.TrimSuffix(filename, filepath.Ext(filename))
-	if parsed := completionMarkdownTitle(content); parsed != "" {
-		title = parsed
-	}
-	if alias := completionDailyShellFriendlyTitle(rel, title); alias != "" {
-		return alias
-	}
-	return title
-}
-
-func completionDailyShellFriendlyTitle(rel, title string) string {
-	path := filepath.ToSlash(strings.TrimPrefix(rel, "notes/"))
-	if !strings.HasPrefix(path, "daily/") || filepath.Ext(path) != ".md" {
-		return ""
-	}
-	key := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	if _, err := time.Parse("2006-01-02", key); err != nil {
-		return ""
-	}
-	if title == "Daily "+key || title == "Daily-"+key {
-		return "Daily-" + key
+func optArg(args []string, i int) string {
+	if i < len(args) {
+		return args[i]
 	}
 	return ""
 }
 
-func completionMarkdownTitle(content string) string {
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "title:") {
-			return strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "title:")), "\"")
-		}
-		if strings.HasPrefix(line, "# ") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "# "))
+func setNonEmptyFacts(dst map[string]string, kv ...string) {
+	for i := 0; i+1 < len(kv); i += 2 {
+		if kv[i+1] != "" {
+			dst[kv[i]] = kv[i+1]
 		}
 	}
-	return ""
 }
 
-func filterCompletionItems(items []string, toComplete string) []string {
-	if toComplete == "" {
-		return items
-	}
-	filtered := make([]string, 0, len(items))
-	for _, item := range items {
-		value, _, _ := strings.Cut(item, "\t")
-		if strings.HasPrefix(value, toComplete) {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered
-}
-
-func vaultFlagCompletion(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	items := make([]string, 0)
-	registryItems, err := vaultregistry.CompletionItems(vaultregistry.DefaultPaths())
-	if err == nil {
-		items = append(items, registryItems...)
-	}
-	items = append(items, localDirectoryCompletionItems(toComplete)...)
-	return filterCompletionItems(items, toComplete), cobra.ShellCompDirectiveDefault
-}
-
-func localDirectoryCompletionItems(toComplete string) []string {
-	dir := "."
-	prefix := toComplete
-	if strings.ContainsAny(toComplete, `/\\`) {
-		dir = filepath.Dir(toComplete)
-		prefix = filepath.Base(toComplete)
-		if dir == "" {
-			dir = "."
-		}
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	items := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !strings.HasPrefix(entry.Name(), prefix) {
-			continue
-		}
-		candidate := entry.Name() + "/"
-		if dir != "." {
-			candidate = filepath.ToSlash(filepath.Join(dir, entry.Name())) + "/"
-		}
-		items = append(items, candidate+"\tlocal directory")
-	}
-	sort.Strings(items)
-	return items
-}
-
-func journalDateCompletion(period string, vaultPathValue func() string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		items, err := existingJournalDateCompletions(vaultPathValue(), period)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		if toComplete == "" {
-			return items, cobra.ShellCompDirectiveNoFileComp
-		}
-		filtered := make([]string, 0, len(items))
-		for _, item := range items {
-			value, _, _ := strings.Cut(item, "\t")
-			if strings.HasPrefix(value, toComplete) {
-				filtered = append(filtered, item)
+func (ctx commandBuildContext) cmdN(use, short string, n int, command, msg, hint string, fn func(*cobra.Command, []string) (domain.Projection, error), opts ...cmdOpt) *cobra.Command {
+	return ctx.cmd(use, short, nil, append(opts, func(c *cobra.Command) {
+		c.RunE = func(cmd *cobra.Command, args []string) error {
+			if len(args) != n {
+				return renderCommandError(cmd, ctx.outputMode(), command, "argument_required", msg, hint)
 			}
+			p, err := fn(cmd, args)
+			return ctx.renderProjection(cmd, p, err)
 		}
-		return filtered, cobra.ShellCompDirectiveNoFileComp
-	}
-}
-
-func existingJournalDateCompletions(vaultPath, period string) ([]string, error) {
-	root := strings.TrimSpace(vaultPath)
-	if root == "" {
-		root = "."
-	}
-	dir := filepath.Join(root, "notes", period)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(entries))
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
-			continue
-		}
-		key := strings.TrimSuffix(entry.Name(), ".md")
-		if !validJournalKey(period, key) || seen[key] {
-			continue
-		}
-		seen[key] = true
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] > keys[j] })
-	items := make([]string, 0, len(keys))
-	for _, key := range keys {
-		items = append(items, journalCompletionItem(period, key))
-	}
-	return items, nil
-}
-
-func validJournalKey(period, key string) bool {
-	switch period {
-	case "weekly":
-		_, err := isoWeekDate(key)
-		return err == nil
-	case "monthly":
-		_, err := time.Parse("2006-01", key)
-		return err == nil
-	default:
-		_, err := time.Parse("2006-01-02", key)
-		return err == nil
-	}
-}
-
-func journalCompletionItem(period, key string) string {
-	switch period {
-	case "weekly":
-		start, _ := isoWeekDate(key)
-		_, week := start.ISOWeek()
-		end := start.AddDate(0, 0, 6)
-		return fmt.Sprintf("%s\tweek%d(%s--%s)", key, week, start.Format("2006-01-02"), end.Format("2006-01-02"))
-	case "monthly":
-		start, _ := time.Parse("2006-01", key)
-		end := start.AddDate(0, 1, -1)
-		return fmt.Sprintf("%s\t%s--%s", key, start.Format("2006-01-02"), end.Format("2006-01-02"))
-	default:
-		return key + "\t" + key
-	}
+	})...)
 }

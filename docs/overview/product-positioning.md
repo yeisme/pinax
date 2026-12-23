@@ -1,10 +1,16 @@
 # 产品定位
 
+## 2026-09-28 当前产品入口
+
+当前用户批准的近期主线是：**在 Agent 对话中随手记录，让 Agent 帮忙整理，在已有 Markdown 编辑器中阅读，需要时找回来**。个人日常收益优先，Pinax 继续持有本地知识和安全变更合同。见 [日常知识闭环](../guides/daily-knowledge.md)。这取代下文 continuity 的独占资源排序，不取消其能力或历史验收；现有广泛能力保留，新增平台面按真实使用证据再排序。
+
 Pinax 是 **面向 Markdown vault 的 agent-safe 知识控制平面**。它让 AI 可以安全地读取、诊断、修复和同步真实本地知识库，同时保证每一次 agent 写入都可审计、可预览、可回滚。语义 RAG 的向量存储和模型编排由外部项目负责。
 
 参考 GBrain 这类 “agent brain layer” 项目后，Pinax 的长期定位可以更明确：Pinax 不只是笔记 CLI，而是给 Claude Code、Codex、Cursor、OpenClaw 和本地 MCP client 使用的 **私有知识大脑控制层**。它把 notes、meeting notes、emails/imported markdown、project board、memory ledger、link graph、database views 和 proof receipts 组织成 agent 可查询、可引用、可维护的长期上下文；外部 RAG 通过 Markdown export 接入。
 
 一句话定位：**Pinax 让 AI 安全操作你的私有知识库，并把它变成可审计的 agent brain；它不是另一个笔记应用，也不是另一个云端 silo。**
+
+当前公司级产品切入点不是继续扩展笔记命令面，而是 [可信 Agent 工作连续性](../product/trusted-agent-continuity.md)：让用户在 Codex 或 Claude Code 中说“继续这个项目”时，获得来源可核验的目标、进度、决定、阻塞和下一步，无需重新解释，也不会触发静默长期记忆写入。2026-08-29 至 2026-10-10 的六周窗口内，其他产品扩张暂停，现有广泛能力作为 retained platform foundation 保留。
 
 Pinax 的 answer layer 必须比普通搜索更进一步，但不能绕过安全边界：搜索返回候选，`memory context` 返回结构化事实，`kb context` 返回语义上下文，graph/query 返回关系证据，最终给 agent 的综合答案必须带来源、置信度、新鲜度和下一步命令，而不是把完整私密正文倾倒给模型。
 

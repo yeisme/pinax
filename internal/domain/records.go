@@ -32,7 +32,6 @@ type ContentRevision struct {
 	Size         int64  `json:"size,omitempty"`
 	ModifiedUnix int64  `json:"modified_unix,omitempty"`
 }
-
 type VersionEvidence struct {
 	Backend       string `json:"backend"`
 	RevisionID    string `json:"revision_id,omitempty"`
@@ -40,7 +39,6 @@ type VersionEvidence struct {
 	FileBlobID    string `json:"file_blob_id,omitempty"`
 	DiffHash      string `json:"diff_hash,omitempty"`
 }
-
 type RecordEvent struct {
 	SchemaVersion   string          `json:"schema_version"`
 	EventID         string          `json:"event_id"`
@@ -62,7 +60,6 @@ type RecordEvent struct {
 	Evidence        []string        `json:"evidence,omitempty"`
 	CreatedAt       string          `json:"created_at"`
 }
-
 type NoteRecord struct {
 	ObjectID        string          `json:"object_id,omitempty"`
 	ObjectKind      string          `json:"object_kind,omitempty"`
@@ -77,7 +74,6 @@ type NoteRecord struct {
 	ContentRevision ContentRevision `json:"content_revision,omitempty"`
 	VersionEvidence VersionEvidence `json:"version_evidence,omitempty"`
 }
-
 type Tombstone struct {
 	NoteID        string         `json:"note_id"`
 	ObjectKind    string         `json:"object_kind,omitempty"`
@@ -95,7 +91,6 @@ type Tombstone struct {
 	Evidence      []string       `json:"evidence,omitempty"`
 	ExpiresAt     string         `json:"expires_at,omitempty"`
 }
-
 type RecordIssue struct {
 	Code     string `json:"code"`
 	NoteID   string `json:"note_id,omitempty"`
@@ -103,7 +98,6 @@ type RecordIssue struct {
 	Message  string `json:"message"`
 	Severity string `json:"severity"`
 }
-
 type RecordRepairOperation struct {
 	OperationID string `json:"operation_id"`
 	Kind        string `json:"kind"`
@@ -112,7 +106,6 @@ type RecordRepairOperation struct {
 	Status      string `json:"status"`
 	Reason      string `json:"reason"`
 }
-
 type IndexSnapshot struct {
 	SchemaVersion string `json:"schema_version"`
 	SnapshotID    string `json:"snapshot_id"`
@@ -120,13 +113,11 @@ type IndexSnapshot struct {
 	IndexEpoch    uint64 `json:"index_epoch"`
 	CreatedAt     string `json:"created_at"`
 }
-
 type LedgerVersion struct {
 	SchemaVersion string `json:"schema_version"`
 	LastSeq       uint64 `json:"last_seq"`
 	UpdatedAt     string `json:"updated_at"`
 }
-
 type LedgerState struct {
 	SchemaVersion string                `json:"schema_version"`
 	Records       map[string]NoteRecord `json:"records"`

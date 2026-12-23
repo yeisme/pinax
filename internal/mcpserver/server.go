@@ -1,590 +1,703 @@
+// Package mcpserver implements Pinax's V5 5-tool flat-schema MCP server
+// (pinax_search, pinax_note, pinax_status, pinax_asset, pinax_config) over
+// both Streamable HTTP (/mcp) and stdio JSON-RPC 2.0, validated at startup
+// against shared/cli-kit/mcpcore cross-host interoperability rules.
 package mcpserver
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"reflect"
 	"strings"
+	"sync"
 
-	"github.com/yeisme/pinax/internal/agentprotocol"
+	"github.com/yeisme/cli-kit/mcpcore"
+	"github.com/yeisme/cli-kit/opkit"
+	"github.com/yeisme/cli-kit/redact"
+	"github.com/yeisme/cli-kit/uxkit"
 	"github.com/yeisme/pinax/internal/app"
-	"github.com/yeisme/pinax/internal/domain"
+	"github.com/yeisme/pinax/internal/vaultregistry"
 )
 
-type Request struct {
-	JSONRPC string         `json:"jsonrpc,omitempty"`
-	ID      any            `json:"id,omitempty"`
-	Method  string         `json:"method"`
-	Params  map[string]any `json:"params,omitempty"`
+// ToolNames lists the canonical 5 V5 flat-schema Pinax MCP tools.
+var ToolNames = []string{
+	"pinax_search",
+	"pinax_note",
+	"pinax_status",
+	"pinax_asset",
+	"pinax_config",
 }
 
-type Response struct {
-	JSONRPC   string         `json:"jsonrpc,omitempty"`
-	ID        any            `json:"id,omitempty"`
-	Tools     []Tool         `json:"tools,omitempty"`
-	Resources []Resource     `json:"resources,omitempty"`
-	Result    map[string]any `json:"result,omitempty"`
-	Error     *MCPError      `json:"error,omitempty"`
+// ServerOptions configures the V5 Pinax MCP server.
+type ServerOptions struct {
+	AllowWrite   bool
+	AllowBody    bool
+	Version      string
+	Instructions string
+	MaxBodyBytes int64
 }
 
-type MCPError struct {
-	Code    int            `json:"code"`
-	Message string         `json:"message"`
-	Data    map[string]any `json:"data,omitempty"`
+// SearchInput is the flat input schema for pinax_search.
+type SearchInput struct {
+	Query   string `json:"query,omitempty" desc:"Search query text."`
+	Kind    string `json:"kind,omitempty" enum:"note,folder,all" desc:"Resource kind to search."`
+	Tag     string `json:"tag,omitempty" desc:"Optional tag filter."`
+	Project string `json:"project,omitempty" desc:"Optional project slug filter."`
+	Limit   int    `json:"limit,omitempty" desc:"Maximum number of results to return."`
 }
 
-type Tool struct {
-	Name         string         `json:"name"`
-	Description  string         `json:"description"`
-	InputSchema  map[string]any `json:"input_schema,omitempty"`
-	Readonly     bool           `json:"readonly,omitempty"`
-	BodyExposure string         `json:"body_exposure,omitempty"`
-	CostClass    string         `json:"cost_class,omitempty"`
-	Scope        string         `json:"scope,omitempty"`
+// NoteInput is the flat input schema for pinax_note.
+type NoteInput struct {
+	Action  string   `json:"action" required:"true" enum:"get,list,create,inbox,links,backlinks" desc:"Note operation to perform."`
+	Ref     string   `json:"ref,omitempty" desc:"Note ID, path, or title reference."`
+	Title   string   `json:"title,omitempty" desc:"Note title for create or inbox capture."`
+	Body    string   `json:"body,omitempty" desc:"Markdown note body (requires allow_write)."`
+	Folder  string   `json:"folder,omitempty" desc:"Optional target folder."`
+	Project string   `json:"project,omitempty" desc:"Optional project slug."`
+	Tags    []string `json:"tags,omitempty" desc:"Optional tags."`
+	Display string   `json:"display,omitempty" enum:"card,detail,body" desc:"Display level for get (body requires allow_body)."`
+	Limit   int      `json:"limit,omitempty" desc:"Maximum number of items to return."`
 }
 
-type Resource struct {
-	URI         string `json:"uri"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
+// StatusInput is the flat input schema for pinax_status.
+type StatusInput struct {
+	Action string `json:"action,omitempty" enum:"vault,stats,doctor,index,sync,graph" default:"vault" desc:"Vault status check to execute."`
 }
 
+// AssetInput is the flat input schema for pinax_asset.
+type AssetInput struct {
+	Action string `json:"action" required:"true" enum:"list,verify,orphans,missing,templates,prompts" desc:"Asset, template, or prompt inspection action."`
+	Query  string `json:"query,omitempty" desc:"Optional filter query for prompts."`
+	Limit  int    `json:"limit,omitempty" desc:"Maximum number of entries to return."`
+}
+
+// ConfigInput is the flat input schema for pinax_config.
+type ConfigInput struct {
+	Action string `json:"action" required:"true" enum:"health,vaults,projects,folders" desc:"Configuration or workspace inspection action."`
+}
+
+type registeredTool struct {
+	def  opkit.MCPToolDef
+	call func(ctx context.Context, args json.RawMessage) (any, error)
+}
+
+// Server serves the 5 canonical Pinax MCP tools over Streamable HTTP and stdio.
 type Server struct {
-	service  *app.Service
-	vault    string
-	agentMem *app.AgentMemoryService
+	service      *app.Service
+	vault        string
+	allowWrite   bool
+	allowBody    bool
+	version      string
+	instructions string
+	maxBodyBytes int64
+	tools        []registeredTool
+	byName       map[string]registeredTool
 }
 
-func NewServer(service *app.Service, vault string) *Server {
-	return &Server{service: service, vault: vault, agentMem: app.NewAgentMemoryService()}
+// NewServer constructs a read-only V5 5-tool MCP Server.
+func NewServer(service *app.Service, vault string) (*Server, error) {
+	return NewServerWithOptions(service, vault, ServerOptions{})
 }
 
-func (s *Server) Handle(ctx context.Context, req Request) (Response, error) {
-	resp := Response{JSONRPC: "2.0", ID: req.ID}
-	switch req.Method {
-	case "initialize":
-		protocolVersion := mcpStringArg(req.Params, "protocolVersion")
-		if protocolVersion == "" {
-			protocolVersion = "2025-03-26"
-		}
-		resp.Result = map[string]any{
-			"protocolVersion": protocolVersion,
-			"capabilities": map[string]any{
-				"tools":     map[string]any{"listChanged": false},
-				"resources": map[string]any{"subscribe": false, "listChanged": false},
-			},
-			"serverInfo": map[string]any{"name": "pinax", "version": "dev"},
-			// Keep the original fields for pre-standard Pinax MCP consumers.
-			"name":      "pinax",
-			"read_only": true,
-		}
-		return resp, nil
-	case "ping":
-		resp.Result = map[string]any{}
-		return resp, nil
-	case "resources/list":
-		resp.Resources = []Resource{
-			{URI: "pinax://vault/current", Name: "current vault"},
-			{URI: "pinax://note/{note_id}", Name: "note by id"},
-			{URI: "pinax://search/{query}", Name: "search notes"},
-			{URI: "pinax://organize/plan", Name: "organize plan"},
-			{URI: "pinax://vault/graph", Name: "vault link graph"},
-			{URI: "pinax://project/{slug}/board", Name: "project board", Description: "bounded readonly project board"},
-		}
-		resp.Result = map[string]any{"resources": resp.Resources}
-		return resp, nil
-	case "tools/list":
-		resp.Tools = []Tool{
-			{Name: "pinax.search", Description: "Search local notes"},
-			brainTool("pinax.brain.context", "Read bounded Agent Brain context bundle"),
-			brainTool("pinax.brain.answer", "Preview a citation-first bounded answer"),
-			brainTool("pinax.brain.sources", "List bounded Agent Brain evidence sources"),
-			brainTool("pinax.brain.maintenance_plan", "Preview Agent Brain maintenance next steps without writing"),
-			{Name: "pinax.query.run", Description: "Run bounded readonly Pinax SQL query"},
-			{Name: "pinax.database.view.show", Description: "Show saved readonly database view"},
-			{Name: "pinax.database.view.render", Description: "Render saved readonly database view as a bounded tab projection"},
-			{Name: "pinax.note.read", Description: "Read one local note"},
-			{Name: "pinax.note.links", Description: "Read outgoing links for a note"},
-			{Name: "pinax.note.backlinks", Description: "Read backlinks for a note"},
-			{Name: "pinax.note.context", Description: "Read bounded graph context around a note"},
-			{Name: "pinax.vault.graph_summary", Description: "Read vault link graph health summary"},
-			{Name: "pinax.project.board", Description: "Read bounded project board facts"},
-			{Name: "pinax.task.adopt_plan", Description: "Preview inferred task adoption without writing"},
-			{Name: "pinax.organize.plan", Description: "Preview organize operations"},
-			{Name: "pinax.git.snapshot_plan", Description: "Show snapshot command"},
-			// Agent memory runtime — experimental, read-only by default.
-			agentTool("pinax.agent.context", "Read bounded permission-first agent context pack (experimental)", map[string]any{
-				"workspace": map[string]any{"type": "string", "default": "default"},
-				"entities":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			}),
-			agentTool("pinax.agent.memory_recall", "Recall bounded agent memories (experimental, readonly)", map[string]any{
-				"workspace": map[string]any{"type": "string", "default": "default"},
-				"kinds":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			}),
-			agentTool("pinax.agent.handoff_read", "Read bounded cross-agent handoff working state (experimental, readonly)", map[string]any{
-				"workspace": map[string]any{"type": "string", "default": "default"},
-			}),
-		}
-		resp.Result = map[string]any{"tools": standardToolDefinitions(resp.Tools)}
-		return resp, nil
-	case "tools/call":
-		toolResp, err := s.callTool(ctx, req)
-		if err != nil {
-			return toolResp, err
-		}
-		toolResp.Result = standardToolCallResult(toolResp.Result)
-		return toolResp, nil
-	default:
-		return resp, newMCPError(-32601, "method_not_found", "未知 MCP 方法")
+// NewServerWithOptions constructs a V5 5-tool MCP Server and immediately runs
+// mcpcore interoperability self-checks.
+func NewServerWithOptions(service *app.Service, vault string, opts ServerOptions) (*Server, error) {
+	if service == nil {
+		service = app.NewService()
 	}
+	ver := strings.TrimSpace(opts.Version)
+	if ver == "" {
+		ver = uxkit.CanonicalVersion
+	}
+	instr := strings.TrimSpace(opts.Instructions)
+	if instr == "" {
+		instr = "Pinax V5 local-first Markdown vault MCP server. 5 flat-schema tools: pinax_search, pinax_note, pinax_status, pinax_asset, pinax_config."
+	}
+	maxBody := opts.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = mcpcore.DefaultMaxBodyBytes
+	}
+
+	s := &Server{
+		service:      service,
+		vault:        vault,
+		allowWrite:   opts.AllowWrite,
+		allowBody:    opts.AllowBody,
+		version:      ver,
+		instructions: instr,
+		maxBodyBytes: maxBody,
+		byName:       make(map[string]registeredTool, 5),
+	}
+
+	if err := registerTool(s, "pinax_search", "Search notes or folders in the local Pinax Markdown vault.", s.handleSearch); err != nil {
+		return nil, err
+	}
+	if err := registerTool(s, "pinax_note", "Inspect, list, link-query, or (when write-enabled) create notes and inbox captures.", s.handleNote); err != nil {
+		return nil, err
+	}
+	if err := registerTool(s, "pinax_status", "Inspect vault validation, stats, doctor, SQLite index, sync, or link graph status.", s.handleStatus); err != nil {
+		return nil, err
+	}
+	if err := registerTool(s, "pinax_asset", "Inspect vault assets, verification/orphans/missing status, templates, and prompts.", s.handleAsset); err != nil {
+		return nil, err
+	}
+	if err := registerTool(s, "pinax_config", "Inspect Pinax health, registered vaults, projects, and folders.", s.handleConfig); err != nil {
+		return nil, err
+	}
+
+	if err := s.SelfCheck(); err != nil {
+		return nil, fmt.Errorf("pinax mcpserver: self-check failed: %w", err)
+	}
+	return s, nil
 }
 
-func (s *Server) callTool(ctx context.Context, req Request) (Response, error) {
-	resp := Response{JSONRPC: "2.0", ID: req.ID}
-	name, _ := req.Params["name"].(string)
-	args, _ := req.Params["arguments"].(map[string]any)
-	switch name {
-	case "pinax.brain.context":
-		question := mcpBrainQuestion(args)
-		projection, err := s.service.BrainAnswerPreview(ctx, app.BrainAnswerRequest{VaultPath: s.vault, Question: question})
-		if err != nil {
-			return resp, err
-		}
-		answer, _ := projection.Data.(domain.AgentBrainAnswer)
-		resp.Result = projectionMap(projection.Status, "Bounded Agent Brain context bundle generated.", answer.ContextBundle)
-		resp.Result["facts"] = projection.Facts
-		resp.Result["command"] = "brain.context"
-		resp.Result["body_exposure"] = "bounded_projection"
-		return resp, nil
-	case "pinax.brain.answer":
-		question := mcpBrainQuestion(args)
-		projection, err := s.service.BrainAnswerPreview(ctx, app.BrainAnswerRequest{VaultPath: s.vault, Question: question})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		resp.Result["facts"] = projection.Facts
-		resp.Result["command"] = projection.Command
-		return resp, nil
-	case "pinax.brain.sources":
-		question := mcpBrainQuestion(args)
-		projection, err := s.service.BrainAnswerPreview(ctx, app.BrainAnswerRequest{VaultPath: s.vault, Question: question})
-		if err != nil {
-			return resp, err
-		}
-		answer, _ := projection.Data.(domain.AgentBrainAnswer)
-		resp.Result = map[string]any{"status": projection.Status, "summary": "Bounded Agent Brain sources listed.", "command": "brain.sources", "sources": answer.Sources, "body_exposure": answer.BodyExposure, "cost": answer.Cost, "next_actions": answer.NextActions}
-		return resp, nil
-	case "pinax.brain.maintenance_plan":
-		projection, err := s.service.BrainMaintenancePlan(ctx, app.BrainMaintenanceRequest{VaultPath: s.vault, DryRun: true})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		resp.Result["facts"] = projection.Facts
-		resp.Result["command"] = projection.Command
-		return resp, nil
-	case "pinax.query.run":
-		sql, _ := args["sql"].(string)
-		projection, err := s.service.QueryRun(ctx, app.QueryRequest{VaultPath: s.vault, SQL: sql})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		resp.Result["facts"] = projection.Facts
-		return resp, nil
-	case "pinax.database.view.show":
-		name, _ := args["name"].(string)
-		projection, err := s.service.ShowView(ctx, app.ViewRequest{VaultPath: s.vault, Name: name})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		resp.Result["facts"] = projection.Facts
-		return resp, nil
-	case "pinax.database.view.render":
-		name, _ := args["name"].(string)
-		projection, err := s.service.RenderDatabaseView(ctx, app.ViewRequest{VaultPath: s.vault, Name: name})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		resp.Result["facts"] = projection.Facts
-		resp.Result["command"] = projection.Command
-		return resp, nil
-	case "pinax.search":
-		query, _ := args["query"].(string)
-		projection, err := s.service.SearchProjection(ctx, app.SearchRequest{VaultPath: s.vault, Query: query})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		return resp, nil
-	case "pinax.note.read":
-		noteRef := mcpNoteRef(args)
-		display, _ := args["display"].(string)
-		if display == "" || display == string(domain.NoteDisplayBody) {
-			display = string(domain.NoteDisplayCard)
-		}
-		projection, err := s.service.ShowNoteProjection(ctx, app.ShowNoteRequest{VaultPath: s.vault, NoteRef: noteRef, Display: display})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		return resp, nil
-	case "pinax.note.links":
-		noteRef := mcpNoteRef(args)
-		projection, err := s.service.NoteLinks(ctx, app.NoteLinkRequest{VaultPath: s.vault, NoteRef: noteRef})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		return resp, nil
-	case "pinax.note.backlinks":
-		noteRef := mcpNoteRef(args)
-		projection, err := s.service.NoteBacklinks(ctx, app.NoteLinkRequest{VaultPath: s.vault, NoteRef: noteRef})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		return resp, nil
-	case "pinax.note.context":
-		// note context 返回 links + backlinks 有界上下文，不包含 note body。
-		noteRef := mcpNoteRef(args)
-		linksProj, linksErr := s.service.NoteLinks(ctx, app.NoteLinkRequest{VaultPath: s.vault, NoteRef: noteRef})
-		backProj, backErr := s.service.NoteBacklinks(ctx, app.NoteLinkRequest{VaultPath: s.vault, NoteRef: noteRef})
-		if linksErr != nil {
-			return resp, linksErr
-		}
-		if backErr != nil {
-			return resp, backErr
-		}
-		facts := map[string]any{"truncated": "false"}
-		linksData := boundedGraphProjectionData(linksProj.Data, "links", facts)
-		backData := boundedGraphProjectionData(backProj.Data, "backlinks", facts)
-		status := "success"
-		if facts["truncated"] == "true" {
-			status = "partial"
-		}
-		resp.Result = map[string]any{
-			"status":      status,
-			"summary":     "笔记图谱上下文已读取。",
-			"facts":       facts,
-			"links":       linksData,
-			"backlinks":   backData,
-			"next_action": fmt.Sprintf("pinax note links %s --vault %s --json", noteRef, s.vault),
-		}
-		return resp, nil
-	case "pinax.vault.graph_summary":
-		summary, err := s.service.GraphSummary(ctx, s.vault)
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = map[string]any{
-			"status":  "success",
-			"summary": "Vault 链接图谱健康摘要已生成。",
-			"data":    summary,
-		}
-		return resp, nil
-	case "pinax.project.board":
-		project, _ := args["project"].(string)
-		if project == "" {
-			project, _ = args["slug"].(string)
-		}
-		projection, err := s.service.ProjectBoardShow(ctx, app.ProjectBoardRequest{VaultPath: s.vault, Project: project, NoteDisplay: "card"})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		resp.Result["facts"] = projection.Facts
-		return resp, nil
-	case "pinax.task.adopt_plan":
-		itemID, _ := args["item_id"].(string)
-		if itemID == "" {
-			itemID, _ = args["item"].(string)
-		}
-		projection, err := s.service.TaskAdopt(ctx, app.TaskAdoptRequest{VaultPath: s.vault, ItemID: itemID, Yes: false})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		resp.Result["facts"] = projection.Facts
-		resp.Result["command"] = projection.Command
-		return resp, nil
-	case "pinax.organize.plan":
-		projection, err := s.service.PlanOrganize(ctx, app.VaultRequest{VaultPath: s.vault})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = projectionMap(projection.Status, projection.Summary, projection.Data)
-		return resp, nil
-	case "pinax.git.snapshot_plan":
-		resp.Result = map[string]any{"status": "success", "command": fmt.Sprintf("pinax version snapshot --vault %s --message '整理前快照'", s.vault)}
-		return resp, nil
-	case "pinax.agent.context":
-		pack, err := s.agentMem.AgentContextRuntime(ctx, app.AgentContextRequest{
-			VaultPath: s.vault,
-			Principal: agentprotocol.DefaultAdapterPrincipal("mcp-client", "mcp"),
-			Scope:     agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: mcpWorkspaceArg(args)},
-			Entities:  mcpStringSliceArg(args, "entities"),
-			MaxItems:  20,
-			MaxChars:  8000,
-		})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = map[string]any{"status": "success", "command": "agent.context", "body_exposure": "bounded_projection", "pack": pack}
-		return resp, nil
-	case "pinax.agent.memory_recall":
-		results, err := s.agentMem.AgentMemoryRecallQuery(ctx, s.vault, app.RecallQuery{
-			Scope: agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: mcpWorkspaceArg(args)},
-			Kinds: mcpKindSliceArg(args, "kinds"),
-		})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = map[string]any{"status": "success", "command": "agent.memory.recall", "body_exposure": "bounded_projection", "count": len(results), "memories": results}
-		return resp, nil
-	case "pinax.agent.handoff_read":
-		list, err := s.agentMem.AgentHandoffList(ctx, s.vault, agentprotocol.Scope{Kind: agentprotocol.ScopeKindWorkspace, ID: mcpWorkspaceArg(args)})
-		if err != nil {
-			return resp, err
-		}
-		resp.Result = map[string]any{"status": "success", "command": "agent.handoff.read", "body_exposure": "bounded_projection", "count": len(list), "handoffs": list}
-		return resp, nil
-	default:
-		return resp, newMCPError(-32001, "approval_required", "MVP MCP surface 只允许只读工具")
-	}
-}
-
-// mcpStringArg 提取 string 参数，缺省返回空。
-func mcpStringArg(args map[string]any, key string) string {
-	v, _ := args[key].(string)
-	return v
-}
-
-func mcpWorkspaceArg(args map[string]any) string {
-	workspace := strings.TrimSpace(mcpStringArg(args, "workspace"))
-	if workspace == "" {
-		return "default"
-	}
-	return workspace
-}
-
-// mcpStringSliceArg 提取 string 切片参数。
-func mcpStringSliceArg(args map[string]any, key string) []string {
-	raw, ok := args[key].([]any)
-	if !ok {
-		return nil
-	}
-	result := make([]string, 0, len(raw))
-	for _, v := range raw {
-		if s, ok := v.(string); ok {
-			result = append(result, s)
-		}
-	}
-	return result
-}
-
-// mcpKindSliceArg 提取 MemoryKind 切片参数。
-func mcpKindSliceArg(args map[string]any, key string) []agentprotocol.MemoryKind {
-	strs := mcpStringSliceArg(args, key)
-	kinds := make([]agentprotocol.MemoryKind, 0, len(strs))
-	for _, s := range strs {
-		kinds = append(kinds, agentprotocol.MemoryKind(s))
-	}
-	return kinds
-}
-
-func brainTool(name, description string) Tool {
-	return Tool{Name: name, Description: description, Readonly: true, BodyExposure: "bounded_projection", CostClass: "none", Scope: "local_vault", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"question": map[string]any{"type": "string"}, "task": map[string]any{"type": "string"}, "body_exposure": map[string]any{"type": "string", "enum": []string{"bounded_projection"}}}}}
-}
-
-func agentTool(name, description string, properties map[string]any) Tool {
-	return Tool{
-		Name:         name,
-		Description:  description,
-		InputSchema:  map[string]any{"type": "object", "properties": properties},
-		Readonly:     true,
-		BodyExposure: "bounded_projection",
-		CostClass:    "none",
-		Scope:        "local_vault",
-	}
-}
-
-func standardToolDefinitions(tools []Tool) []map[string]any {
-	result := make([]map[string]any, 0, len(tools))
-	for _, tool := range tools {
-		inputSchema := tool.InputSchema
-		if inputSchema == nil {
-			inputSchema = map[string]any{"type": "object", "properties": map[string]any{}}
-		}
-		result = append(result, map[string]any{
-			"name":        tool.Name,
-			"description": tool.Description,
-			"inputSchema": inputSchema,
-			"annotations": map[string]any{
-				"readOnlyHint":    true,
-				"destructiveHint": false,
-				"idempotentHint":  true,
-				"openWorldHint":   false,
-			},
-		})
-	}
-	return result
-}
-
-func standardToolCallResult(result map[string]any) map[string]any {
-	if result == nil {
-		result = map[string]any{}
-	}
-	structured := make(map[string]any, len(result))
-	for key, value := range result {
-		structured[key] = value
-	}
-	payload, err := json.Marshal(structured)
+func registerTool[In any](s *Server, name, desc string, fn func(ctx context.Context, in In) (any, error)) error {
+	var zero In
+	schema, err := opkit.BuildFlatSchema(reflect.TypeOf(zero))
 	if err != nil {
-		payload = []byte(`{"status":"failed","summary":"Pinax MCP result could not be encoded."}`)
+		return fmt.Errorf("build schema for %q: %w", name, err)
 	}
-	result["content"] = []map[string]any{{"type": "text", "text": string(payload)}}
-	result["structuredContent"] = structured
-	result["isError"] = false
-	return result
+	rt := registeredTool{
+		def: opkit.MCPToolDef{
+			Name:        name,
+			Description: desc,
+			InputSchema: schema,
+		},
+		call: func(ctx context.Context, args json.RawMessage) (any, error) {
+			var in In
+			if trimmed := bytes.TrimSpace(args); len(trimmed) > 0 && string(trimmed) != "null" {
+				if err := json.Unmarshal(trimmed, &in); err != nil {
+					return nil, fmt.Errorf("invalid arguments for %s: %w", name, err)
+				}
+			}
+			return fn(ctx, in)
+		},
+	}
+	s.tools = append(s.tools, rt)
+	s.byName[name] = rt
+	return nil
 }
 
-func mcpBrainQuestion(args map[string]any) string {
-	if question, _ := args["question"].(string); strings.TrimSpace(question) != "" {
-		return question
+// Tools returns copies of all 5 canonical MCP tool definitions.
+func (s *Server) Tools() []opkit.MCPToolDef {
+	out := make([]opkit.MCPToolDef, 0, len(s.tools))
+	for _, rt := range s.tools {
+		out = append(out, rt.def)
 	}
-	if task, _ := args["task"].(string); strings.TrimSpace(task) != "" {
-		return task
-	}
-	return "agent brain context"
+	return out
 }
 
-// mcpNoteRef 从 MCP arguments 中提取 note 引用。
-func mcpNoteRef(args map[string]any) string {
-	if ref, ok := args["note_ref"].(string); ok && ref != "" {
-		return ref
+// SelfCheck validates every tool against cross-host MCP interoperability rules
+// including a JSON wire round-trip.
+func (s *Server) SelfCheck() error {
+	tools := s.Tools()
+	if err := mcpcore.ValidateToolInterop(tools); err != nil {
+		return err
 	}
-	if ref, ok := args["note_id"].(string); ok && ref != "" {
-		return ref
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return fmt.Errorf("marshal tools/list wire check: %w", err)
 	}
-	if ref, ok := args["path"].(string); ok && ref != "" {
-		return ref
+	var roundTripped []opkit.MCPToolDef
+	if err := json.Unmarshal(raw, &roundTripped); err != nil {
+		return fmt.Errorf("unmarshal tools/list wire check: %w", err)
 	}
-	return ""
+	return mcpcore.ValidateToolInterop(roundTripped)
 }
 
-func Serve(ctx context.Context, service *app.Service, vault string, in io.Reader, out io.Writer) error {
-	server := NewServer(service, vault)
-	scanner := bufio.NewScanner(in)
-	enc := json.NewEncoder(out)
-	for scanner.Scan() {
-		var req Request
-		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
-			_ = enc.Encode(Response{JSONRPC: "2.0", Error: newMCPError(-32700, "parse_error", err.Error())})
-			continue
+func (s *Server) handleSearch(ctx context.Context, in SearchInput) (any, error) {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind == "folder" {
+		return s.service.ListFolders(ctx, app.FolderListRequest{VaultPath: s.vault, IncludeEmpty: true})
+	}
+	var tags []string
+	if t := strings.TrimSpace(in.Tag); t != "" {
+		tags = []string{t}
+	}
+	if strings.TrimSpace(in.Query) == "" {
+		return s.service.ListNotesQuery(ctx, app.NoteListRequest{
+			VaultPath: s.vault,
+			Tags:      tags,
+			Project:   strings.TrimSpace(in.Project),
+			Limit:     limit,
+		})
+	}
+	res, err := s.service.SearchNotes(ctx, app.SearchRequest{
+		VaultPath: s.vault,
+		Query:     strings.TrimSpace(in.Query),
+		Tags:      tags,
+		Group:     strings.TrimSpace(in.Project),
+		Limit:     limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (s *Server) handleNote(ctx context.Context, in NoteInput) (any, error) {
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	switch action {
+	case "get":
+		if strings.TrimSpace(in.Ref) == "" {
+			return nil, errors.New("ref is required for action=get")
 		}
-		// JSON-RPC notifications intentionally have no response. Standard MCP
-		// clients send notifications/initialized immediately after initialize.
-		if strings.HasPrefix(req.Method, "notifications/") {
-			continue
+		display := strings.ToLower(strings.TrimSpace(in.Display))
+		if display == "" {
+			display = "card"
 		}
-		resp, err := server.Handle(ctx, req)
+		if display == "body" && !s.allowBody {
+			return nil, errors.New("body display is disabled on this read-only MCP server")
+		}
+		return s.service.ShowNoteProjection(ctx, app.ShowNoteRequest{
+			VaultPath: s.vault,
+			NoteRef:   strings.TrimSpace(in.Ref),
+			Display:   display,
+		})
+	case "list":
+		limit := in.Limit
+		if limit <= 0 {
+			limit = 25
+		}
+		return s.service.ListNotesQuery(ctx, app.NoteListRequest{
+			VaultPath: s.vault,
+			Project:   strings.TrimSpace(in.Project),
+			Tags:      in.Tags,
+			Limit:     limit,
+		})
+	case "create":
+		if !s.allowWrite {
+			return nil, errors.New("write operations are disabled on this MCP server")
+		}
+		if strings.TrimSpace(in.Title) == "" {
+			return nil, errors.New("title is required for action=create")
+		}
+		return s.service.CreateNote(ctx, app.CreateNoteRequest{
+			VaultPath: s.vault,
+			Title:     strings.TrimSpace(in.Title),
+			Body:      in.Body,
+			Folder:    strings.TrimSpace(in.Folder),
+			Project:   strings.TrimSpace(in.Project),
+			Tags:      in.Tags,
+		})
+	case "inbox":
+		if !s.allowWrite {
+			return nil, errors.New("write operations are disabled on this MCP server")
+		}
+		if strings.TrimSpace(in.Title) == "" {
+			return nil, errors.New("title is required for action=inbox")
+		}
+		return s.service.InboxCapture(ctx, app.CreateNoteRequest{
+			VaultPath: s.vault,
+			Title:     strings.TrimSpace(in.Title),
+			Body:      in.Body,
+			Tags:      in.Tags,
+		})
+	case "links":
+		return s.service.QueryOutgoingLinks(ctx, app.NoteLinkGraphRequest{
+			VaultPath: s.vault,
+			NoteRef:   strings.TrimSpace(in.Ref),
+			All:       strings.TrimSpace(in.Ref) == "",
+			Limit:     in.Limit,
+		})
+	case "backlinks":
+		if strings.TrimSpace(in.Ref) == "" {
+			return nil, errors.New("ref is required for action=backlinks")
+		}
+		return s.service.QueryBacklinks(ctx, app.NoteBacklinkGraphRequest{
+			VaultPath: s.vault,
+			NoteRef:   strings.TrimSpace(in.Ref),
+			Limit:     in.Limit,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported pinax_note action %q", in.Action)
+	}
+}
+
+func (s *Server) handleStatus(ctx context.Context, in StatusInput) (any, error) {
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	if action == "" {
+		action = "vault"
+	}
+	switch action {
+	case "vault":
+		return s.service.ValidateVault(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "stats":
+		return s.service.VaultStats(ctx, app.VaultStatsRequest{VaultPath: s.vault})
+	case "doctor":
+		return s.service.VaultDoctor(ctx, app.VaultDoctorRequest{VaultPath: s.vault})
+	case "index":
+		return s.service.IndexStatus(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "sync":
+		return s.service.SyncStatus(ctx, app.SyncStatusRequest{VaultPath: s.vault})
+	case "graph":
+		return s.service.GraphSummaryProjection(ctx, s.vault)
+	default:
+		return nil, fmt.Errorf("unsupported pinax_status action %q", in.Action)
+	}
+}
+
+func (s *Server) handleAsset(ctx context.Context, in AssetInput) (any, error) {
+	switch strings.ToLower(strings.TrimSpace(in.Action)) {
+	case "list":
+		return s.service.AssetList(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "verify":
+		return s.service.AssetVerify(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "orphans":
+		return s.service.AssetOrphans(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "missing":
+		return s.service.AssetMissing(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "templates":
+		return s.service.ListTemplates(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "prompts":
+		return s.service.PromptSearch(ctx, app.PromptAssetRequest{
+			VaultPath: s.vault,
+			Query:     strings.TrimSpace(in.Query),
+		})
+	default:
+		return nil, fmt.Errorf("unsupported pinax_asset action %q", in.Action)
+	}
+}
+
+func (s *Server) handleConfig(ctx context.Context, in ConfigInput) (any, error) {
+	switch strings.ToLower(strings.TrimSpace(in.Action)) {
+	case "health":
+		healthy := true
+		if _, err := s.service.ValidateVault(ctx, app.VaultRequest{VaultPath: s.vault}); err != nil {
+			healthy = false
+		}
+		return uxkit.NormalizeHealthPayload(uxkit.HealthPayload{
+			App:     "pinax",
+			Version: s.version,
+			DB: uxkit.HealthDB{
+				Driver:  "sqlite",
+				Schema:  "pinax",
+				Healthy: healthy,
+			},
+			MCPTools: append([]string(nil), ToolNames...),
+		}), nil
+	case "vaults":
+		reg, err := vaultregistry.LoadRegistry(vaultregistry.DefaultPaths())
 		if err != nil {
-			if mcpErr, ok := err.(*MCPError); ok {
-				resp.Error = mcpErr
-			} else {
-				resp.Error = newMCPError(-32603, "internal_error", err.Error())
+			return nil, err
+		}
+		return reg, nil
+	case "projects":
+		return s.service.ListProjects(ctx, app.VaultRequest{VaultPath: s.vault})
+	case "folders":
+		return s.service.ListFolders(ctx, app.FolderListRequest{VaultPath: s.vault, IncludeEmpty: true})
+	default:
+		return nil, fmt.Errorf("unsupported pinax_config action %q", in.Action)
+	}
+}
+
+// JSON-RPC 2.0 wire types.
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+// ServeHTTP implements Streamable HTTP MCP transport on /mcp.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodPost:
+	default:
+		w.Header().Set("Allow", "POST, DELETE")
+		writeRPCJSON(w, http.StatusMethodNotAllowed, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: mcpcore.CodeInvalidRequest, Message: "only POST and DELETE are supported on /mcp"},
+		})
+		return
+	}
+
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBodyBytes))
+	if err != nil {
+		writeRPCJSON(w, http.StatusBadRequest, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: mcpcore.CodeParseError, Message: fmt.Sprintf("read body failed: %v", err)},
+		})
+		return
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		writeRPCJSON(w, http.StatusBadRequest, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: mcpcore.CodeInvalidRequest, Message: "empty JSON-RPC request body"},
+		})
+		return
+	}
+
+	if trimmed[0] == '[' {
+		var reqs []rpcRequest
+		if err := json.Unmarshal(trimmed, &reqs); err != nil || len(reqs) == 0 {
+			writeRPCJSON(w, http.StatusBadRequest, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: mcpcore.CodeParseError, Message: "invalid JSON-RPC batch payload"},
+			})
+			return
+		}
+		var resps []rpcResponse
+		for _, req := range reqs {
+			resp, isNotif, isInit := s.handleRequest(r.Context(), req)
+			if isInit && w.Header().Get("Mcp-Session-Id") == "" {
+				w.Header().Set("Mcp-Session-Id", newSessionID(r.Header.Get("Mcp-Session-Id")))
+			}
+			if !isNotif {
+				resps = append(resps, resp)
 			}
 		}
-		if err := enc.Encode(resp); err != nil {
+		if len(resps) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(resps)
+		return
+	}
+
+	var req rpcRequest
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		writeRPCJSON(w, http.StatusBadRequest, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: mcpcore.CodeParseError, Message: fmt.Sprintf("invalid JSON: %v", err)},
+		})
+		return
+	}
+	resp, isNotif, isInit := s.handleRequest(r.Context(), req)
+	if isInit {
+		w.Header().Set("Mcp-Session-Id", newSessionID(r.Header.Get("Mcp-Session-Id")))
+	} else if sid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sid != "" {
+		w.Header().Set("Mcp-Session-Id", sid)
+	}
+	if isNotif {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeRPCJSON(w, http.StatusOK, resp)
+}
+
+// ServeStdio serves newline-delimited JSON-RPC 2.0 MCP traffic until EOF or ctx cancel.
+func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var mu sync.Mutex
+	writeResp := func(resp rpcResponse) error {
+		raw, err := json.Marshal(resp)
+		if err != nil {
 			return err
 		}
+		raw = append(raw, '\n')
+		mu.Lock()
+		defer mu.Unlock()
+		_, err = w.Write(raw)
+		return err
 	}
-	return scanner.Err()
-}
-
-const (
-	mcpGraphContextMaxEdges      = 20
-	mcpGraphContextMaxCandidates = 3
-	mcpGraphContextMaxEvidence   = 120
-)
-
-func boundedGraphProjectionData(data any, edgeKey string, facts map[string]any) map[string]any {
-	payload, _ := data.(map[string]any)
-	bounded := make(map[string]any, len(payload))
-	for key, value := range payload {
-		bounded[key] = value
-	}
-	links, _ := payload[edgeKey].([]domain.NoteLink)
-	boundedLinks, truncationFacts := boundMCPNoteLinks(links)
-	truncated := truncationFacts.truncated
-	if len(links) > mcpGraphContextMaxEdges {
-		truncated = true
-	}
-	if len(boundedLinks) > mcpGraphContextMaxEdges {
-		boundedLinks = boundedLinks[:mcpGraphContextMaxEdges]
-	}
-	bounded[edgeKey] = boundedLinks
-	facts[edgeKey+".total"] = fmt.Sprint(len(links))
-	facts[edgeKey+".returned"] = fmt.Sprint(len(boundedLinks))
-	if truncationFacts.candidates {
-		facts["candidates.truncated"] = "true"
-	}
-	if truncationFacts.evidence {
-		facts["evidence.truncated"] = "true"
-	}
-	if truncated {
-		facts["truncated"] = "true"
-	}
-	return bounded
-}
-
-type graphContextTruncationFacts struct {
-	truncated  bool
-	candidates bool
-	evidence   bool
-}
-
-func boundMCPNoteLinks(links []domain.NoteLink) ([]domain.NoteLink, graphContextTruncationFacts) {
-	limit := len(links)
-	if limit > mcpGraphContextMaxEdges {
-		limit = mcpGraphContextMaxEdges
-	}
-	bounded := make([]domain.NoteLink, 0, limit)
-	facts := graphContextTruncationFacts{truncated: len(links) > limit}
-	for _, link := range links[:limit] {
-		if link.Evidence != "" && len(link.Evidence) > mcpGraphContextMaxEvidence {
-			link.Evidence = strings.TrimSpace(link.Evidence[:mcpGraphContextMaxEvidence]) + "..."
-			facts.truncated = true
-			facts.evidence = true
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if len(link.Candidates) > mcpGraphContextMaxCandidates {
-			link.Candidates = link.Candidates[:mcpGraphContextMaxCandidates]
-			facts.truncated = true
-			facts.candidates = true
+		line, err := readLineLimited(br, s.maxBodyBytes)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
 		}
-		bounded = append(bounded, link)
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var req rpcRequest
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			if werr := writeResp(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: mcpcore.CodeParseError, Message: fmt.Sprintf("invalid JSON: %v", err)},
+			}); werr != nil {
+				return werr
+			}
+			continue
+		}
+		resp, isNotif, _ := s.handleRequest(ctx, req)
+		if isNotif {
+			continue
+		}
+		if werr := writeResp(resp); werr != nil {
+			return werr
+		}
 	}
-	return bounded, facts
 }
 
-func projectionMap(status, summary string, data any) map[string]any {
-	return map[string]any{"status": status, "summary": summary, "data": data}
-}
-
-func newMCPError(code int, legacyCode, message string) *MCPError {
-	return &MCPError{Code: code, Message: message, Data: map[string]any{"legacy_code": legacyCode}}
-}
-
-func (e *MCPError) Error() string {
-	legacyCode, _ := e.Data["legacy_code"].(string)
-	if legacyCode == "" {
-		legacyCode = fmt.Sprint(e.Code)
+func (s *Server) handleRequest(ctx context.Context, req rpcRequest) (resp rpcResponse, isNotif bool, isInit bool) {
+	isNotif = len(bytes.TrimSpace(req.ID)) == 0
+	id := req.ID
+	if isNotif {
+		id = json.RawMessage("null")
 	}
-	return legacyCode + ": " + e.Message
+	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: mcpcore.CodeInvalidRequest, Message: fmt.Sprintf("unsupported jsonrpc version %q", req.JSONRPC)},
+		}, false, false
+	}
+	switch req.Method {
+	case "initialize":
+		var params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(bytes.TrimSpace(req.Params)) > 0 {
+			_ = json.Unmarshal(req.Params, &params)
+		}
+		proto := strings.TrimSpace(params.ProtocolVersion)
+		if proto == "" {
+			proto = mcpcore.DefaultProtocolVersion
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: map[string]any{
+				"protocolVersion": proto,
+				"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+				"serverInfo":      map[string]any{"name": "pinax", "version": s.version},
+				"instructions":    s.instructions,
+			},
+		}, isNotif, true
+	case "notifications/initialized", "notifications/cancelled":
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{}}, true, false
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{}}, isNotif, false
+	case "tools/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result:  map[string]any{"tools": s.Tools()},
+		}, isNotif, false
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &rpcError{Code: mcpcore.CodeInvalidParams, Message: fmt.Sprintf("invalid tools/call params: %v", err)},
+			}, isNotif, false
+		}
+		rt, ok := s.byName[strings.TrimSpace(params.Name)]
+		if !ok {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &rpcError{Code: mcpcore.CodeInvalidParams, Message: fmt.Sprintf("unknown tool %q", params.Name)},
+			}, isNotif, false
+		}
+		out, err := rt.call(ctx, params.Arguments)
+		if err != nil {
+			rawErr, _ := json.Marshal(map[string]any{"error": redact.Text(err.Error())})
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result: mcpcore.CallToolResult{
+					Content: []mcpcore.ContentBlock{{Type: "text", Text: string(rawErr)}},
+					IsError: true,
+				},
+			}, isNotif, false
+		}
+		text := "{}"
+		if out != nil {
+			if str, ok := out.(string); ok {
+				text = str
+			} else if raw, err := json.Marshal(out); err == nil {
+				text = string(raw)
+			}
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: mcpcore.CallToolResult{
+				Content: []mcpcore.ContentBlock{{Type: "text", Text: text}},
+			},
+		}, isNotif, false
+	default:
+		if strings.HasPrefix(req.Method, "notifications/") {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{}}, true, false
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: mcpcore.CodeMethodNotFound, Message: fmt.Sprintf("method %q not found", req.Method)},
+		}, isNotif, false
+	}
+}
+
+func writeRPCJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func newSessionID(existing string) string {
+	if s := strings.TrimSpace(existing); s != "" {
+		return s
+	}
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return "mcp_" + hex.EncodeToString(b[:])
+}
+
+func readLineLimited(br *bufio.Reader, maxBytes int64) ([]byte, error) {
+	var buf bytes.Buffer
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if err != nil {
+			if errors.Is(err, io.EOF) && buf.Len() > 0 {
+				return buf.Bytes(), nil
+			}
+			return nil, err
+		}
+		if int64(buf.Len()+len(chunk)) > maxBytes {
+			return nil, fmt.Errorf("JSON-RPC line exceeds max size of %d bytes", maxBytes)
+		}
+		buf.Write(chunk)
+		if !isPrefix {
+			return buf.Bytes(), nil
+		}
+	}
 }

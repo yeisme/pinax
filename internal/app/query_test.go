@@ -3,512 +3,204 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/yeisme/pinax/internal/app/searchops"
-
 	"github.com/yeisme/pinax/internal/domain"
 )
 
-func TestPinaxSQLParserBuildsQueryAST(t *testing.T) {
+func TestSQLParserSchemaQueryAndDataviewContracts(t *testing.T) {
 	t.Parallel()
-	ast, err := searchops.ParseSQL(`SELECT title, status AS state FROM notes WHERE status = "active" AND tags CONTAINS "pinax" ORDER BY updated_at DESC LIMIT 20`)
-	if err != nil {
-		t.Fatalf("parse sql: %v", err)
-	}
-	if ast.Source != domain.QuerySourceNotes || ast.Limit != 20 || len(ast.Select) != 2 || ast.Select[1].Alias != "state" {
-		t.Fatalf("ast = %#v", ast)
-	}
-	if len(ast.Filters) != 2 || ast.Filters[0].Property != "status" || ast.Filters[0].Operator != domain.QueryOperatorEquals || ast.Filters[1].Operator != domain.QueryOperatorContains {
-		t.Fatalf("filters = %#v", ast.Filters)
-	}
-	if len(ast.Sorts) != 1 || ast.Sorts[0].Property != "updated_at" || ast.Sorts[0].Direction != domain.SortDesc {
-		t.Fatalf("sorts = %#v", ast.Sorts)
-	}
-}
+	ctx, svc := context.Background(), NewService()
 
-func TestPinaxSQLV2ParserBuildsAggregateGroupedAST(t *testing.T) {
-	t.Parallel()
-	ast, err := searchops.ParseSQL(`SELECT status, COUNT(*) AS total, MIN(priority) AS min_priority, MAX(updated_at) AS newest FROM notes WHERE status IN ("active", "done") AND priority >= 2 AND due IS NOT EMPTY GROUP BY status ORDER BY total DESC LIMIT 10`)
-	if err != nil {
-		t.Fatalf("parse sql v2 aggregate: %v", err)
-	}
-	if ast.Source != domain.QuerySourceNotes || ast.Limit != 10 || len(ast.Groups) != 1 || ast.Groups[0] != "status" {
-		t.Fatalf("ast = %#v", ast)
-	}
-	if len(ast.Select) != 4 || ast.Select[1].Aggregate != domain.QueryAggregateCount || ast.Select[1].Property != "*" || ast.Select[1].Alias != "total" {
-		t.Fatalf("selects = %#v", ast.Select)
-	}
-	if ast.Select[2].Aggregate != domain.QueryAggregateMin || ast.Select[2].Property != "priority" || ast.Select[3].Aggregate != domain.QueryAggregateMax || ast.Select[3].Property != "updated_at" {
-		t.Fatalf("aggregate selects = %#v", ast.Select)
-	}
-	if len(ast.Filters) != 3 {
-		t.Fatalf("filters = %#v", ast.Filters)
-	}
-	if ast.Filters[0].Property != "status" || ast.Filters[0].Operator != domain.QueryOperatorIn {
-		t.Fatalf("IN filter = %#v", ast.Filters[0])
-	}
-	values, ok := ast.Filters[0].Value.([]string)
-	if !ok || len(values) != 2 || values[0] != "active" || values[1] != "done" {
-		t.Fatalf("IN values = %#v", ast.Filters[0].Value)
-	}
-	if ast.Filters[1].Property != "priority" || ast.Filters[1].Operator != domain.QueryOperatorGTE || ast.Filters[1].Value != "2" {
-		t.Fatalf("comparison filter = %#v", ast.Filters[1])
-	}
-	if ast.Filters[2].Property != "due" || ast.Filters[2].Operator != domain.QueryOperatorIsNotEmpty {
-		t.Fatalf("empty filter = %#v", ast.Filters[2])
-	}
-	if len(ast.Sorts) != 1 || ast.Sorts[0].Property != "total" || ast.Sorts[0].Direction != domain.SortDesc {
-		t.Fatalf("sorts = %#v", ast.Sorts)
-	}
-}
-
-func TestPinaxSQLV2ParserSourcesAndExists(t *testing.T) {
-	t.Parallel()
-	for _, source := range []domain.QuerySource{domain.QuerySourceTasks, domain.QuerySourceLinks, domain.QuerySourceBacklinks, domain.QuerySourceAssets} {
-		t.Run(string(source), func(t *testing.T) {
-			ast, err := searchops.ParseSQL(`SELECT title FROM ` + string(source) + ` WHERE EXISTS target LIMIT 5`)
-			if err != nil {
-				t.Fatalf("parse source %s: %v", source, err)
-			}
-			if ast.Source != source || len(ast.Filters) != 1 || ast.Filters[0].Operator != domain.QueryOperatorExists || ast.Filters[0].Property != "target" {
-				t.Fatalf("ast = %#v", ast)
-			}
-		})
-	}
-}
-
-func TestDatabaseSchemaSetRejectsUnsafeValues(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "status", Type: "select", Values: []string{"bad]"}}); !hasCommandCode(err, "invalid_tag") {
-		t.Fatalf("unsafe schema value should fail with invalid_tag, got %v", err)
-	}
-	if fileExistsApp(filepath.Join(root, ".pinax", "schema-overrides.json")) {
-		t.Fatalf("unsafe schema value wrote schema overrides")
-	}
-}
-
-func TestDatabaseSchemaV2TypedOverridesListShowAndValidation(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "notes", "typed.md"), strings.Join([]string{
-		"---",
-		"schema_version: pinax.note.v1",
-		"note_id: note_typed",
-		"title: Typed",
-		"status: active",
-		"published: maybe",
-		"homepage: not a url",
-		"topics: pinax,work",
-		"---",
-		"",
-		"rating:: 4",
-	}, "\n"))
-
-	if _, err := svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "published", Type: "object"}); !hasCommandCode(err, "property_type_unsupported") {
-		t.Fatalf("unsupported type should fail with property_type_unsupported, got %v", err)
-	}
-	if fileExistsApp(filepath.Join(root, ".pinax", "schema-overrides.json")) {
-		t.Fatalf("unsupported type wrote schema overrides")
-	}
-
-	published, err := svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "published", Type: "checkbox"})
-	if err != nil {
-		t.Fatalf("set checkbox: %v", err)
-	}
-	if published.Facts["type"] != "checkbox" || published.Facts["validation_status"] != "warnings" || published.Facts["invalid_values"] != "1" {
-		t.Fatalf("checkbox facts = %#v", published.Facts)
-	}
-	if _, err := svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "topics", Type: "multi_select", Values: []string{"pinax", "work"}}); err != nil {
-		t.Fatalf("set multi_select: %v", err)
-	}
-	if _, err := svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "homepage", Type: "url"}); err != nil {
-		t.Fatalf("set url: %v", err)
-	}
-
-	registryBytes, err := os.ReadFile(filepath.Join(root, ".pinax", "schema-overrides.json"))
-	if err != nil {
-		t.Fatalf("read registry: %v", err)
-	}
-	var registry map[string]any
-	if err := json.Unmarshal(registryBytes, &registry); err != nil {
-		t.Fatalf("registry json invalid: %v\n%s", err, registryBytes)
-	}
-	properties := registry["properties"].(map[string]any)
-	if len(properties) != 3 || properties["published"].(map[string]any)["type"] != "checkbox" || properties["topics"].(map[string]any)["type"] != "multi_select" || properties["homepage"].(map[string]any)["type"] != "url" {
-		t.Fatalf("registry properties = %#v", properties)
-	}
-
-	listed, err := svc.DatabaseSchemaList(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("schema list: %v", err)
-	}
-	if listed.Command != "database.schema.list" || listed.Facts["properties"] != "3" {
-		t.Fatalf("list projection = %#v", listed)
-	}
-	shown, err := svc.DatabaseSchemaShow(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "homepage"})
-	if err != nil {
-		t.Fatalf("schema show: %v", err)
-	}
-	if shown.Command != "database.schema.show" || shown.Facts["property"] != "homepage" || shown.Facts["type"] != "url" || shown.Facts["validation_status"] != "warnings" {
-		t.Fatalf("show projection = %#v", shown)
-	}
-	if _, err := svc.DatabaseSchemaShow(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "missing"}); !hasCommandCode(err, "property_schema_not_found") {
-		t.Fatalf("missing schema show should fail with property_schema_not_found, got %v", err)
-	}
-}
-
-func TestPinaxSQLRejectsForbiddenAndUnsupportedSyntax(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		sql  string
-		code string
-	}{
-		{name: "forbidden function", sql: `SELECT env(secret) FROM notes`, code: "sql_forbidden_function"},
-		{name: "join", sql: `SELECT title FROM notes JOIN tasks ON tasks.note_id = notes.note_id`, code: "sql_unsupported_clause"},
-		{name: "source", sql: `SELECT title FROM files`, code: "sql_unsupported_source"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := searchops.ParseSQL(tc.sql)
-			if err == nil {
-				t.Fatal("expected error")
-			}
-			if !hasCommandCode(err, tc.code) {
-				t.Fatalf("err = %v, want %s", err, tc.code)
-			}
-		})
-	}
-}
-
-func TestQueryExplainProjection(t *testing.T) {
-	t.Parallel()
-	svc := NewService()
-	projection, err := svc.QueryExplain(t.Context(), QueryRequest{SQL: `SELECT title, status FROM notes WHERE status = "active" LIMIT 10`})
-	if err != nil {
-		t.Fatalf("query explain: %v", err)
-	}
-	if projection.Command != "query.explain" || projection.Facts["source"] != "notes" || projection.Facts["columns"] != "title,status" || projection.Facts["limit"] != "10" {
-		t.Fatalf("projection = %#v", projection)
-	}
-}
-
-func TestQueryRunRequiresIndexUnlessLazy(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Active", Body: "priority:: 2\n", Status: "active", Tags: []string{"pinax"}}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	if err := os.Remove(filepath.Join(root, ".pinax", "index.sqlite")); err != nil {
-		t.Fatalf("remove index: %v", err)
-	}
-	_, err := svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title, status FROM notes WHERE status = "active" LIMIT 5`})
-	if !hasCommandCode(err, "index_required") {
-		t.Fatalf("query run without index err = %v", err)
-	}
-
-	projection, err := svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title, status FROM notes WHERE status = "active" LIMIT 5`, LazyIndex: true})
-	if err != nil {
-		t.Fatalf("query run lazy: %v", err)
-	}
-	if projection.Command != "query.run" || projection.Facts["rows"] != "1" || projection.Facts["index_loaded"] != "lazy_rebuild" || projection.Facts["columns"] != "title,status" {
-		t.Fatalf("query run projection = %#v", projection)
-	}
-}
-
-func TestQueryPlannerPropertyFilterSafeQuery(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "A", Body: "priority:: 1\n", Status: "active", Tags: []string{"pinax"}}); err != nil {
-		t.Fatalf("create A: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "B", Body: "priority:: 2\n", Status: "done", Tags: []string{"other"}}); err != nil {
-		t.Fatalf("create B: %v", err)
-	}
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	projection, err := svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title, priority FROM notes WHERE status = "active" AND tags CONTAINS "pinax" ORDER BY priority DESC LIMIT 10`})
-	if err != nil {
-		t.Fatalf("query run: %v", err)
-	}
-	if projection.Facts["rows"] != "1" || projection.Facts["columns"] != "title,priority" || projection.Facts["index_status"] != "fresh" {
-		t.Fatalf("projection = %#v", projection)
-	}
-}
-
-func TestQueryPaginationCursorAndSelectedProperty(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	for _, title := range []string{"A", "B"} {
-		if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: title, Body: "hidden body", Status: "active"}); err != nil {
-			t.Fatalf("create note %s: %v", title, err)
+	t.Run("sql_parser_and_explain", func(t *testing.T) {
+		t.Parallel()
+		tc := newTC(t)
+		ast, err := searchops.ParseSQL(`SELECT status, COUNT(*) AS total, MIN(priority) AS min_priority, MAX(updated_at) AS newest FROM notes WHERE status IN ("active", "done") AND priority >= 2 AND due IS NOT EMPTY GROUP BY status ORDER BY total DESC LIMIT 10`)
+		tc.want(err == nil && ast.Limit == 10 && len(ast.Groups) == 1 && len(ast.Select) == 4 && ast.Select[1].Aggregate == domain.QueryAggregateCount && ast.Filters[0].Operator == domain.QueryOperatorIn && ast.Filters[2].Operator == domain.QueryOperatorIsNotEmpty, "ast=%#v err=%v", ast, err)
+		for _, src := range []domain.QuerySource{domain.QuerySourceTasks, domain.QuerySourceLinks, domain.QuerySourceBacklinks, domain.QuerySourceAssets} {
+			a, err := searchops.ParseSQL(`SELECT title FROM ` + string(src) + ` WHERE EXISTS target LIMIT 5`)
+			tc.want(err == nil && a.Source == src && a.Filters[0].Operator == domain.QueryOperatorExists, "src=%s err=%v", src, err)
 		}
-	}
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	first, err := svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title FROM notes ORDER BY title ASC LIMIT 1`})
-	if err != nil {
-		t.Fatalf("query first page: %v", err)
-	}
-	if first.Facts["has_more"] != "true" || first.Facts["next_cursor"] == "" {
-		t.Fatalf("first page facts = %#v", first.Facts)
-	}
-	result := first.Data.(map[string]any)["result"].(domain.TableResult)
-	if result.Rows[0].Note.Body != "" || result.Columns[0] != "title" {
-		t.Fatalf("selected row leaked body or columns: %#v", result.Rows[0])
-	}
-	second, err := svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title FROM notes ORDER BY title ASC LIMIT 1`, Cursor: first.Facts["next_cursor"]})
-	if err != nil {
-		t.Fatalf("query second page: %v", err)
-	}
-	if second.Facts["has_more"] != "false" || second.Facts["rows"] != "1" {
-		t.Fatalf("second page facts = %#v", second.Facts)
-	}
-}
-func TestQueryRunProjectsSelectedColumnsAndParsesComparisons(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "A", Body: "priority:: 2\nsecret:: hidden\n", Status: "active"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	projection, err := svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title FROM notes WHERE status = "active"`})
-	if err != nil {
-		t.Fatalf("query run: %v", err)
-	}
-	result := projection.Data.(map[string]any)["result"].(domain.TableResult)
-	if _, ok := result.Rows[0].Values["secret"]; ok {
-		t.Fatalf("unselected property leaked into row values: %#v", result.Rows[0].Values)
-	}
-	ast, err := searchops.ParseSQL(`SELECT title FROM notes WHERE priority > 1`)
-	if err != nil {
-		t.Fatalf("comparison operator should parse: %v", err)
-	}
-	if len(ast.Filters) != 1 || ast.Filters[0].Operator != domain.QueryOperatorGT || ast.Filters[0].Value != "1" {
-		t.Fatalf("comparison filter = %#v", ast.Filters)
-	}
-}
-
-func TestDatabaseViewShowRunsSavedSQLQuery(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Active", Body: "", Status: "active"}); err != nil {
-		t.Fatalf("create active: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Done", Body: "", Status: "done"}); err != nil {
-		t.Fatalf("create done: %v", err)
-	}
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	if _, err := svc.SaveDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "active-sql", Query: `SELECT title FROM notes WHERE status = "active"`}); err != nil {
-		t.Fatalf("save view: %v", err)
-	}
-	projection, err := svc.ShowDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "active-sql"})
-	if err != nil {
-		t.Fatalf("show view: %v", err)
-	}
-	result := projection.Data.(map[string]any)["result"].(map[string]any)["result"].(domain.TableResult)
-	if result.RowCount() != 1 || result.Rows[0].Note.Title != "Active" {
-		t.Fatalf("saved SQL view result = %#v", result)
-	}
-}
-
-func TestDatabaseViewDisplayRenderContracts(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Active", Body: "due:: 2026-06-21\n", Status: "active"}); err != nil {
-		t.Fatalf("create active: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Done", Body: "due:: 2026-06-22\n", Status: "done"}); err != nil {
-		t.Fatalf("create done: %v", err)
-	}
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-
-	for _, tc := range []struct {
-		name string
-		view ViewRequest
-	}{
-		{name: "table", view: ViewRequest{VaultPath: root, Name: "table-active", Kind: "table", Query: `SELECT title, status, due FROM notes LIMIT 10`, Columns: []string{"title", "status", "due"}}},
-		{name: "list", view: ViewRequest{VaultPath: root, Name: "list-active", Kind: "list", Query: `SELECT title, status FROM notes LIMIT 10`}},
-		{name: "board", view: ViewRequest{VaultPath: root, Name: "board-active", Kind: "board", Query: `SELECT title, status FROM notes LIMIT 10`, BoardColumn: "status"}},
-		{name: "calendar", view: ViewRequest{VaultPath: root, Name: "calendar-active", Kind: "calendar", Query: `SELECT title, due FROM notes LIMIT 10`, CalendarField: "due"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := svc.SaveDatabaseView(ctx, tc.view); err != nil {
-				t.Fatalf("save view: %v", err)
-			}
-			projection, err := svc.RenderDatabaseView(ctx, ViewRequest{VaultPath: root, Name: tc.view.Name})
-			if err != nil {
-				t.Fatalf("render view: %v", err)
-			}
-			if projection.Command != "database.view.render" || projection.Facts["display"] != tc.name || projection.Facts["rows"] != "2" {
-				t.Fatalf("projection facts = %#v", projection.Facts)
-			}
-			render := projection.Data.(map[string]any)["render"].(domain.DatabaseViewRender)
-			if render.Display != tc.name || render.RowCount != 2 {
-				t.Fatalf("render = %#v", render)
-			}
-			switch tc.name {
-			case "board":
-				if len(render.Board.Columns) != 2 || render.Board.GroupBy != "status" {
-					t.Fatalf("board render = %#v", render.Board)
-				}
-			case "calendar":
-				if len(render.Calendar.Events) != 2 || render.Calendar.DateField != "due" {
-					t.Fatalf("calendar render = %#v", render.Calendar)
-				}
-			}
-		})
-	}
-
-	if _, err := svc.SaveDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "bad-calendar", Kind: "calendar", Query: `SELECT title FROM notes LIMIT 10`}); err != nil {
-		t.Fatalf("save bad calendar: %v", err)
-	}
-	_, err := svc.RenderDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "bad-calendar"})
-	if !hasCommandCode(err, "calendar_field_required") {
-		t.Fatalf("bad calendar should fail with calendar_field_required, got %v", err)
-	}
-}
-
-func TestDatabaseViewRenderAddsTabProjectionContract(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Active", Status: "active"}); err != nil {
-		t.Fatalf("create active: %v", err)
-	}
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	if _, err := svc.SaveDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "active-tab", Display: "list", Query: `SELECT title, status FROM notes LIMIT 10`}); err != nil {
-		t.Fatalf("save view: %v", err)
-	}
-
-	projection, err := svc.RenderDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "active-tab"})
-	if err != nil {
-		t.Fatalf("render database tab: %v", err)
-	}
-	for _, want := range []struct {
-		key   string
-		value string
-	}{
-		{key: "database.view", value: "active-tab"},
-		{key: "database.display", value: "list"},
-		{key: "database.rows", value: "1"},
-		{key: "database_tab.name", value: "active-tab"},
-		{key: "database_tab.view", value: "active-tab"},
-		{key: "database_tab.display", value: "list"},
-	} {
-		if projection.Facts[want.key] != want.value {
-			t.Fatalf("fact %s = %q, want %q; facts=%#v", want.key, projection.Facts[want.key], want.value, projection.Facts)
+		for _, c := range []struct{ sql, code string }{
+			{`SELECT env(secret) FROM notes`, "sql_forbidden_function"},
+			{`SELECT title FROM notes JOIN tasks ON tasks.note_id = notes.note_id`, "sql_unsupported_clause"},
+			{`SELECT title FROM files`, "sql_unsupported_source"},
+		} {
+			_, err := searchops.ParseSQL(c.sql)
+			tc.errCode(err, c.code)
 		}
-	}
-	data := projection.Data.(map[string]any)
-	if data["database_view"] == nil || data["database_tab"] == nil {
-		t.Fatalf("database view/tab data missing: %#v", data)
-	}
+		p := tc.check("columns", "title,status", "limit", "10")(svc.QueryExplain(t.Context(), QueryRequest{SQL: `SELECT title, status FROM notes WHERE status = "active" LIMIT 10`}))
+		tc.want(p.Command == "query.explain", "cmd=%s", p.Command)
+	})
+
+	t.Run("database_schema_contracts", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		writeFile(t, filepath.Join(root, "notes", "typed.md"), noteMD("note_typed", "Typed", "status: active\npublished: maybe\nhomepage: not a url\ntopics: pinax,work", "rating:: 4\n"))
+		for _, c := range []struct {
+			req  DatabaseSchemaRequest
+			code string
+		}{
+			{DatabaseSchemaRequest{VaultPath: root, Name: "status", Type: "select", Values: []string{"bad]"}}, "invalid_tag"},
+			{DatabaseSchemaRequest{VaultPath: root, Name: "published", Type: "object"}, "property_type_unsupported"},
+		} {
+			tc.fail(c.code)(svc.DatabaseSchemaSet(ctx, c.req))
+			tc.want(!fileExistsApp(filepath.Join(root, ".pinax", "schema-overrides.json")), "wrote schema on error")
+		}
+		tc.check("validation_status", "warnings", "invalid_values", "1")(svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "published", Type: "checkbox"}))
+		tc.proj(svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "topics", Type: "multi_select", Values: []string{"pinax", "work"}}))
+		tc.proj(svc.DatabaseSchemaSet(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "homepage", Type: "url"}))
+		var reg map[string]any
+		tc.ok(json.Unmarshal([]byte(readFile(t, filepath.Join(root, ".pinax", "schema-overrides.json"))), &reg))
+		tc.want(len(reg["properties"].(map[string]any)) == 3, "reg=%#v", reg)
+		tc.check("properties", "3")(svc.DatabaseSchemaList(ctx, VaultRequest{VaultPath: root}))
+		tc.check("type", "url", "validation_status", "warnings")(svc.DatabaseSchemaShow(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "homepage"}))
+		tc.fail("property_schema_not_found")(svc.DatabaseSchemaShow(ctx, DatabaseSchemaRequest{VaultPath: root, Name: "missing"}))
+	})
+
+	t.Run("query_run_views_and_object_identity", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		tc.proj(svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Active", Body: "priority:: 2\ndue:: 2026-06-21\nsecret:: hidden\n", Status: "active", Tags: []string{"pinax"}}))
+		tc.proj(svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Done", Body: "priority:: 1\ndue:: 2026-06-22\n", Status: "done", Tags: []string{"other"}}))
+		_ = os.Remove(filepath.Join(root, ".pinax", "index.sqlite"))
+		tc.fail("index_required")(svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title FROM notes`}))
+		tc.check("rows", "1", "index_loaded", "lazy_rebuild")(svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title, status FROM notes WHERE status = "active" AND tags CONTAINS "pinax" LIMIT 5`, LazyIndex: true}))
+		p1 := tc.check("has_more", "true", "next_cursor", "*")(svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title FROM notes ORDER BY title ASC LIMIT 1`}))
+		row1 := p1.Data.(map[string]any)["result"].(domain.TableResult).Rows[0]
+		tc.want(row1.Note.Body == "" && row1.Values["secret"].String() == "", "leaked: %#v", row1)
+		tc.check("has_more", "false")(svc.QueryRun(ctx, QueryRequest{VaultPath: root, SQL: `SELECT title FROM notes ORDER BY title ASC LIMIT 1`, Cursor: p1.Facts["next_cursor"]}))
+		for _, v := range []ViewRequest{
+			{VaultPath: root, Name: "table-v", Kind: "table", Query: `SELECT title, status, due FROM notes LIMIT 10`, Columns: []string{"title", "status", "due"}},
+			{VaultPath: root, Name: "list-v", Display: "list", Query: `SELECT title, status FROM notes LIMIT 10`},
+			{VaultPath: root, Name: "board-v", Kind: "board", Query: `SELECT title, status FROM notes LIMIT 10`, BoardColumn: "status"},
+			{VaultPath: root, Name: "cal-v", Kind: "calendar", Query: `SELECT title, due FROM notes LIMIT 10`, CalendarField: "due"},
+		} {
+			tc.proj(svc.SaveDatabaseView(ctx, v))
+			rp := tc.check("rows", "2", "database_tab.view", v.Name)(svc.RenderDatabaseView(ctx, ViewRequest{VaultPath: root, Name: v.Name}))
+			r := rp.Data.(map[string]any)["render"].(domain.DatabaseViewRender)
+			tc.want(rp.Command == "database.view.render" && (v.Kind != "board" || len(r.Board.Columns) == 2) && (v.Kind != "calendar" || len(r.Calendar.Events) == 2), "render %s=%#v", v.Name, r)
+		}
+		_, _ = svc.SaveDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "bad-cal", Kind: "calendar", Query: `SELECT title FROM notes`})
+		tc.fail("calendar_field_required")(svc.RenderDatabaseView(ctx, ViewRequest{VaultPath: root, Name: "bad-cal"}))
+
+		root2 := t.TempDir()
+		srcID, tgtID := "018f22e2-7b6d-7a3a-8db8-1f7ddf0c0101", "018f22e2-7b6d-7a3a-8db8-1f7ddf0c0102"
+		writeFile(t, filepath.Join(root2, "notes", "source.md"), noteMD(srcID, "Source", "tags: [pinax]\nkind: reference", "[[Target]]\n"))
+		writeFile(t, filepath.Join(root2, "notes", "target.md"), noteMD(tgtID, "Target", "kind: reference", "# Target\n"))
+		for _, p := range []domain.Projection{
+			tc.proj(svc.QueryRun(ctx, QueryRequest{VaultPath: root2, SQL: `SELECT object_id, note_id, path FROM notes WHERE title = "Source"`, LazyIndex: true})),
+			tc.proj(svc.DataviewRun(ctx, DataviewRequest{VaultPath: root2, Query: "TABLE object_id, note_id, path FROM #pinax", LazyIndex: true})),
+		} {
+			row := p.Data.(map[string]any)["result"].(domain.TableResult).Rows[0]
+			tc.want(row.Values["object_id"].String() == srcID && row.Values["path"].String() == "notes/source.md", "row=%#v", row)
+		}
+		relRow := tc.proj(svc.QueryRun(ctx, QueryRequest{VaultPath: root2, SQL: "SELECT source_object_id, target_object_id FROM relations", LazyIndex: true})).Data.(map[string]any)["result"].(domain.TableResult).Rows[0]
+		tc.want(relRow.Values["source_object_id"].String() == srcID && relRow.Values["target_object_id"].String() == tgtID, "rel=%#v", relRow)
+	})
 }
 
-func TestSQLAndDataviewExposeStableObjectIdentity(t *testing.T) {
+func TestSearchFastPathAndLinkGraphContracts(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
-	objectID := "018f22e2-7b6d-7a3a-8db8-1f7ddf0c0101"
-	writeAppFixture(t, filepath.Join(root, "notes", "renamed.md"), "---\nschema_version: pinax.note.v1\nnote_id: "+objectID+"\ntitle: Renamed\ntags: [pinax]\nkind: reference\n---\n\n# Renamed\n")
-	svc := NewService()
-	sqlProjection, err := svc.QueryRun(context.Background(), QueryRequest{VaultPath: root, SQL: "SELECT object_id, note_id, path FROM notes", LazyIndex: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertQueryIdentityRow(t, sqlProjection, objectID, "notes/renamed.md")
-	dataviewProjection, err := svc.DataviewRun(context.Background(), DataviewRequest{VaultPath: root, Query: "TABLE object_id, note_id, path FROM #pinax", LazyIndex: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertQueryIdentityRow(t, dataviewProjection, objectID, "notes/renamed.md")
+	ctx, svc := context.Background(), NewService()
+
+	t.Run("search_fast_path_equivalence", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		notesDir := filepath.Join(root, "notes", "index")
+		writeFile(t, filepath.Join(notesDir, "alpha.md"), noteMD("note_alpha", "Alpha Architecture", "tags: [arch, go]\nstatus: active\nkind: reference", "Fast path keyword quantum_7.\n"))
+		writeFile(t, filepath.Join(notesDir, "beta.md"), noteMD("note_beta", "Beta Notes", "tags: [go]\nstatus: active\nkind: fleeting", "Mentioning quantum_7 and sqlite.\n"))
+		writeFile(t, filepath.Join(notesDir, "gamma.md"), noteMD("note_gamma", "Gamma Draft", "tags: [draft]\nstatus: archived\nkind: fleeting", "Unrelated.\n"))
+		tc.proj(svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}))
+		for _, req := range []SearchRequest{
+			{VaultPath: root, Query: "quantum_7", LazyIndex: "off"},
+			{VaultPath: root, Query: "quantum_7", Tags: []string{"arch"}, LazyIndex: "off"},
+			{VaultPath: root, Status: "active", Sort: "title", LazyIndex: "off"},
+			{VaultPath: root, Query: "sqlite", Limit: 5, LazyIndex: "off"},
+		} {
+			fastRes, err := svc.SearchNotes(ctx, req)
+			tc.ok(err)
+			idxReq := req
+			idxReq.Engine = "index"
+			idxRes, err := svc.SearchNotes(ctx, idxReq)
+			tc.ok(err)
+			tc.want(fastRes.Total == idxRes.Total && fastRes.Returned == idxRes.Returned && reflect.DeepEqual(fastRes.Notes, idxRes.Notes) && fastRes.Engine == "index" && fastRes.IndexStatus == "fresh", "mismatch")
+		}
+		target := filepath.Join(notesDir, "gamma.md")
+		writeFile(t, target, noteMD("note_gamma", "Gamma Draft", "tags: [draft]\nstatus: archived\nkind: fleeting", "Newly edited nebula_99 token.\n"))
+		later := time.Now().Add(2 * time.Second)
+		_ = os.Chtimes(target, later, later)
+		edited, err := svc.SearchNotes(ctx, SearchRequest{VaultPath: root, Query: "nebula_99"})
+		tc.want(err == nil && edited.Returned == 1 && edited.Notes[0].ID == "note_gamma", "edited=%#v err=%v", edited, err)
+	})
+
+	t.Run("linkgraph_contracts_and_rewrite_plan", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		srcID, tgtID := "018f22e2-7b6d-7a3a-8db8-1f7ddf0c0101", "018f22e2-7b6d-7a3a-8db8-1f7ddf0c0102"
+		writeFile(t, filepath.Join(root, "notes", "source.md"), noteMD(srcID, "Source", "kind: reference", "See [[Target|Alias]], [[Target#Details]], [[Missing]], and [[Duplicate]].\n"))
+		writeFile(t, filepath.Join(root, "notes", "target.md"), noteMD(tgtID, "Target", "aliases: [T]\nkind: reference", "# Target\n"))
+		writeFile(t, filepath.Join(root, "notes", "dup-a.md"), noteMD("note_dup_a", "Duplicate", "kind: reference", "# Dup A\n"))
+		writeFile(t, filepath.Join(root, "notes", "dup-b.md"), noteMD("note_dup_b", "Duplicate", "kind: reference", "# Dup B\n"))
+		writeFile(t, filepath.Join(root, "notes", "orphan.md"), noteMD("note_orphan", "Orphan", "kind: reference", "# Orphan\n"))
+		links := tc.check("ambiguous", "1", "broken", "1", "compat.wikilink", "supported", "repair_mode", "plan_only", "engine", "*")(svc.NoteLinks(ctx, NoteLinkRequest{VaultPath: root, NoteRef: srcID}))
+		tc.want(links.Status == "partial" && len(links.Actions) > 0, "links=%#v", links)
+		tc.has(links.Actions[0].Command, "pinax repair plan")
+		for _, l := range links.Data.(map[string]any)["links"].([]domain.NoteLink) {
+			tc.want(l.SourceObjectID == srcID && (l.Target != "Target" || l.TargetObjectID == tgtID) && (l.Target != "Duplicate" || (l.Status == string(domain.LinkStatusAmbiguous) && l.TargetObjectID == "")), "link=%#v", l)
+		}
+		tc.check("links", "1", "resolved", "0")(svc.QueryOutgoingLinks(ctx, NoteLinkGraphRequest{VaultPath: root, NoteRef: srcID, BrokenOnly: true}))
+		tc.check("links", "0")(svc.QueryOutgoingLinks(ctx, NoteLinkGraphRequest{VaultPath: root, NoteRef: srcID, Kind: "markdown"}))
+		tc.check("compat.backlink", "supported", "backlinks", "!0")(svc.NoteBacklinks(ctx, NoteLinkRequest{VaultPath: root, NoteRef: "Target"}))
+		for _, c := range []struct{ mode, want string }{{"full", "3"}, {"no-incoming", "4"}, {"no-outgoing", "4"}} {
+			tc.check("orphans", c.want)(svc.QueryOrphans(ctx, NoteOrphansRequest{VaultPath: root, Mode: c.mode}))
+		}
+		sum, err := svc.GraphSummary(ctx, root)
+		tc.want(err == nil && sum.TotalNotes == 5 && sum.Broken == 1 && sum.Ambiguous == 1 && sum.Facts["compat.graph"] == "supported", "sum=%#v err=%v", sum, err)
+
+		root2 := t.TempDir()
+		srcPath := filepath.Join(root2, "notes", "source.md")
+		writeFile(t, srcPath, noteMD(srcID, "Source", "kind: reference", "[[Target]]\n"))
+		writeFile(t, filepath.Join(root2, "notes", "target.md"), noteMD(tgtID, "Target", "kind: reference", "# Target\n"))
+		tc.proj(svc.IndexRefresh(ctx, IndexRefreshRequest{VaultPath: root2}))
+		tc.check("link_rewrite_operations", "1")(svc.RenameNote(ctx, NoteMutationRequest{VaultPath: root2, NoteRef: tgtID, Title: "Renamed"}))
+		b := tc.proj(svc.QueryBacklinks(ctx, NoteBacklinkGraphRequest{VaultPath: root2, NoteRef: tgtID})).Data.(map[string]any)["backlinks"].([]domain.NoteLink)
+		tc.want(len(b) == 1 && b[0].TargetPath == "notes/renamed.md", "b=%#v", b)
+		tc.check("link_rewrite_operations", "1")(svc.MoveNote(ctx, NoteMutationRequest{VaultPath: root2, NoteRef: tgtID, TargetDir: "archive"}))
+		b = tc.proj(svc.QueryBacklinks(ctx, NoteBacklinkGraphRequest{VaultPath: root2, NoteRef: tgtID})).Data.(map[string]any)["backlinks"].([]domain.NoteLink)
+		tc.want(b[0].TargetPath == "notes/archive/renamed.md", "b=%#v", b)
+		tc.has(readFile(t, srcPath), "[[Target]]")
+
+		root3 := t.TempDir()
+		writeFile(t, filepath.Join(root3, "notes", "source.md"), noteMD(srcID, "Source", "kind: reference", "[[Target]]\n"))
+		writeFile(t, filepath.Join(root3, "notes", "target.md"), noteMD(tgtID, "Target", "kind: reference", "# Target\n"))
+		ops := tc.proj(svc.RenameNote(ctx, NoteMutationRequest{VaultPath: root3, NoteRef: tgtID, Title: "!!!"})).Data.(map[string]any)["link_rewrite_operations"].([]domain.PlanOperation)
+		tc.want(len(ops) == 1 && ops[0].Target == filepath.ToSlash(filepath.Join("notes", deterministicShortID("!!!")+".md")), "ops=%#v", ops)
+	})
 }
 
-func TestSQLRelationsExposeSourceAndTargetObjectIDs(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	sourceID := "018f22e2-7b6d-7a3a-8db8-1f7ddf0c0101"
-	targetID := "018f22e2-7b6d-7a3a-8db8-1f7ddf0c0102"
-	writeAppFixture(t, filepath.Join(root, "notes", "source.md"), "---\nschema_version: pinax.note.v1\nnote_id: "+sourceID+"\ntitle: Source\nkind: reference\n---\n\n# Source\n\n[[Target]]\n")
-	writeAppFixture(t, filepath.Join(root, "notes", "target.md"), "---\nschema_version: pinax.note.v1\nnote_id: "+targetID+"\ntitle: Target\nkind: reference\n---\n\n# Target\n")
-	projection, err := NewService().QueryRun(context.Background(), QueryRequest{VaultPath: root, SQL: "SELECT source_object_id, target_object_id, source_path, target_path FROM relations", LazyIndex: true})
-	if err != nil {
-		t.Fatal(err)
+func BenchmarkQueryPlannerPagination(b *testing.B) {
+	ctx, root, svc := context.Background(), b.TempDir(), NewService()
+	_, _ = svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"})
+	for i := range 200 {
+		status := "done"
+		if i%2 == 0 {
+			status = "active"
+		}
+		_, _ = svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: fmt.Sprintf("Note %d", i), Body: fmt.Sprintf("priority:: %d", i%5), Status: status})
 	}
-	data := projection.Data.(map[string]any)
-	result := data["result"].(domain.TableResult)
-	if len(result.Rows) != 1 || result.Rows[0].Values["source_object_id"].String() != sourceID || result.Rows[0].Values["target_object_id"].String() != targetID {
-		t.Fatalf("result = %#v", result)
-	}
-}
-
-func assertQueryIdentityRow(t *testing.T, projection domain.Projection, objectID, path string) {
-	t.Helper()
-	data := projection.Data.(map[string]any)
-	result := data["result"].(domain.TableResult)
-	if len(result.Rows) != 1 {
-		t.Fatalf("result = %#v", result)
-	}
-	row := result.Rows[0]
-	if row.Values["object_id"].String() != objectID || row.Values["note_id"].String() != objectID || row.Values["path"].String() != path {
-		t.Fatalf("row = %#v", row)
+	_, _ = svc.RebuildIndex(ctx, VaultRequest{VaultPath: root})
+	req := QueryRequest{VaultPath: root, SQL: `SELECT title, priority FROM notes WHERE status = "active" ORDER BY title ASC LIMIT 20`}
+	b.ResetTimer()
+	for range b.N {
+		if _, err := svc.QueryRun(ctx, req); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -1,8 +1,12 @@
 # Pinax Command Manual
 
+- Experimental note proposals, bounded rendered trees and version references: [guide](../guides/note-proposals-and-rendered-views.md).
+
 This directory manages Pinax CLI command documentation. The root README keeps only common paths and examples; as the number of commands grows, command responsibilities, recommended workflows, safety boundaries, and migration notes are placed here.
 
 ## How to Read
+
+- For Agent capture, five-note review batches and reading in your existing editor: see the [daily knowledge workflow](../guides/daily-knowledge.md).
 
 - If you do not know where to start: run `pinax --help`; it shows nine personal local entry points.
 - To inspect every existing advanced and compatibility surface, run `pinax commands`.
@@ -63,10 +67,12 @@ The default root help is intentionally smaller than this map. Commands marked ad
 | Note workflow | [`pinax note`](./note.md) | Create, read, edit, move, archive, delete, tag, and view links for notes. |
 | Note workflow | [`pinax import markdown`](./import.md) | Bring external Markdown files or directories into the vault. |
 | Note workflow | [`pinax export markdown`](./export.md) | Export a Markdown bundle by criteria. |
+| Automation and integration | [`pinax knowledge`](./knowledge.md) | Export an allowlisted, refs-only knowledge projection for retrieval-plane ingestion. |
 | Note workflow | [`pinax template`](./template.md) | Manage Markdown templates and template rendering records. |
 | Organization and retrieval | [`pinax view`](./view.md) | Save and reuse a set of note filtering criteria. |
 | Organization and retrieval | [`pinax folder`](./folder.md) | Uniformly create, move, delete, take over, and repair vault directories. |
-| Organization and retrieval | [`pinax search`](./search.md) | Search local notes, with support for filters such as tag, folder, kind, status, and link target. |
+| Organization and retrieval | [`pinax search`](./search.md) | Search local notes, with support for filters such as tag, folder, kind, status, and link target, plus facet synthesis, trust/freshness filters, and `search show` detail cards. |
+| Organization and retrieval | [`pinax browse`](./browse.md) | Compose a read-only synthesized directory view with trust and freshness badges; never writes the vault or index. |
 | Organization and retrieval | [`pinax memory`](./memory.md) | Capture cited facts, decisions, events, and tasks for deterministic agent memory with explainable ranking signals. |
 | Organization and retrieval | [`pinax graph`](./graph.md) | Rebuild and query local knowledge graph projections for prompt/content assets. |
 | Organization and retrieval | [`pinax query`](./query.md) | Run controlled Pinax SQL queries against the local note database. |
@@ -75,6 +81,7 @@ The default root help is intentionally smaller than this map. Commands marked ad
 | Organization and retrieval | [`pinax metadata`](./metadata.md) | Plan and apply frontmatter metadata completion. |
 | Organization and retrieval | [`pinax repair`](./repair.md) | Generate maintenance plans from doctor issues and apply only low-risk fixes. |
 | Organization and retrieval | [`pinax organize`](./organize.md) | Plan, save, list, and apply note-structure organization plans. |
+| Organization and retrieval | [`pinax pipeline`](./pipeline.md) | Read-only unified view of pending plan/apply pipeline plans (with freshness) and recent apply receipts. |
 | Organization and retrieval | [`pinax proof`](./proof.md) | Run the local Capture -> Retrieve -> Diagnose -> Plan -> Snapshot -> Apply safely proof loop. |
 | Organization and retrieval | [`pinax brain`](./brain.md) | Agent Brain preview command group; `brain answer` is implemented as read-only extractive preview, while context/sources/maintain remain planned. |
 | Automation and integration | [`pinax briefing`](./briefing.md) | Manage daily trending-note briefing recipes, runs, and delivery. |
@@ -117,13 +124,14 @@ The default root help is intentionally smaller than this map. Commands marked ad
 | Collect unorganized content first | `pinax inbox capture "Temporary idea" --vault work` |
 | Start a long-term learning project | `pinax project learning init investing stock-learning --title "学习炒股的全部笔记" --project-name "学习炒股" --preset stock-learning --vault work --json` |
 | Manage a project workspace | `pinax project subproject create research stock-learning --vault work --json` |
-| View a scoped project board | `pinax project board show research --subproject stock-learning --vault work` |
-| View today's note | `pinax journal daily show --vault work` |
+| View a scoped project board | `pinax project board describe research --subproject stock-learning --vault work` |
+| View today's note | `pinax journal daily describe --vault work` |
 | Search content | `pinax search "keyword" --vault work` |
 | Create a local backup | `pinax backup create --message "daily checkpoint" --vault work` |
 | Restore from a local backup | `pinax backup restore notes/example.md --revision <snapshot_id> --plan --vault work` |
 | Hand off semantic context | `pinax export markdown ./temp/rag-export --vault work --json` |
 | Export Markdown for external RAG | `pinax export markdown ./temp/rag-export --vault work --json` |
+| Export an allowlisted knowledge projection | `pinax knowledge export-projection --output ./projection.json --allowlist notes/public.md --vault work --json` |
 | Recall agent memory with ranking evidence | `pinax memory recall "release workflow" --entity pinax --vault work --json` |
 | Manage directories | `pinax folder create spaces/research --purpose notes --vault ./my-notes` |
 | View vault health | `pinax vault doctor --vault ./my-notes` |
@@ -144,6 +152,7 @@ Agent Brain is a staged capability, not a hosted/team backend. Current workflows
 | Ingest | `pinax import markdown ./source --dry-run --vault ./my-notes --json` | implemented |
 | Memory context | `pinax memory context "prepare for Alice meeting" --entity alice --limit 12 --vault ./my-notes --agent` | implemented |
 | External RAG context | `pinax export markdown ./temp/rag-export --vault ./my-notes --json` | external owner |
+| Allowlisted knowledge projection | `pinax knowledge export-projection --output ./projection.json --vault ./my-notes --json` | implemented |
 | Search | `pinax search "Alice" --vault ./my-notes --json` | implemented |
 | Graph evidence | `pinax note backlinks "Alice" --vault ./my-notes --json` and `pinax graph query --kind technique --match storyboard --vault ./my-notes --json` | implemented |
 | Query/database rows | `pinax query run 'SELECT title, status FROM notes WHERE status = "active" LIMIT 20' --lazy-index --vault ./my-notes --json` | implemented |

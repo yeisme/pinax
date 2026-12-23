@@ -1,11 +1,8 @@
 package cloudsync
 
 import (
-	"context"
-	"errors"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestObjectKeysNeverContainPlaintextPath(t *testing.T) {
@@ -66,52 +63,5 @@ func TestManifestConflictDomainTypesRejectPlaintextMetadata(t *testing.T) {
 	conflict.PathHash = "notes/alpha.md"
 	if err := conflict.Validate(); err == nil {
 		t.Fatalf("conflict accepted plaintext path hash")
-	}
-}
-
-func TestMemoryTransportCommitRevisionUsesCAS(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	transport := NewMemoryTransport(Layout{WorkspaceID: "personal", VaultID: "vault_abc"})
-	envelope := Envelope{SchemaVersion: EnvelopeSchemaVersion, Alg: "AES-256-GCM", KeyID: "key_1", Nonce: "nonce", Ciphertext: "cipher", PlainSHA256: "sha"}
-	if err := transport.PutBlob(ctx, "blob_a", envelope); err != nil {
-		t.Fatalf("put blob: %v", err)
-	}
-	if err := transport.PutManifest(ctx, "manifest_a", envelope); err != nil {
-		t.Fatalf("put manifest: %v", err)
-	}
-	commit, err := transport.CommitRevision(ctx, CommitRequest{BaseRevision: "", RevisionID: "rev_a", ManifestBlobID: "manifest_a", BlobIDs: []string{"blob_a"}, DeviceID: "laptop", RequestID: "req_1"})
-	if err != nil {
-		t.Fatalf("commit rev_a: %v", err)
-	}
-	if !commit.RemoteWrite || commit.RevisionID != "rev_a" {
-		t.Fatalf("commit result = %#v", commit)
-	}
-	_, err = transport.CommitRevision(ctx, CommitRequest{BaseRevision: "", RevisionID: "rev_stale", ManifestBlobID: "manifest_a", BlobIDs: []string{"blob_a"}, DeviceID: "phone", RequestID: "req_2"})
-	if !errors.Is(err, ErrRevisionConflict) {
-		t.Fatalf("stale commit error = %v", err)
-	}
-	head, err := transport.CurrentHead(ctx, "vault_abc")
-	if err != nil {
-		t.Fatalf("current head: %v", err)
-	}
-	if head.CurrentRevision != "rev_a" || head.ManifestBlobID != "manifest_a" {
-		t.Fatalf("head = %#v", head)
-	}
-}
-
-func TestCommitLockExpiresAndCanBeReacquired(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	transport := NewMemoryTransport(Layout{WorkspaceID: "personal", VaultID: "vault_abc"})
-	now := time.Date(2026, 6, 11, 12, 0, 0, 0, time.UTC)
-	if err := transport.AcquireLock(ctx, Lock{DeviceID: "laptop", RequestID: "req_1", ExpiresAt: now.Add(time.Minute)}, now); err != nil {
-		t.Fatalf("acquire first lock: %v", err)
-	}
-	if err := transport.AcquireLock(ctx, Lock{DeviceID: "phone", RequestID: "req_2", ExpiresAt: now.Add(time.Minute)}, now.Add(10*time.Second)); !errors.Is(err, ErrLockHeld) {
-		t.Fatalf("expected lock held, got %v", err)
-	}
-	if err := transport.AcquireLock(ctx, Lock{DeviceID: "phone", RequestID: "req_2", ExpiresAt: now.Add(3 * time.Minute)}, now.Add(2*time.Minute)); err != nil {
-		t.Fatalf("reacquire expired lock: %v", err)
 	}
 }

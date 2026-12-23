@@ -78,6 +78,44 @@ The daemon runs one startup pull-before-push cycle before waiting for the next t
 
 The daemon must acquire a per-vault runner lock and the shared sync operation lock. It must pause with `conflict_required` when pull creates conflict copies, and it must not emit `remote_write=true` unless the underlying push path completed the durable revision commit and local sync-state receipt.
 
+## Pattern C: DriveBridge attach (file plane, not a Capsa transport)
+
+`pinax storage attach-drivebridge --space <space>` adopts the SAME local root or S3 bucket/prefix that `pinax storage set local|s3` already points at, through the DriveBridge `storage adopt` zero-copy contract. It is a file plane beside the note kernel: DriveBridge provides file identity, version pinning, transfer, and browsing; Pinax keeps note identity, Markdown truth, proof loops, and bounded projections.
+
+```text
+pinax storage set local|s3  (canonical owner storage)
+        |
+        v
+drivebridge storage adopt --kind local|s3   (zero copy, same location)
+        |
+        v
+device B: pinax storage hydrate --space <space>  (pin ref/version/sha256, rebuild index)
+```
+
+Boundaries that keep Pattern C separate from Pattern A and Pattern B:
+
+- Pattern C is never a Capsa transport and never a Remote API multi-device vault. Capsa `remote_write=true` stays bound to durable Capsa revision commits; DriveBridge attach/hydrate/upload success never raises it and never advances Capsa sync-state.
+- `pinax capsa backend set rclone --remote onedrive:PinaxSync` is encrypted Capsa Sync over rclone (`opaque_encrypted` objects). It is NOT the DriveBridge plaintext working copy created by `pinax storage bind-working-copy --provider onedrive|gdrive` (`provider-plaintext`), which is an explicit opt-in and never uploaded by `init`/`note add`/`storage set`.
+- Doctor facts report the three modes separately: `drivebridge_content_mode` (`none`/`adopt_local`/`adopt_s3`/`provider-plaintext`/`opaque_encrypted`), `capsa_sync_configured`, and `remote_api_configured`.
+- `.pinax/**`, SQLite/WAL, tokens, and Capsa envelopes stay Pinax-authored; DriveBridge never writes them, and hydrate never replays owner metadata from the file plane.
+- Stable error codes: `drivebridge_not_installed`, `drivebridge_not_attached`, `drivebridge_location_mismatch`, `drivebridge_working_copy_opt_in_required`, `drivebridge_local_unreachable`, `file_version_changed`, `owner_protected`.
+
+## Pattern D: DriveBridge path-mounted vault (object storage as a local directory)
+
+Object storage used as the **vault itself** is a local filesystem path. DriveBridge presents the space at `--vault-root`; Pinax only runs `storage set local` on that path. Pinax does not grow a live S3 vault filesystem, and `pinax storage set s3` remains a profile that does not connect.
+
+```text
+drivebridge preset pinax-vault --space pinax-vault --vault-root /abs/Pinax/cloud
+pinax init /abs/Pinax/cloud
+pinax storage set local --root /abs/Pinax/cloud --vault /abs/Pinax/cloud
+```
+
+- User content (`notes/**` and other non-dot trees) lives in the space; the overlay uses symlinks from `--vault-root`.
+- `.pinax/**` and SQLite stay on the local vault root. DriveBridge never writes them.
+- Second device: mount/preset again, `pinax init` (local control plane), `pinax index refresh`. Hydrate remains for a disconnected copy, not the primary object-storage vault path.
+- Capsa ciphertext prefixes are a different tree. Doctor reports Pattern D via `drivebridge_preset` / `content_mount`, separately from `drivebridge_attached` and `capsa_sync_configured`.
+- Agents cannot start the mount. If `content_mount=unmounted`, the next command is a user-terminal `drivebridge mount vault --preset pinax`.
+
 ## Object-store layout for direct transports
 
 Direct S3/rclone transports store Capsa Sync objects under a configured prefix:
@@ -248,7 +286,7 @@ Direct transports do not provide Pinax server-side auth, server audit, multi-ten
 
 The redaction boundary covers stdout, stderr, `--events`, sync-state, sync run receipts, `.pinax/events.jsonl`, test fixtures, object keys, object metadata, fake backend logs, provider stderr, and archive evidence. These surfaces may include stable ids, counts, timestamps, backend kind, transport kind, revision ids, and redacted next actions. They must not include plaintext note bodies, plaintext object keys derived from note paths, raw tokens, Authorization headers, cookies, raw secret refs, provider stderr, or provider payloads.
 
-When local conflict inspection intentionally shows note content, it must be an explicit local command such as `pinax sync conflicts show <file> --json`; that local content view is not Cloud transport evidence and must not be copied into backend fixtures or archive receipts.
+When local conflict inspection intentionally shows note content, it must be an explicit local command such as `pinax sync conflicts describe <file> --json`; that local content view is not Cloud transport evidence and must not be copied into backend fixtures or archive receipts.
 
 ## Agent Brain projection sync policy
 

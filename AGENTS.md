@@ -1,5 +1,12 @@
 # Pinax 子项目指令
 
+## Race 检测执行限制
+
+Agent 在任何阶段都不得主动运行 race 检测，也不得通过子 Agent、Skill、CI、验收、发布、聚合任务或脚本间接触发。只有当前人类用户明确、强烈要求执行 race 时，才允许在指定范围内运行一次；失败、超时、中断均不得自动重试，后续运行必须取得新的同等明确要求。一般的“测试、验收、修复、发布、跑全部检查”不构成授权。
+
+Race 不属于默认验收或完成门禁；未运行不得阻塞交付，也不得声称已经通过。执行聚合命令前检查其依赖，移除或跳过 race 阶段，继续普通测试、静态检查和构建。本规则取代本文件及 Skills、OpenSpec、历史计划、文档中的自动或强制 race 要求；它们不能作为执行授权。
+
+
 本文件只适用于 `cli/pinax` 子项目。进入本目录后，按这里的边界执行实现、测试、构建和 Pinax 子项目文档维护；跨项目治理、skills 分配和仓库级索引回到根仓库处理。
 
 ## 工作语言
@@ -24,25 +31,25 @@ Pinax 不是云笔记后端、新闻爬虫、飞书知识库或长期 daemon。�
 
 ## 必用本域 Skills
 
-代码修改、调试、测试或审查本子项目时优先触发：
+Active skills 由仓库根 `.skills/profiles/targets/cli/pinax.txt` 分配。对照与「实现仓过肥」说明见 [子项目 Skill Profile](../../docs/skills/subproject-skill-profiles.md)。代码修改、调试、测试或审查本子项目时优先触发：
 
 - 任意代码实现、调试、测试、重构：`yeisme-coding-execution-driver`。
 - CLI 输出、`--agent`、`--json`、`--events`、`--explain` 或脱敏合同：`ai-native-cli-output-contract`。
 - Go/Cobra/Viper CLI 架构：`golang-cobra-viper-cli-architecture`。
 - 后端、repository、provider adapter、事件和索引设计：`backend-system-workflow`。
 - 行为变更或 bugfix：`yeisme-coding-execution-driver`。
-- 失败命令、provider 异常、Git 状态异常、索引或 sync 异常：`evidence-based root-cause diagnosis`。
-- 完成前确认：`task quality gates`。
+- 失败命令、provider 异常、Git 状态异常、索引或 sync 异常：使用 `yeisme-coding-execution-driver` 的 diagnosis loop。
+- 完成前确认：运行 `yeisme-coding-execution-driver` completion gates，再执行 `review`、`health` 和所需集成证据检查。
 - PR/代码审查、质量扫描：`review`、`health`。
 - 性能专项：`performance-profiler`。
 
-如果任务涉及网页研究证据采集路线，按需读取 `internet-access`；如果任务涉及 MCP Gateway 接入，回到根仓库或 `mcp/gateway` owner 使用对应 skill。
+如果任务涉及网页研究证据采集路线，按需读取 `internet-access`；如果任务涉及 MCP Gateway 接入，用根会话 `yeisme-mcp-router` 再打开对应 Gateway skill，不要把 Gateway maintainer 装进本仓。
 
-Pinax 运行操作不是代码实现时，先走 Pinax agent 路由：
+Pinax 运行操作不是代码实现时，先走 Pinax agent 路由。八个 `pinax-*-operator` **不常驻本实现仓**；从 `.skills/yeisme/pinax-agent/` 按需读取。日常笔记操作仓是 `data/yeisme-notes`。
 
-- 用户说“写一篇 Pinax 笔记”“保存到 Pinax”“写入 vault”“收进 inbox”时，先用 `pinax-agent-router`，再路由到 `pinax-vault-operator`。
+- 用户说“写一篇 Pinax 笔记”“保存到 Pinax”“写入 vault”“收进 inbox”时，先用 `pinax-agent-router`，再按需加载 `pinax-vault-operator`。
 - 直接写入前先确认 vault：`pinax vault list --json`。
-- 长正文用 `pinax note add "<title>" --stdin --json` 或 `pinax inbox capture "<title>" --stdin --json`，不要手写 `.pinax/**` 元数据或索引。
+- 长正文用 `pinax note add "<title>" --dir index --stdin --json` 或 `pinax inbox capture "<title>" --stdin --json`，不要手写 `.pinax/**` 元数据或索引。
 - 如果用户只是要普通文章、社媒文案或临时草稿，没有提 Pinax/vault/storage，则按普通内容生成处理，不默认写入 vault。
 
 ## 架构边界
@@ -121,3 +128,17 @@ openspec new change pinax-<slug>
 ```
 
 OpenSpec workflow 以 skills 和 `openspec` CLI 为入口。根目录 `openspec/` 只负责设计 handoff，不记录 Pinax 代码实现进度。
+
+## DriveBridge 人类阅读消费（2026-10-01）
+
+2026-11-03 owner 纠正：DriveBridge/Electron/renderer DTO/managed guard/三平台及消费者旅程只由 `cli/drivebridge/openspec/changes/drivebridge-desktop-knowledge-reader-v1/` 负责。原 `pinax-drivebridge-workbench-v1` 已迁入该 owner 的 `openspec/handoffs/` 历史目录，不是 Pinax 或 DriveBridge 的第二执行队列。Pinax 自身云同步、真实 vault 和恢复资格保留于 `pinax-release-qualification-v1` 及各自原 change；Skill/profile 的 `pinax-continuity-operator-handoff-v1` 归根仓。CLI 工程验收不依赖客户端发布或真实采用；真实门不因本地测试或迁移而通过。下段为历史设计准入上下文，不代表当前仍只有规格，当前实现状态以 owner canonical tasks 与已归档规格为准。
+
+用户已批准 DriveBridge 同仓 Electron 客户端消费 Pinax；UI/安装包不进入本仓，不再以 Workbench 为必需目的地。`pinax-human-reading-api-v1` 只设计新增显式授权的人类阅读 API 与受监督前台会话，不改变旧 CLI/MCP/Agent projection 默认权限，不引入 daemon/公网监听或本仓 React/Electron。只读启动不自动 init/index refresh/sync，领域真源与写入门仍由 Pinax 持有。详细合同见 `docs/interfaces/human-reading-api.md`；当前仅规格，不能宣称新端点/桌面已可用，原 11 条真实验收不变。
+
+## 单次输入页面例外
+
+用户批准的 `mcp-input-intake-experience-v1` 允许显式启用、仅绑定一个输入请求的同源上传页；不扩展为首页、资产库或后台。文件和权限仍由本项目服务持有，上传不自动批准生成、覆盖、分析或付费。新增入口默认关闭。
+
+## MCP 交互边界
+
+2026-09-10 用户取消 Pinax HTML/MCP Apps 交互。MCP 只提供工具、Markdown 与结构化结果，不恢复内嵌页面、UI 资源或浏览器验收任务。旧只读工具保持原义；正文与写入由 owner 分别启用。单次文件输入合同保持原有边界。

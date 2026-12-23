@@ -26,12 +26,13 @@ The backup mirror boundary also excludes realtime daemon and conflict policy cha
 | `pinax sync daemon stop` | Requests graceful daemon shutdown. | Writes a local stop request. |
 | `pinax sync daemon logs` | Reads redacted daemon events. | Read-only. |
 | `pinax sync logs list` | Lists recent sync run receipts. | Read-only. |
-| `pinax sync logs show <run-id>` | Shows one sync receipt and its redacted operations. | Read-only. |
+| `pinax sync logs describe <run-id>` | Shows one sync receipt and its redacted operations. | Read-only. |
+| `pinax sync logs status <run-id>` | Replays a run's job status (accepted/progress/terminal) from the vault event JSONL. | Read-only. |
 | `pinax sync logs tail` | Shows run and file-level sync timeline events. | Read-only. |
 | `pinax sync logs tail --follow` | Streams newly appended redacted sync events until canceled. | Read-only. |
 | `pinax sync conflicts list` | Lists local conflict copies. | Read-only. |
 | `pinax sync conflicts diff <file>` | Shows a diff between a conflict copy and its trunk file. | Read-only. |
-| `pinax sync conflicts show <file>` | Shows conflict content for manual or agent merge workflows. | Read-only. |
+| `pinax sync conflicts describe <file>` | Shows conflict content for manual or agent merge workflows. | Read-only. |
 | `pinax sync conflicts resolve <file>` | Resolves a conflict copy by keeping local, keeping remote, or applying a merged file. | Requires explicit resolve flags and write confirmation where supported. |
 
 ## Output and preview
@@ -199,6 +200,12 @@ pinax sync logs tail --vault ./my-notes --follow
 pinax sync logs tail --vault ./my-notes --follow --events
 ```
 
+Replay one run's status directly from the durable event JSONL. This projection is idempotent and works even when the run was interrupted before writing a receipt: a run with item events but no terminal event replays as `phase=progress`.
+
+```bash
+pinax sync logs status 20260907T100000Z_ab12cd34 --vault ./my-notes --json
+```
+
 The timeline contains a `sync.file` item for each non-manifest operation and a final `sync.run` summary. File items include the run ID, direction, operation kind, final run status, and the path allowed by the run's `path_policy`. `--path-policy hash` emits `path_sha256:...`; `--path-policy omitted` keeps the operation but removes the path. `--follow` supports default human output, `--agent`, and `--events`; use non-follow `--json` when a single JSON envelope is required.
 
 These apply commands use the same sync engine as direct object-store transports. If the selected backend is unavailable, the commit fails, or the configured scheme is unsupported, the command must return a structured partial/error such as `transport_unavailable`, `unsupported_scheme`, or `revision_conflict` with `remote_write=false`. It must not silently no-op, produce a dummy revision, or emit `remote_write=true`.
@@ -246,7 +253,7 @@ The target execution flow is transport-independent:
 5. Commit the new revision with compare-and-swap against the known base revision.
 6. Write local sync-state / run evidence after the commit result is known.
 7. Other devices read the committed head, download missing encrypted blobs, decrypt locally, and apply changes.
-8. Conflicting local edits are preserved as local conflict copies instead of being silently overwritten.
+8. Conflicting local edits are preserved as local conflict copies instead of being silently overwritten. A conflict copy is only preserved when local content actually diverged from the common base revision (or divergence cannot be proven, e.g. first sync of the object): a pull onto an untouched local copy fast-forwards the remote blob silently, and a file edited after the plan was built still preserves a copy as a TOCTOU guard. On manifest v2 vaults conflict copies are local-only snapshots: they keep the note's canonical `note_id`, so they are excluded from the v2 remote manifest and the identity audit (syncing them would duplicate object identity and block pushes). Resolve them with `pinax sync conflicts resolve`.
 
 `remote_write=true` belongs only to step 5 after a durable revision commit. It is not valid for dry-runs, plan generation, blob uploads, manifest uploads, conflict failures, unsupported transports, or pull operations.
 
@@ -302,7 +309,7 @@ Use these commands to inspect and resolve:
 ```bash
 pinax sync conflicts list --vault ./my-notes --json
 pinax sync conflicts diff ./my-notes/notes/alpha.20260612153000.conflict.md --vault ./my-notes
-pinax sync conflicts show ./my-notes/notes/alpha.20260612153000.conflict.md --vault ./my-notes --json
+pinax sync conflicts describe ./my-notes/notes/alpha.20260612153000.conflict.md --vault ./my-notes --json
 pinax version snapshot --vault ./my-notes --message "snapshot before sync conflict resolve"
 pinax sync conflicts resolve ./my-notes/notes/alpha.20260612153000.conflict.md --merged ./merged-alpha.md --vault ./my-notes --yes
 ```
@@ -523,3 +530,7 @@ backend:
 - Pinax does NOT own KDF/AEAD/Keychain — those live in `credentialctl` (`pkg/projectsecrets`). Pinax owns only the `s3_credentials.v1` payload type and the projection.
 - Rollback: set `credential_mode: device-profile` and regenerate the runtime config; the Capsa content encryption key and remote revisions are untouched.
 - First-version validation is on Linux CI (credentialctl Keychain adapter is verified via a fake `/usr/bin/security` executable); real macOS Keychain smoke and the second-device COS restore are tracked as dogfood gates.
+
+## Original-operation recovery
+
+REST/RPC sync push, pull, and conflict resolution now bind the original operation identity to the durable sync receipt. Send both `X-Pinax-Operation-ID` and `Idempotency-Key` on REST, or `operation_id` and `idempotency_key` on RPC. The Go SDK accepts `SyncRequest.Identity` and `SyncConflictRequest.Identity`. Preserve the pair before sending; after response loss, inspect/reconcile that operation instead of creating a new key. See [the recovery contract](../interfaces/notebook-backend-recovery-and-attachments.md).

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/yeisme/pinax/internal/domain"
-	"github.com/yeisme/pinax/internal/index/query"
 	"gorm.io/gorm"
 )
 
@@ -49,16 +48,15 @@ func Lookup(root string, req LookupRequest) (LookupResult, error) {
 	}
 
 	if lookupScopeAllows(scope, "adoptable") && lookupKindAllows(kind, "file") {
-		querySet := query.Use(db)
-		files, err := querySet.VaultFileRecord.WithContext(context.Background()).
-			Where(querySet.VaultFileRecord.ObjectKind.Eq(string(domain.VaultObjectKindNote)), querySet.VaultFileRecord.ManagedStatus.Eq(string(domain.ManagedStatusUnmanaged))).
-			Order(querySet.VaultFileRecord.Path).
-			Find()
-		if err != nil {
+		var files []VaultFileRecord
+		if err := db.WithContext(context.Background()).
+			Where("object_kind = ? AND managed_status = ?", string(domain.VaultObjectKindNote), string(domain.ManagedStatusUnmanaged)).
+			Order("path").
+			Find(&files).Error; err != nil {
 			return LookupResult{Status: status}, err
 		}
 		for _, file := range files {
-			fields, score := lookupVaultFileMatch(q, *file)
+			fields, score := lookupVaultFileMatch(q, file)
 			if score == 0 {
 				continue
 			}
@@ -67,13 +65,12 @@ func Lookup(root string, req LookupRequest) (LookupResult, error) {
 	}
 
 	if lookupScopeAllows(scope, "assets") && lookupKindAllows(kind, "asset") {
-		querySet := query.Use(db)
-		assets, err := querySet.AssetRecord.WithContext(context.Background()).Order(querySet.AssetRecord.Path).Find()
-		if err != nil {
+		var assets []AssetRecord
+		if err := db.WithContext(context.Background()).Order("path").Find(&assets).Error; err != nil {
 			return LookupResult{Status: status}, err
 		}
 		for _, asset := range assets {
-			fields, score := lookupAssetRecordMatch(q, *asset)
+			fields, score := lookupAssetRecordMatch(q, asset)
 			if score == 0 {
 				continue
 			}
@@ -126,25 +123,20 @@ func lookupReady(root string) (Status, *gorm.DB, bool, error) {
 
 func lookupNoteProjection(db *gorm.DB) ([]NoteRecord, map[string]NoteTextRecord, map[string][]string, error) {
 	ctx := context.Background()
-	q := query.Use(db)
-	noteRows, err := q.NoteRecord.WithContext(ctx).Where(q.NoteRecord.IsSystem.Is(false)).Order(q.NoteRecord.Path).Find()
-	if err != nil {
+	var notes []NoteRecord
+	if err := db.WithContext(ctx).Where("is_system = ?", false).Order("path").Find(&notes).Error; err != nil {
 		return nil, nil, nil, err
 	}
-	notes := make([]NoteRecord, 0, len(noteRows))
-	for _, note := range noteRows {
-		notes = append(notes, *note)
-	}
-	textRows, err := q.NoteTextRecord.WithContext(ctx).Find()
-	if err != nil {
+	var textRows []NoteTextRecord
+	if err := db.WithContext(ctx).Find(&textRows).Error; err != nil {
 		return nil, nil, nil, err
 	}
 	textByPath := map[string]NoteTextRecord{}
 	for _, text := range textRows {
-		textByPath[text.NotePath] = *text
+		textByPath[text.NotePath] = text
 	}
-	valueRows, err := q.PropertyValueRecord.WithContext(ctx).Where(q.PropertyValueRecord.Name.In("alias", "aliases")).Find()
-	if err != nil {
+	var valueRows []PropertyValueRecord
+	if err := db.WithContext(ctx).Where("name IN ?", []string{"alias", "aliases"}).Find(&valueRows).Error; err != nil {
 		return nil, nil, nil, err
 	}
 	aliases := map[string][]string{}

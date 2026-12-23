@@ -139,6 +139,20 @@ func (LocalBackend) Snapshot(ctx context.Context, req SnapshotRequest) (Snapshot
 	return snapshot, nil
 }
 
+// InspectSnapshotFreshness compares the current vault content with a stored
+// local snapshot without writing content objects or other version metadata.
+func InspectSnapshotFreshness(ctx context.Context, root, revision string) (bool, string, error) {
+	snapshot, err := loadSnapshot(root, revision)
+	if err != nil {
+		return false, "", err
+	}
+	currentHash, err := currentVaultContentHash(ctx, root)
+	if err != nil {
+		return false, "", err
+	}
+	return snapshot.ContentHash != "" && snapshot.ContentHash == currentHash, currentHash, nil
+}
+
 func (LocalBackend) ChangedSince(_ context.Context, req ChangedSinceRequest) ([]ChangedPath, error) {
 	return nil, changedPathsUnavailableError("local", req.SinceRevision)
 }
@@ -179,35 +193,10 @@ func (LocalBackend) DiffSummary(_ context.Context, req DiffSummaryRequest) (Diff
 	return DiffSummary{}, readUnavailableError("local", "diff", req.BaseRevision+".."+req.TargetRevision)
 }
 
-type NoneBackend struct{}
-
-func NewNoneBackend() NoneBackend {
-	return NoneBackend{}
-}
-
-func (NoneBackend) Status(_ context.Context, _ StatusRequest) (Status, error) {
-	return Status{Backend: "none", Capabilities: noneCapabilities(), WorktreeState: "unavailable"}, nil
-}
-
-func (NoneBackend) Snapshot(_ context.Context, _ SnapshotRequest) (Snapshot, error) {
-	return Snapshot{}, &domain.CommandError{Code: domain.ErrorCodeVersionReadUnavailable, Message: "当前 version backend 不支持创建 snapshot", Hint: "切换到 local backend 后重试"}
-}
-
-func (NoneBackend) ChangedSince(_ context.Context, req ChangedSinceRequest) ([]ChangedPath, error) {
-	return nil, changedPathsUnavailableError("none", req.SinceRevision)
-}
-
-func (NoneBackend) ReadFile(_ context.Context, req ReadFileRequest) (VersionedFile, error) {
-	return VersionedFile{}, readUnavailableError("none", req.Path, req.Revision)
-}
-
-func (NoneBackend) DiffSummary(_ context.Context, req DiffSummaryRequest) (DiffSummary, error) {
-	return DiffSummary{}, readUnavailableError("none", "diff", req.BaseRevision+".."+req.TargetRevision)
-}
+func noneCapabilities() Capabilities { return Capabilities{} }
 
 func changedPathsUnavailableError(backend, _ string) error {
-	hint := "backend " + backend + " 不支持 changed-since；可运行 pinax version status 查看能力"
-	return &domain.CommandError{Code: domain.ErrorCodeVersionChangedPathsUnavailable, Message: "当前 version backend 不支持 changed paths 查询", Hint: hint}
+	return &domain.CommandError{Code: domain.ErrorCodeVersionChangedPathsUnavailable, Message: "当前 version backend 不支持 changed paths 查询", Hint: "backend " + backend + " 不支持 changed-since；可运行 pinax version status 查看能力"}
 }
 
 func readUnavailableError(backend, path, _ string) error {
@@ -215,52 +204,7 @@ func readUnavailableError(backend, path, _ string) error {
 	if strings.TrimSpace(path) == "diff" {
 		target = "diff"
 	}
-	hint := "backend " + backend + " 不支持读取历史 " + target + "；可运行 pinax version status 查看能力"
-	return &domain.CommandError{Code: domain.ErrorCodeVersionReadUnavailable, Message: "当前 version backend 不支持历史读取", Hint: hint}
-}
-
-// GitBackend reserves the pure Go adapter boundary. It does not shell out to system git.
-type GitBackend struct{}
-
-func NewGitBackend() GitBackend {
-	return GitBackend{}
-}
-
-func ProbeGitBackend(root string) BackendInfo {
-	info := BackendInfo{Name: "git", Description: "预留的 pure Go Git backend adapter", Capabilities: noneCapabilities()}
-	if stat, err := os.Stat(filepath.Join(root, ".git")); err == nil && (stat.IsDir() || stat.Mode().IsRegular()) {
-		info.Active = true
-	}
-	return info
-}
-
-func (GitBackend) Status(_ context.Context, req StatusRequest) (Status, error) {
-	probe := ProbeGitBackend(req.Root)
-	worktreeState := "unavailable"
-	if probe.Active {
-		worktreeState = "available"
-	}
-	return Status{Backend: "git", Capabilities: probe.Capabilities, WorktreeState: worktreeState}, nil
-}
-
-func (GitBackend) Snapshot(_ context.Context, _ SnapshotRequest) (Snapshot, error) {
-	return Snapshot{}, readUnavailableError("git", "snapshot", "")
-}
-
-func (GitBackend) ChangedSince(_ context.Context, req ChangedSinceRequest) ([]ChangedPath, error) {
-	return nil, changedPathsUnavailableError("git", req.SinceRevision)
-}
-
-func (GitBackend) ReadFile(_ context.Context, req ReadFileRequest) (VersionedFile, error) {
-	return VersionedFile{}, readUnavailableError("git", req.Path, req.Revision)
-}
-
-func (GitBackend) DiffSummary(_ context.Context, req DiffSummaryRequest) (DiffSummary, error) {
-	return DiffSummary{}, readUnavailableError("git", "diff", req.BaseRevision+".."+req.TargetRevision)
-}
-
-func noneCapabilities() Capabilities {
-	return Capabilities{}
+	return &domain.CommandError{Code: domain.ErrorCodeVersionReadUnavailable, Message: "当前 version backend 不支持历史读取", Hint: "backend " + backend + " 不支持读取历史 " + target + "；可运行 pinax version status 查看能力"}
 }
 
 func localCapabilities() Capabilities {
@@ -410,6 +354,73 @@ func hashVault(ctx context.Context, root string) (int, int64, string, []ChangedP
 		facts = append(facts, ChangedPath{Path: file.path, ObjectKind: versionObjectKind(file.path), ContentHash: file.sum, SizeBytes: file.size, ModifiedUnix: file.modified, Evidence: []string{file.object}})
 	}
 	return len(files), total, hex.EncodeToString(h.Sum(nil)), facts, nil
+}
+
+func currentVaultContentHash(ctx context.Context, root string) (string, error) {
+	type fileHash struct {
+		path string
+		sum  string
+	}
+	files := []fileHash{}
+	matcher, err := vaultignore.Load(root)
+	if err != nil {
+		return "", err
+	}
+	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if entry.IsDir() {
+			if matcher.Ignored(rel, true) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if matcher.Ignored(rel, false) {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		files = append(files, fileHash{path: rel, sum: hex.EncodeToString(h.Sum(nil))})
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	h := sha256.New()
+	for _, file := range files {
+		_, _ = io.WriteString(h, file.path)
+		_, _ = io.WriteString(h, "\x00")
+		_, _ = io.WriteString(h, file.sum)
+		_, _ = io.WriteString(h, "\n")
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func versionObjectKind(rel string) domain.VaultObjectKind {

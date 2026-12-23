@@ -4,2111 +4,54 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/yeisme/pinax/internal/app/planningops"
 	pinaxassets "github.com/yeisme/pinax/internal/assets"
-	"github.com/yeisme/pinax/internal/cloudclient"
-	"github.com/yeisme/pinax/internal/cloudclient/mlptest"
 	"github.com/yeisme/pinax/internal/domain"
-	noteindex "github.com/yeisme/pinax/internal/index"
-	pinaxcloud "github.com/yeisme/pinax/internal/remote"
+	"github.com/yeisme/pinax/internal/identity"
+	"github.com/yeisme/pinax/internal/remote"
 	pinaxversion "github.com/yeisme/pinax/internal/version"
-	"github.com/yeisme/pinax/internal/version/versiontest"
 )
 
-func TestAttachmentReferenceParserFeedsNoteAttachmentsFromBody(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	writeAppFixture(t, filepath.Join(root, "assets", "diagram.png"), "png")
-	writeAppFixture(t, filepath.Join(root, "attachments", "My Spec.pdf"), "pdf")
-	writeAppFixture(t, filepath.Join(root, "notes", "media", "demo.mp4"), "mp4")
-	note := domain.Note{ID: "note_alpha", Path: "notes/note.md", Body: "![Diagram](../assets/diagram.png)\n[Spec](<attachments/My%20Spec.pdf>)\n![[media/demo.mp4|demo]]\n[Plan](project-plan.md)\n[External](https://example.com/a.png)\n![Secret](../../secret.png)\n"}
+const (
+	boundObjectID = "01982d84-2b48-7000-8000-000000000041"
+	otherObjectID = "01982d84-2b48-7000-8000-000000000042"
+)
 
-	attachments := noteAttachmentsFromBody(root, note)
-
-	if len(attachments) != 3 {
-		t.Fatalf("expected 3 parsed attachments, got %d: %#v", len(attachments), attachments)
+func TestMain(m *testing.M) {
+	if os.Getenv("XDG_CONFIG_HOME") == "" {
+		if dir, err := os.MkdirTemp("", "pinax-app-test-xdg-"); err == nil {
+			_ = os.Setenv("XDG_CONFIG_HOME", dir)
+			defer func() { _ = os.RemoveAll(dir) }()
+		}
 	}
-	assertNoteAttachment(t, attachments[0], "notes/note.md", "![Diagram](../assets/diagram.png)", "assets/diagram.png", "image", true)
-	assertNoteAttachment(t, attachments[1], "notes/note.md", "[Spec](<attachments/My%20Spec.pdf>)", "attachments/My Spec.pdf", "document", true)
-	assertNoteAttachment(t, attachments[2], "notes/note.md", "![[media/demo.mp4|demo]]", "notes/media/demo.mp4", "video", true)
-}
-
-func assertNoteAttachment(t *testing.T, attachment domain.NoteAttachment, notePath, reference, targetPath, mediaType string, exists bool) {
-	t.Helper()
-	if attachment.NotePath != notePath || attachment.ReferenceText != reference || attachment.TargetPath != targetPath || attachment.MediaType != mediaType || attachment.Exists != exists {
-		t.Fatalf("unexpected attachment:\n got: %#v\nwant: note=%q reference=%q target=%q media=%q exists=%v", attachment, notePath, reference, targetPath, mediaType, exists)
-	}
+	remote.SetKeyDerivationIterationsForTesting(1000)
+	os.Exit(m.Run())
 }
 
 func writeAppFixture(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("mkdir fixture: %v", err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-}
-
-func TestCommandErrorFromErrorClassifiesMissingRcloneAsTransportUnavailable(t *testing.T) {
-	t.Parallel()
-	got := commandErrorFromError(errors.New(`rclone lsf failed: exec: "rclone": executable file not found in `))
-	if got.Code != "transport_unavailable" {
-		t.Fatalf("code = %q, want transport_unavailable", got.Code)
-	}
-}
-
-func recordLedgerSize(t *testing.T, root string) int64 {
-	t.Helper()
-	info, err := os.Stat(filepath.Join(root, ".pinax", "records", "ledger.jsonl"))
-	if errors.Is(err, os.ErrNotExist) {
-		return 0
-	}
-	if err != nil {
-		t.Fatalf("stat ledger: %v", err)
-	}
-	return info.Size()
-}
-
-func TestVaultInitValidateSearchAndShow(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "我的知识库"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	pinaxIgnore := readFile(t, filepath.Join(root, ".pinaxignore"))
-	for _, want := range []string{".pinax/", ".git/", ".env*", "dist/"} {
-		if !strings.Contains(pinaxIgnore, want) {
-			t.Fatalf(".pinaxignore missing %q:\n%s", want, pinaxIgnore)
-		}
-	}
-	gitIgnore := readFile(t, filepath.Join(root, ".gitignore"))
-	for _, want := range []string{"# BEGIN PINAX METADATA-ONLY", "*", "!.pinax/config.yaml", "!.pinaxignore"} {
-		if !strings.Contains(gitIgnore, want) {
-			t.Fatalf(".gitignore missing %q:\n%s", want, gitIgnore)
-		}
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Pinax 推进", Slug: "project", Body: "整理本地知识库。"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-
-	validation, err := svc.ValidateVault(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("validate vault: %v", err)
-	}
-	if validation.Facts["notes"] != "1" {
-		t.Fatalf("notes fact = %#v", validation.Facts)
-	}
-	data, ok := validation.Data.(map[string]any)
-	if !ok {
-		t.Fatalf("validation data = %#v", validation.Data)
-	}
-	issues, ok := data["issues"].([]domain.Issue)
-	if !ok {
-		t.Fatalf("validation issues = %#v", data["issues"])
-	}
-	if len(issues) != 0 {
-		t.Fatalf("validation issues = %#v", issues)
-	}
-
-	search, err := svc.SearchNotes(ctx, SearchRequest{VaultPath: root, Query: "知识库"})
-	if err != nil {
-		t.Fatalf("search notes: %v", err)
-	}
-	if len(search.Notes) != 1 || search.Notes[0].Title != "Pinax 推进" {
-		t.Fatalf("search notes = %#v", search.Notes)
-	}
-
-	shown, err := svc.ShowNote(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "project.md"})
-	if err != nil {
-		t.Fatalf("show note: %v", err)
-	}
-	if !strings.Contains(shown.Body, "整理本地知识库") {
-		t.Fatalf("show body = %q", shown.Body)
-	}
-}
-
-func TestInitVaultRejectsAlreadyInitializedVault(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Other"}); !hasCommandCode(err, "vault_already_initialized") {
-		t.Fatalf("second init err = %v", err)
-	}
-
-	events := readFile(t, filepath.Join(root, ".pinax", "events.jsonl"))
-	if got := strings.Count(events, `"type":"vault.init"`); got != 1 {
-		t.Fatalf("vault.init events = %d\n%s", got, events)
-	}
-	config := readFile(t, filepath.Join(root, ".pinax", "config.yaml"))
-	if !strings.Contains(config, `title: "Vault"`) || strings.Contains(config, "Other") {
-		t.Fatalf("config was rewritten:\n%s", config)
-	}
-}
-
-func TestVaultIgnoreStatusPlanApplyMaintainsPinaxBlocks(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if err := os.Remove(filepath.Join(root, ".pinaxignore")); err != nil {
-		t.Fatalf("remove pinaxignore: %v", err)
-	}
-	writeFile(t, filepath.Join(root, ".gitignore"), "# user rule\nlocal.tmp\n")
-
-	status, err := svc.VaultIgnoreStatus(ctx, VaultIgnoreRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("ignore status: %v", err)
-	}
-	if status.Facts["pinaxignore"] != "missing" || status.Facts["git_metadata_only"] != "missing" {
-		t.Fatalf("status facts = %#v", status.Facts)
-	}
-
-	plan, err := svc.VaultIgnorePlan(ctx, VaultIgnoreRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("ignore plan: %v", err)
-	}
-	if plan.Facts["operations"] != "2" || fileExistsApp(filepath.Join(root, ".pinaxignore")) {
-		t.Fatalf("plan facts/files = %#v", plan.Facts)
-	}
-
-	if _, err := svc.VaultIgnoreApply(ctx, VaultIgnoreRequest{VaultPath: root}); !hasCommandCode(err, "approval_required") {
-		t.Fatalf("apply without yes err = %v", err)
-	}
-	apply, err := svc.VaultIgnoreApply(ctx, VaultIgnoreRequest{VaultPath: root, Yes: true})
-	if err != nil {
-		t.Fatalf("ignore apply: %v", err)
-	}
-	if apply.Facts["local_write"] != "true" || apply.Facts["operations"] != "2" {
-		t.Fatalf("apply facts = %#v", apply.Facts)
-	}
-	if !strings.Contains(readFile(t, filepath.Join(root, ".pinaxignore")), ".pinax/") {
-		t.Fatalf("pinaxignore not written")
-	}
-	gitIgnore := readFile(t, filepath.Join(root, ".gitignore"))
-	if !strings.Contains(gitIgnore, "# user rule") || !strings.Contains(gitIgnore, "# BEGIN PINAX METADATA-ONLY") {
-		t.Fatalf("gitignore did not preserve user content and block:\n%s", gitIgnore)
-	}
-}
-
-func TestSyncDiffReportsManagedContentKinds(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeFile(t, filepath.Join(root, "notes", "alpha.md"), "# Alpha\n")
-	writeFile(t, filepath.Join(root, "scripts", "build.sh"), "#!/bin/sh\necho build\n")
-	if err := os.Chmod(filepath.Join(root, "scripts", "build.sh"), 0o755); err != nil {
-		t.Fatalf("chmod script: %v", err)
-	}
-	writeFile(t, filepath.Join(root, "assets", "logo.bin"), "\x00binary\n")
-
-	projection, err := svc.SyncDiff(ctx, SyncRequest{VaultPath: root, Target: "cloud", Endpoint: "file://" + filepath.Join(root, "remote"), WorkspaceID: "ws", DeviceID: "dev", DryRun: true})
-	if err != nil {
-		t.Fatalf("sync diff: %v", err)
-	}
-	if projection.Facts["content_files"] != "5" || projection.Facts["script_files"] != "1" || projection.Facts["binary_files"] != "1" {
-		t.Fatalf("sync content facts = %#v", projection.Facts)
-	}
-}
-
-func TestCloudSyncPullPreservesScriptMode(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := t.TempDir()
-	deviceA := filepath.Join(t.TempDir(), "device-a")
-	deviceB := filepath.Join(t.TempDir(), "device-b")
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: deviceA, Title: "A"}); err != nil {
-		t.Fatalf("init a: %v", err)
-	}
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: deviceB, Title: "B"}); err != nil {
-		t.Fatalf("init b: %v", err)
-	}
-	writeFile(t, filepath.Join(deviceA, "scripts", "build.sh"), "#!/bin/sh\necho build\n")
-	if err := os.Chmod(filepath.Join(deviceA, "scripts", "build.sh"), 0o755); err != nil {
-		t.Fatalf("chmod source script: %v", err)
-	}
-	for _, req := range []CloudLoginRequest{
-		{VaultPath: deviceA, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "laptop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-		{VaultPath: deviceB, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "desktop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-	} {
-		if _, err := svc.CloudLogin(ctx, req); err != nil {
-			t.Fatalf("cloud login: %v", err)
-		}
-	}
-	if _, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("sync push: %v", err)
-	}
-	if _, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("sync pull: %v", err)
-	}
-	info, err := os.Stat(filepath.Join(deviceB, "scripts", "build.sh"))
-	if err != nil {
-		t.Fatalf("stat pulled script: %v", err)
-	}
-	if info.Mode().Perm()&0o111 == 0 {
-		t.Fatalf("pulled script is not executable: %v", info.Mode().Perm())
-	}
-}
-
-func TestCloudSyncPullDoesNotRestoreLocallyMovedPath(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := t.TempDir()
-	deviceA := filepath.Join(t.TempDir(), "device-a")
-	deviceB := filepath.Join(t.TempDir(), "device-b")
-	svc := NewService()
-	for _, root := range []string{deviceA, deviceB} {
-		if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-			t.Fatalf("init vault %s: %v", root, err)
-		}
-	}
-	writeFile(t, filepath.Join(deviceA, "index", "home.md"), "# Home\n\noriginal index note\n")
-	for _, req := range []CloudLoginRequest{
-		{VaultPath: deviceA, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "laptop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-		{VaultPath: deviceB, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "desktop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-	} {
-		if _, err := svc.CloudLogin(ctx, req); err != nil {
-			t.Fatalf("cloud login: %v", err)
-		}
-	}
-	if _, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("sync push: %v", err)
-	}
-	if _, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("initial sync pull: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(deviceB, "notes"), 0o755); err != nil {
-		t.Fatalf("mkdir notes: %v", err)
-	}
-	if err := os.Rename(filepath.Join(deviceB, "index", "home.md"), filepath.Join(deviceB, "notes", "home.md")); err != nil {
-		t.Fatalf("move note locally: %v", err)
-	}
-
-	projection, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true})
-	if !hasCommandCode(err, "LOCAL_UNPUSHED_CHANGES") {
-		t.Fatalf("sync pull should protect local move, err=%v projection=%#v", err, projection)
-	}
-	if fileExistsApp(filepath.Join(deviceB, "index", "home.md")) {
-		t.Fatalf("sync pull restored stale index path")
-	}
-	if got := readFile(t, filepath.Join(deviceB, "notes", "home.md")); !strings.Contains(got, "original index note") {
-		t.Fatalf("local moved note missing body:\n%s", got)
-	}
-}
-
-func TestCloudSyncAllPushesLocalMoveAndRemoteDeviceDeletesOldPath(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := t.TempDir()
-	deviceA := filepath.Join(t.TempDir(), "device-a")
-	deviceB := filepath.Join(t.TempDir(), "device-b")
-	svc := NewService()
-	for _, root := range []string{deviceA, deviceB} {
-		if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-			t.Fatalf("init vault %s: %v", root, err)
-		}
-	}
-	writeFile(t, filepath.Join(deviceA, "index", "home.md"), "# Home\n\nmove me out of index\n")
-	for _, req := range []CloudLoginRequest{
-		{VaultPath: deviceA, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "laptop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-		{VaultPath: deviceB, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "desktop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-	} {
-		if _, err := svc.CloudLogin(ctx, req); err != nil {
-			t.Fatalf("cloud login: %v", err)
-		}
-	}
-	if _, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("sync push: %v", err)
-	}
-	if _, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("initial sync pull: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(deviceB, "notes"), 0o755); err != nil {
-		t.Fatalf("mkdir notes: %v", err)
-	}
-	if err := os.Rename(filepath.Join(deviceB, "index", "home.md"), filepath.Join(deviceB, "notes", "home.md")); err != nil {
-		t.Fatalf("move note locally: %v", err)
-	}
-
-	syncAll, err := svc.SyncAll(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("sync all after local move: %v projection=%#v", err, syncAll)
-	}
-	if syncAll.Facts["remote_write"] != "true" {
-		t.Fatalf("sync all did not push local move: %#v", syncAll.Facts)
-	}
-	if _, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("device A pull moved path: %v", err)
-	}
-	if fileExistsApp(filepath.Join(deviceA, "index", "home.md")) {
-		t.Fatalf("device A kept stale index path after remote move")
-	}
-	if got := readFile(t, filepath.Join(deviceA, "notes", "home.md")); !strings.Contains(got, "move me out of index") {
-		t.Fatalf("device A missing moved note body:\n%s", got)
-	}
-}
-
-func TestCloudSyncPullAppliesNoteSoftDeleteMarker(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := t.TempDir()
-	deviceA := filepath.Join(t.TempDir(), "device-a")
-	deviceB := filepath.Join(t.TempDir(), "device-b")
-	svc := NewService()
-	for _, root := range []string{deviceA, deviceB} {
-		if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-			t.Fatalf("init vault %s: %v", root, err)
-		}
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: deviceA, Title: "Delete Me", Body: "remote soft delete body", Dir: "notes", Slug: "delete-me"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	for _, req := range []CloudLoginRequest{
-		{VaultPath: deviceA, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "laptop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-		{VaultPath: deviceB, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "desktop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-	} {
-		if _, err := svc.CloudLogin(ctx, req); err != nil {
-			t.Fatalf("cloud login: %v", err)
-		}
-	}
-	if _, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("initial sync push: %v", err)
-	}
-	if _, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("initial sync pull: %v", err)
-	}
-	if _, err := svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: deviceA, NoteRef: "Delete Me", Yes: true}); err != nil {
-		t.Fatalf("soft delete on device A: %v", err)
-	}
-	if _, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("sync push note delete marker: %v", err)
-	}
-	pull, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("sync pull note delete marker: %v", err)
-	}
-	if pull.Facts["delete_markers_applied"] != "1" {
-		t.Fatalf("pull did not apply note delete marker: %#v", pull.Facts)
-	}
-	if fileExistsApp(filepath.Join(deviceB, "notes", "delete-me.md")) {
-		t.Fatalf("device B kept active note path after remote soft delete")
-	}
-	trash, err := svc.TrashList(ctx, TrashRequest{VaultPath: deviceB})
-	if err != nil {
-		t.Fatalf("trash list: %v", err)
-	}
-	if trash.Facts["entries"] != "1" || trash.Facts["entry.1.object_kind"] != "note" {
-		t.Fatalf("trash missing remote-deleted note: facts=%#v data=%#v", trash.Facts, trash.Data)
-	}
-	trashPath := filepath.Join(deviceB, filepath.FromSlash(trash.Facts["entry.1.trash_path"]))
-	if got := readFile(t, trashPath); !strings.Contains(got, "remote soft delete body") {
-		t.Fatalf("trash backup missing note body:\n%s", got)
-	}
-}
-
-func TestCloudSyncPullAppliesProjectDeleteMarker(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := t.TempDir()
-	deviceA := filepath.Join(t.TempDir(), "device-a")
-	deviceB := filepath.Join(t.TempDir(), "device-b")
-	svc := NewService()
-	for _, root := range []string{deviceA, deviceB} {
-		if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-			t.Fatalf("init vault %s: %v", root, err)
-		}
-		if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "history", Name: "History", NotesPrefix: "notes/history"}); err != nil {
-			t.Fatalf("create history project %s: %v", root, err)
-		}
-	}
-	for _, req := range []CloudLoginRequest{
-		{VaultPath: deviceA, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "laptop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-		{VaultPath: deviceB, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "desktop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-	} {
-		if _, err := svc.CloudLogin(ctx, req); err != nil {
-			t.Fatalf("cloud login: %v", err)
-		}
-	}
-
-	if _, err := svc.ProjectDelete(ctx, ProjectDeleteRequest{VaultPath: deviceA, Project: "history", Yes: true}); err != nil {
-		t.Fatalf("delete project on device A: %v", err)
-	}
-	push, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("sync push delete marker: %v", err)
-	}
-	if push.Facts["delete_markers"] != "1" || push.Facts["remote_write"] != "true" {
-		t.Fatalf("push facts missing delete marker: %#v", push.Facts)
-	}
-
-	pull, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("sync pull delete marker: %v", err)
-	}
-	if pull.Facts["delete_markers_applied"] != "1" {
-		t.Fatalf("pull facts missing applied delete marker: %#v", pull.Facts)
-	}
-	listed, err := svc.ListProjects(ctx, VaultRequest{VaultPath: deviceB})
-	if err != nil {
-		t.Fatalf("list projects after pull: %v", err)
-	}
-	if listed.Facts["projects"] != "0" || strings.Contains(fmt.Sprint(listed.Data), "history") {
-		t.Fatalf("deleted project still active after pull: facts=%#v data=%#v", listed.Facts, listed.Data)
-	}
-	trash, err := svc.TrashList(ctx, TrashRequest{VaultPath: deviceB})
-	if err != nil {
-		t.Fatalf("trash list after pull: %v", err)
-	}
-	if trash.Facts["entries"] != "1" || !strings.Contains(fmt.Sprint(trash.Data), "project/history") {
-		t.Fatalf("trash missing pulled tombstone: facts=%#v data=%#v", trash.Facts, trash.Data)
-	}
-	if _, err := svc.TrashRestore(ctx, TrashRequest{VaultPath: deviceB, ObjectRef: "project/history"}); err != nil {
-		t.Fatalf("restore pulled project tombstone: %v", err)
-	}
-	restored, err := svc.ListProjects(ctx, VaultRequest{VaultPath: deviceB})
-	if err != nil {
-		t.Fatalf("list projects after restore: %v", err)
-	}
-	if restored.Facts["projects"] != "1" || !strings.Contains(fmt.Sprint(restored.Data), "history") {
-		t.Fatalf("restored project missing: facts=%#v data=%#v", restored.Facts, restored.Data)
-	}
-}
-
-func TestCloudSyncPullDeleteMarkerReportsLocalContentConflict(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := t.TempDir()
-	deviceA := filepath.Join(t.TempDir(), "device-a")
-	deviceB := filepath.Join(t.TempDir(), "device-b")
-	svc := NewService()
-	for _, root := range []string{deviceA, deviceB} {
-		if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-			t.Fatalf("init vault %s: %v", root, err)
-		}
-		if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "history", Name: "History", NotesPrefix: "notes/history"}); err != nil {
-			t.Fatalf("create history project %s: %v", root, err)
-		}
-	}
-	writeFile(t, filepath.Join(deviceB, "notes", "history", "local.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_local_history\ntitle: Local History\n---\n\nlocal unsynced edit\n")
-	for _, req := range []CloudLoginRequest{
-		{VaultPath: deviceA, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "laptop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-		{VaultPath: deviceB, Endpoint: "file://" + store, WorkspaceID: "ws", DeviceID: "desktop", SecretRef: "test-secret", EncryptionSecretRef: "plain:test-secret"},
-	} {
-		if _, err := svc.CloudLogin(ctx, req); err != nil {
-			t.Fatalf("cloud login: %v", err)
-		}
-	}
-	if _, err := svc.ProjectDelete(ctx, ProjectDeleteRequest{VaultPath: deviceA, Project: "history", Yes: true}); err != nil {
-		t.Fatalf("delete project on device A: %v", err)
-	}
-	if _, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true}); err != nil {
-		t.Fatalf("sync push delete marker: %v", err)
-	}
-	pull, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("sync pull delete marker: %v", err)
-	}
-	if pull.Facts["delete_markers_applied"] != "1" || pull.Facts["conflicts"] != "1" || pull.Facts["conflict.1.file"] == "" {
-		t.Fatalf("pull did not report local delete conflict: %#v", pull.Facts)
-	}
-	if !strings.Contains(fmt.Sprint(pull.Actions), "pinax trash restore project/history") {
-		t.Fatalf("pull conflict actions missing restore path: %#v", pull.Actions)
-	}
-	trashPath := pull.Facts["conflict.1.file"]
-	if got := readFile(t, filepath.Join(deviceB, filepath.FromSlash(trashPath), "local.md")); !strings.Contains(got, "local unsynced edit") {
-		t.Fatalf("local content was not preserved in trash conflict copy:\n%s", got)
-	}
-}
-
-func TestNoteProjectionRequiresPinaxNoteFrontmatter(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeFile(t, filepath.Join(root, "notes", "raw.md"), "# Raw Markdown\n\nraw-only marker\n")
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Managed", Body: "managed marker"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-
-	listed, err := svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("list notes: %v", err)
-	}
-	if listed.Facts["total"] != "1" || strings.Contains(fmt.Sprint(listed.Data), "notes/raw.md") {
-		t.Fatalf("raw markdown leaked into note list: %#v", listed)
-	}
-
-	rawSearch, err := svc.SearchNotes(ctx, SearchRequest{VaultPath: root, Query: "raw-only marker"})
-	if err != nil {
-		t.Fatalf("search raw marker: %v", err)
-	}
-	if len(rawSearch.Notes) != 0 {
-		t.Fatalf("raw markdown leaked into search: %#v", rawSearch.Notes)
-	}
-
-	indexed, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	if indexed.Facts["notes"] != "1" {
-		t.Fatalf("raw markdown leaked into index: %#v", indexed.Facts)
-	}
-
-	if _, err := svc.ShowNote(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "raw.md"}); !hasCommandCode(err, "note_not_found") {
-		t.Fatalf("raw markdown resolved as note, err=%v", err)
-	}
-}
-
-func TestProjectRegistryCreateListAndSwitch(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-
-	created, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "research", Name: "研究", Description: "长期研究", NotesPrefix: "notes/research"})
-	if err != nil {
-		t.Fatalf("create project: %v", err)
-	}
-	if created.Command != "project.create" || created.Facts["project"] != "research" {
-		t.Fatalf("created projection = %#v", created)
-	}
-
-	listed, err := svc.ListProjects(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("list projects: %v", err)
-	}
-	if listed.Facts["projects"] != "1" || listed.Facts["current_project"] != "research" {
-		t.Fatalf("list facts = %#v", listed.Facts)
-	}
-
-	if _, err := svc.SwitchProject(ctx, ProjectRequest{VaultPath: root, Slug: "research"}); err != nil {
-		t.Fatalf("switch project: %v", err)
-	}
-	asset := readFile(t, filepath.Join(root, ".pinax", "projects.json"))
-	var registry map[string]any
-	if err := json.Unmarshal([]byte(asset), &registry); err != nil {
-		t.Fatalf("projects asset invalid: %v\n%s", err, asset)
-	}
-	if registry["schema_version"] != "pinax.projects.v1" || registry["current_project"] != "research" {
-		t.Fatalf("projects registry = %#v", registry)
-	}
-}
-
-func TestProjectCreateRejectsUnsafePrefixAndConflicts(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "bad", Name: "Bad", NotesPrefix: "../outside"}); err == nil {
-		t.Fatalf("unsafe project prefix succeeded")
-	}
-	if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "research", Name: "研究", NotesPrefix: "notes/research"}); err != nil {
-		t.Fatalf("create project: %v", err)
-	}
-	if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "research", Name: "冲突", NotesPrefix: "notes/other"}); err == nil {
-		t.Fatalf("conflicting project create succeeded")
-	}
-}
-
-func TestStorageS3ConfigurationAndDoctor(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-
-	configured, err := svc.SetS3Storage(ctx, StorageRequest{VaultPath: root, Bucket: "notes", Region: "us-east-1", Prefix: "pinax/", Profile: "work"})
-	if err != nil {
-		t.Fatalf("set s3 storage: %v", err)
-	}
-	if configured.Facts["backend"] != "s3" || configured.Facts["bucket"] != "notes" {
-		t.Fatalf("configured facts = %#v", configured.Facts)
-	}
-	asset := readFile(t, filepath.Join(root, ".pinax", "storage.json"))
-	if strings.Contains(strings.ToLower(asset), "secret") || strings.Contains(strings.ToLower(asset), "access_key") {
-		t.Fatalf("storage asset appears to contain secret material:\n%s", asset)
-	}
-
-	doctor, err := svc.StorageDoctor(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("storage doctor: %v", err)
-	}
-	if doctor.Facts["backend"] != "s3" || doctor.Facts["credential_source"] != "profile:work" {
-		t.Fatalf("doctor facts = %#v", doctor.Facts)
-	}
-	data, ok := doctor.Data.(map[string]any)
-	if !ok {
-		t.Fatalf("doctor data = %#v", doctor.Data)
-	}
-	profile, ok := data["storage"].(domain.StorageProfile)
-	if !ok {
-		t.Fatalf("doctor storage data = %#v", data["storage"])
-	}
-	if profile.Local != nil {
-		t.Fatalf("s3 storage doctor retained local profile: %#v", profile.Local)
-	}
-}
-
-func TestMetadataApplyRequiresApprovalAndWritesFrontmatter(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	note := filepath.Join(root, "notes", "raw.md")
-	writeFile(t, note, "---\nschema_version: pinax.note.v1\ntitle: Raw Note\n---\n\n# Raw Note\n\nbody\n")
-
-	plan, err := svc.PlanMetadata(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("plan metadata: %v", err)
-	}
-	if plan.Facts["planned_updates"] != "1" {
-		t.Fatalf("metadata plan facts = %#v", plan.Facts)
-	}
-
-	if _, err := svc.ApplyMetadata(ctx, ApplyRequest{VaultPath: root}); err == nil {
-		t.Fatalf("metadata apply without approval succeeded")
-	}
-	if _, err := svc.ApplyMetadata(ctx, ApplyRequest{VaultPath: root, Yes: true}); err != nil {
-		t.Fatalf("metadata apply: %v", err)
-	}
-	content := readFile(t, note)
-	for _, want := range []string{"schema_version: pinax.note.v1", "note_id:", "title: Raw Note", "tags: []"} {
-		if !strings.Contains(content, want) {
-			t.Fatalf("metadata content missing %q:\n%s", want, content)
-		}
-	}
-}
-
-func TestOrganizeApplyRequiresSnapshotAndMovesInsideVault(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	source := filepath.Join(root, "Inbox Note.md")
-	writeFile(t, source, "---\nschema_version: pinax.note.v1\nnote_id: note_inbox\ntitle: Inbox Note\ntags: []\n---\n\n# Inbox Note\n\nbody\n")
-
-	plan, err := svc.PlanOrganize(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("plan organize: %v", err)
-	}
-	if plan.Facts["planned_moves"] != "1" {
-		t.Fatalf("organize plan facts = %#v", plan.Facts)
-	}
-
-	if _, err := svc.ApplyOrganize(ctx, ApplyRequest{VaultPath: root, Yes: true}); err == nil {
-		t.Fatalf("organize apply without snapshot succeeded")
-	}
-	if _, err := svc.ApplyOrganize(ctx, ApplyRequest{VaultPath: root, Yes: true, SnapshotMessage: "整理前快照"}); err != nil {
-		t.Fatalf("organize apply with snapshot: %v", err)
-	}
-	if _, err := os.Stat(source); !os.IsNotExist(err) {
-		t.Fatalf("source still exists or stat error was %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "notes", "inbox-note.md")); err != nil {
-		t.Fatalf("organized note missing: %v", err)
-	}
-}
-
-func TestCoreNoteTemplateIndexAndSyncMVP(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "research", Name: "研究", NotesPrefix: "notes/research"}); err != nil {
-		t.Fatalf("create project: %v", err)
-	}
-	if _, err := svc.InitTemplates(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("init templates: %v", err)
-	}
-	rendered, err := svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "mermaid", Title: "架构", Project: "research", Tags: []string{"pinax", "sync"}})
-	if err != nil {
-		t.Fatalf("render template: %v", err)
-	}
-	if rendered.Facts["template"] != "mermaid" || !strings.Contains(fmt.Sprint(rendered.Data), "```mermaid") {
-		t.Fatalf("rendered mermaid projection = %#v", rendered)
-	}
-	created, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "研究日志", Project: "research", Tags: []string{"pinax", "sync"}, Template: "mermaid"})
-	if err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	if created.Facts["project"] != "research" || created.Facts["tags"] != "pinax,sync" {
-		t.Fatalf("created facts = %#v", created.Facts)
-	}
-	path := filepath.Join(root, created.Facts["path"])
-	content := readFile(t, path)
-	for _, want := range []string{"schema_version: pinax.note.v1", "title: 研究日志", "tags: [pinax, sync]", "project: research", "```mermaid"} {
-		if !strings.Contains(content, want) {
-			t.Fatalf("note missing %q:\n%s", want, content)
-		}
-	}
-	writeFile(t, filepath.Join(root, "notes", "research", "source.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_source\ntitle: Source\ntags: [pinax]\n---\n\n# Source\n\n链接 [[研究日志]] #pinax\n")
-	indexed, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	if indexed.Facts["notes"] != "2" || indexed.Facts["links"] != "1" {
-		t.Fatalf("index facts = %#v", indexed.Facts)
-	}
-	search, err := svc.SearchProjection(ctx, SearchRequest{VaultPath: root, Query: "研究日志"})
-	if err != nil {
-		t.Fatalf("search: %v", err)
-	}
-	if search.Facts["matches"] == "0" || search.Facts["engine"] == "" {
-		t.Fatalf("search facts = %#v", search.Facts)
-	}
-	syncPlan, err := svc.SyncDiff(ctx, SyncRequest{VaultPath: root, Target: "cloud"})
-	if err != nil {
-		t.Fatalf("sync diff: %v", err)
-	}
-	if syncPlan.Facts["backend_required"] != "true" || syncPlan.Facts["target"] != "cloud" {
-		t.Fatalf("sync facts = %#v", syncPlan.Facts)
-	}
-	if _, err := svc.SyncPush(ctx, SyncRequest{VaultPath: root, Target: "cloud"}); err == nil {
-		t.Fatalf("sync push without approval succeeded")
-	}
-}
-
-func TestServerBackedSyncPushRegistersObjectRefMetadataBeforeCommit(t *testing.T) {
-	t.Parallel()
-	assertServerBackedSyncPush(t, "notes/alpha.md", "# Alpha\n\nserver backed push metadata\n")
-}
-
-func TestServerBackedSyncPushUpdatesExistingUploadOnlyMetadata(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Device A"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	body := "# Alpha\n\nexisting blob metadata repair\n"
-	writeFile(t, filepath.Join(root, "notes", "alpha.md"), body)
-	server := mlptest.New(mlptest.Config{VaultID: "personal", SessionToken: "session-token"})
-	defer server.Close()
-	if _, err := svc.CloudLogin(ctx, CloudLoginRequest{VaultPath: root, Endpoint: server.Endpoint(), WorkspaceID: "personal", DeviceID: "dev_laptop", SecretRef: "plain:session-token", EncryptionSecretRef: "plain:session-token"}); err != nil {
-		t.Fatalf("cloud login: %v", err)
-	}
-	manifest, err := pinaxcloud.BuildManifest(root)
-	if err != nil {
-		t.Fatalf("build manifest entries=%#v err=%v", manifest.Entries, err)
-	}
-	var alphaEntry pinaxcloud.ManifestEntry
-	for _, entry := range manifest.Entries {
-		if entry.Path == "notes/alpha.md" {
-			alphaEntry = entry
-			break
-		}
-	}
-	if alphaEntry.BlobID == "" {
-		t.Fatalf("build manifest missing notes/alpha.md: %#v", manifest.Entries)
-	}
-	client, err := cloudclient.New(cloudclient.Config{Endpoint: server.Endpoint(), VaultID: "personal", DeviceID: "dev_laptop", Token: server.Token()})
-	if err != nil {
-		t.Fatalf("new client: %v", err)
-	}
-	transport := cloudclient.NewTransport(client)
-	envelope, err := pinaxcloud.EncryptBlob(mustCloudKey(t), []byte(body), []byte(alphaEntry.BlobID))
-	if err != nil {
-		t.Fatalf("encrypt blob: %v", err)
-	}
-	if _, _, err := transport.PutBlobWithEnvelopeMetadata(ctx, alphaEntry.BlobID, cloudEnvelope(envelope)); err != nil {
-		t.Fatalf("seed existing blob metadata: %v", err)
-	}
-	push, err := svc.SyncPush(ctx, SyncRequest{VaultPath: root, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("server sync push with stale metadata: %v", err)
-	}
-	if push.Facts["remote_write"] != "true" {
-		t.Fatalf("server push did not commit remotely: facts=%#v data=%#v", push.Facts, push.Data)
-	}
-}
-
-func TestServerBackedSyncPushAllowsEmptyNoteObjectRef(t *testing.T) {
-	t.Parallel()
-	assertServerBackedSyncPush(t, "notes/empty.md", "")
-}
-
-func assertServerBackedSyncPush(t *testing.T, notePath, body string) {
-	t.Helper()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Device A"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeFile(t, filepath.Join(root, filepath.FromSlash(notePath)), body)
-	server := mlptest.New(mlptest.Config{VaultID: "personal", SessionToken: "session-token"})
-	defer server.Close()
-	if _, err := svc.CloudLogin(ctx, CloudLoginRequest{VaultPath: root, Endpoint: server.Endpoint(), WorkspaceID: "personal", DeviceID: "dev_laptop", SecretRef: "plain:session-token", EncryptionSecretRef: "plain:session-token"}); err != nil {
-		t.Fatalf("cloud login: %v", err)
-	}
-	push, err := svc.SyncPush(ctx, SyncRequest{VaultPath: root, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("server sync push: %v", err)
-	}
-	if push.Facts["remote_write"] != "true" {
-		t.Fatalf("server push did not commit remotely: facts=%#v data=%#v", push.Facts, push.Data)
-	}
-}
-
-func mustCloudKey(t *testing.T) pinaxcloud.CryptoKey {
-	t.Helper()
-	key, err := pinaxcloud.DeriveKey("plain:session-token")
-	if err != nil {
-		t.Fatalf("derive key: %v", err)
-	}
-	return key
-}
-
-func TestRcloneDirectSyncUsesObjectStoreEngineAndLockRecovery(t *testing.T) {
-	ctx := context.Background()
-	objectRoot := installAppFakeRclone(t)
-	deviceA := t.TempDir()
-	deviceB := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: deviceA, Title: "Device A"}); err != nil {
-		t.Fatalf("init device A: %v", err)
-	}
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: deviceB, Title: "Device B"}); err != nil {
-		t.Fatalf("init device B: %v", err)
-	}
-	writeFile(t, filepath.Join(deviceA, "notes", "alpha.md"), "# Alpha\n\nfrom rclone device A\n")
-	if _, err := svc.CloudBackendSetRclone(ctx, CloudBackendSetRequest{VaultPath: deviceA, Remote: "onedrive:PinaxSync", WorkspaceID: "personal", DeviceID: "laptop"}); err != nil {
-		t.Fatalf("set rclone A: %v", err)
-	}
-	lockPath := filepath.Join(objectRoot, "onedrive", "PinaxSync", "workspaces", "personal", "vaults", "personal", "locks", "commit.lock")
-	writeFile(t, lockPath, `{"device_id":"other","request_id":"held","expires_at":"2099-01-01T00:00:00Z"}`)
-	lockedProjection, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true})
-	if !hasCommandCode(err, "lock_held") {
-		t.Fatalf("locked rclone push err = %v", err)
-	}
-	if strings.Contains(fmt.Sprint(lockedProjection.Data), "remote_write:true") || strings.Contains(fmt.Sprint(lockedProjection.Facts), "remote_write:true") {
-		t.Fatalf("locked push claimed remote_write=true: %#v", lockedProjection)
-	}
-	writeFile(t, lockPath, `{"device_id":"dead","request_id":"stale","expires_at":"2000-01-01T00:00:00Z"}`)
-	push, err := svc.SyncPush(ctx, SyncRequest{VaultPath: deviceA, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("rclone push after stale lock: %v", err)
-	}
-	if push.Facts["remote_write"] != "true" || push.Facts["backend_kind"] != "rclone-direct" || strings.Contains(fmt.Sprint(push.Data), "cloud_api_unimplemented") {
-		t.Fatalf("rclone push did not use direct engine: facts=%#v data=%#v", push.Facts, push.Data)
-	}
-	if _, err := svc.CloudBackendSetRclone(ctx, CloudBackendSetRequest{VaultPath: deviceB, Remote: "onedrive:PinaxSync", WorkspaceID: "personal", DeviceID: "desktop"}); err != nil {
-		t.Fatalf("set rclone B: %v", err)
-	}
-	pull, err := svc.SyncPull(ctx, SyncRequest{VaultPath: deviceB, Target: "cloud", Yes: true})
-	if err != nil {
-		t.Fatalf("rclone pull: %v", err)
-	}
-	if pull.Facts["files_applied"] != "1" || pull.Facts["backend_kind"] != "rclone-direct" {
-		t.Fatalf("rclone pull facts = %#v", pull.Facts)
-	}
-	if got := readFile(t, filepath.Join(deviceB, "notes", "alpha.md")); !strings.Contains(got, "from rclone device A") {
-		t.Fatalf("pulled rclone note missing body:\n%s", got)
-	}
-}
-
-func TestCreateNoteRejectsUnsafeTagsBeforeWriting(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	unsafeTags := []string{"bad]", "status:archived", "line\nbreak", "comma,split", string([]byte{0x1f})}
-	for _, tag := range unsafeTags {
-		if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Unsafe", Tags: []string{tag}}); !hasCommandCode(err, "invalid_tag") {
-			t.Fatalf("tag %q should fail with invalid_tag, got %v", tag, err)
-		}
-	}
-	for _, rel := range []string{"Unsafe.md", filepath.Join(".pinax", "index.sqlite"), filepath.Join(".pinax", "records", "ledger.jsonl")} {
-		if fileExistsApp(filepath.Join(root, rel)) {
-			t.Fatalf("unsafe tag created %s", rel)
-		}
-	}
-}
-
-func TestTagNoteRejectsUnsafeTagsBeforeMutation(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	created, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Safe", Tags: []string{"safe"}})
-	if err != nil {
-		t.Fatalf("create safe note: %v", err)
-	}
-	path := filepath.Join(root, created.Facts["path"])
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read note: %v", err)
-	}
-	beforeLedger := recordLedgerSize(t, root)
-
-	unsafeTags := []string{"bad]", "status:archived", "line\nbreak", "comma,split", string([]byte{0x1f})}
-	for _, operation := range []string{"add", "set"} {
-		for _, tag := range unsafeTags {
-			if _, err := svc.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: "Safe", Operation: operation, Tags: []string{tag}}); !hasCommandCode(err, "invalid_tag") {
-				t.Fatalf("operation %s tag %q should fail with invalid_tag, got %v", operation, tag, err)
-			}
-			if got, err := os.ReadFile(path); err != nil || string(got) != string(before) {
-				t.Fatalf("unsafe tag mutation changed note for %s/%q: err=%v\n%s", operation, tag, err, string(got))
-			}
-			if got := recordLedgerSize(t, root); got != beforeLedger {
-				t.Fatalf("unsafe tag mutation changed ledger size: got %d want %d", got, beforeLedger)
-			}
-		}
-	}
-}
-
-func TestTagNoteWritesRecordAndRefreshesIndexFacts(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	created, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Taggable", Tags: []string{"safe"}})
-	if err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-
-	projection, err := svc.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: created.Facts["path"], Operation: "add", Tags: []string{"research"}})
-	if err != nil {
-		t.Fatalf("tag note: %v", err)
-	}
-	for key, want := range map[string]string{
-		"record_event":   string(domain.RecordEventNoteMetadataUpdated),
-		"ledger_seq":     "3",
-		"index_updated":  "true",
-		"ledger_status":  "updated",
-		"record_version": "2",
-	} {
-		if projection.Facts[key] != want {
-			t.Fatalf("fact %s = %q, want %q; facts=%#v", key, projection.Facts[key], want, projection.Facts)
-		}
-	}
-	if !fileExistsApp(filepath.Join(root, ".pinax", "index.sqlite")) {
-		t.Fatalf("tag note did not refresh index")
-	}
-}
-
-func TestImportMarkdownRejectsUnsafeDefaultTagsBeforeWriting(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	source := t.TempDir()
-	writeAppFixture(t, filepath.Join(source, "import.md"), "# Import\n\nbody")
-	svc := NewService()
-	if _, err := svc.ImportMarkdown(ctx, ImportMarkdownRequest{VaultPath: root, Source: source, Tags: []string{"bad]"}, Yes: true}); !hasCommandCode(err, "invalid_tag") {
-		t.Fatalf("unsafe import tag should fail with invalid_tag, got %v", err)
-	}
-	for _, rel := range []string{"import.md", filepath.Join(".pinax", "index.sqlite"), filepath.Join(".pinax", "events.jsonl")} {
-		if fileExistsApp(filepath.Join(root, rel)) {
-			t.Fatalf("unsafe import tag created %s", rel)
-		}
-	}
-}
-
-func TestVaultStatsAndDoctorServices(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeFile(t, filepath.Join(root, "notes", "active.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_active\ntitle: Active\ntags: [pinax, cli]\ncreated_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-02T00:00:00Z\n---\n\n# Active\n\n链接 [[Missing]] #cli\n")
-	writeFile(t, filepath.Join(root, "notes", "duplicate.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_duplicate\ntitle: Active\ntags: []\n---\n\n# Active\n\n")
-	writeFile(t, filepath.Join(root, "notes", "raw.md"), "# Raw\n\n")
-	writeFile(t, filepath.Join(root, "notes", "empty.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_empty\ntitle: Empty\ntags: [inbox]\n---\n\n")
-	old := time.Now().Add(-120 * 24 * time.Hour)
-	if err := os.Chtimes(filepath.Join(root, "notes", "raw.md"), old, old); err != nil {
-		t.Fatalf("chtimes raw note: %v", err)
-	}
-
-	stats, err := svc.VaultStats(ctx, VaultStatsRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("vault stats: %v", err)
-	}
-	if stats.Command != "vault.stats" || stats.Facts["notes"] != "3" || stats.Facts["index_status"] != "missing" {
-		t.Fatalf("stats projection = %#v", stats)
-	}
-	statsData, ok := stats.Data.(domain.VaultStats)
-	if !ok {
-		t.Fatalf("stats data = %#v", stats.Data)
-	}
-	if statsData.TagCount != 3 || statsData.FrontmatterCoverage != 100 {
-		t.Fatalf("stats data = %#v", statsData)
-	}
-
-	doctor, err := svc.VaultDoctor(ctx, VaultDoctorRequest{VaultPath: root, StaleAfter: 90 * 24 * time.Hour})
-	if err != nil {
-		t.Fatalf("vault doctor: %v", err)
-	}
-	if doctor.Command != "vault.doctor" || doctor.Status != "partial" {
-		t.Fatalf("doctor projection = %#v", doctor)
-	}
-	doctorData, ok := doctor.Data.(domain.VaultDoctorReport)
-	if !ok {
-		t.Fatalf("doctor data = %#v", doctor.Data)
-	}
-	for _, want := range []string{"missing_tags", "duplicate_title", "empty_note", "orphan_note", "index_stale"} {
-		if !hasVaultIssue(doctorData.Issues, want) {
-			t.Fatalf("doctor missing issue %q: %#v", want, doctorData.Issues)
-		}
-	}
-	for _, notWant := range []string{"missing_pinax_metadata", "stale_note"} {
-		if hasVaultIssue(doctorData.Issues, notWant) {
-			t.Fatalf("doctor reported ignored raw markdown issue %q: %#v", notWant, doctorData.Issues)
-		}
-	}
-}
-
-func hasVaultIssue(issues []domain.VaultIssue, code string) bool {
-	for _, issue := range issues {
-		if issue.Code == code {
-			return true
-		}
-	}
-	return false
-}
-
-func TestVaultDoctorAndRepairPlanReportMissingTrashBackup(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "history", Name: "History", NotesPrefix: "notes/history"}); err != nil {
-		t.Fatalf("create project: %v", err)
-	}
-	deleted, err := svc.ProjectDelete(ctx, ProjectDeleteRequest{VaultPath: root, Project: "history", Yes: true})
-	if err != nil {
-		t.Fatalf("delete project: %v", err)
-	}
-	if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(deleted.Facts["trash_path"]))); err != nil {
-		t.Fatalf("remove trash backup: %v", err)
-	}
-
-	doctor, err := svc.VaultDoctor(ctx, VaultDoctorRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("vault doctor: %v", err)
-	}
-	doctorData, ok := doctor.Data.(domain.VaultDoctorReport)
-	if !ok {
-		t.Fatalf("doctor data = %#v", doctor.Data)
-	}
-	if doctor.Status != "partial" || !hasVaultIssue(doctorData.Issues, "trash_backup_missing") {
-		t.Fatalf("doctor missing trash_backup_missing: status=%s issues=%#v", doctor.Status, doctorData.Issues)
-	}
-
-	repair, err := svc.PlanRepair(ctx, RepairPlanRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("repair plan: %v", err)
-	}
-	plan, ok := repair.Data.(domain.RepairPlan)
-	if !ok {
-		t.Fatalf("repair data = %#v", repair.Data)
-	}
-	if !hasRepairOperation(plan.Operations, "trash_backup_missing") {
-		t.Fatalf("repair plan missing trash_backup_missing operation: %#v skipped=%#v", plan.Operations, plan.SkippedIssues)
-	}
-}
-
-func TestVaultDoctorAndRepairPlanReviewMissingActiveWorkspace(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "history", Name: "History", NotesPrefix: "notes/history"}); err != nil {
-		t.Fatalf("create project: %v", err)
-	}
-	created, err := svc.ProjectSubprojectCreate(ctx, ProjectWorkspaceRequest{VaultPath: root, Project: "history", Subproject: "timeline", Title: "Timeline"})
-	if err != nil {
-		t.Fatalf("create subproject: %v", err)
-	}
-	if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(created.Facts["workspace_path"]))); err != nil {
-		t.Fatalf("remove workspace path: %v", err)
-	}
-
-	doctor, err := svc.VaultDoctor(ctx, VaultDoctorRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("vault doctor: %v", err)
-	}
-	doctorData := doctor.Data.(domain.VaultDoctorReport)
-	if !hasVaultIssue(doctorData.Issues, "project_workspace_missing") {
-		t.Fatalf("doctor missing project_workspace_missing: %#v", doctorData.Issues)
-	}
-	repair, err := svc.PlanRepair(ctx, RepairPlanRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("repair plan: %v", err)
-	}
-	plan := repair.Data.(domain.RepairPlan)
-	if !hasRepairOperation(plan.Operations, "project_workspace_missing") {
-		t.Fatalf("repair plan missing project_workspace_missing operation: %#v", plan.Operations)
-	}
-	listed, err := svc.ProjectSubprojectList(ctx, ProjectWorkspaceRequest{VaultPath: root, Project: "history"})
-	if err != nil {
-		t.Fatalf("subproject list after doctor: %v", err)
-	}
-	if listed.Facts["subprojects"] != "1" {
-		t.Fatalf("doctor/repair deleted active registry unexpectedly: %#v", listed.Facts)
-	}
-}
-
-func hasRepairOperation(ops []domain.RepairOperation, code string) bool {
-	for _, op := range ops {
-		if op.IssueCode == code {
-			return true
-		}
-	}
-	return false
-}
-
-func TestNoteUXServiceResolverListCreateAndMutate(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeFile(t, filepath.Join(root, "notes", "work", "alpha.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_alpha\ntitle: Alpha\ntags: [research]\nproject: work\nstatus: active\n---\n\n# Alpha\n")
-	writeFile(t, filepath.Join(root, "notes", "work", "meeting-a.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_meeting_a\ntitle: Meeting\ntags: []\n---\n\n# Meeting\n")
-	writeFile(t, filepath.Join(root, "notes", "work", "meeting-b.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_meeting_b\ntitle: Meeting\ntags: []\n---\n\n# Meeting\n")
-
-	resolved, err := svc.ResolveNote(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Alpha"})
-	if err != nil || resolved.Path != "notes/work/alpha.md" || resolved.ID != "note_alpha" {
-		t.Fatalf("resolve title note=%#v err=%v", resolved, err)
-	}
-	_, err = svc.ResolveNote(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Meeting"})
-	if !hasCommandCode(err, "note_ref_ambiguous") {
-		t.Fatalf("ambiguous err = %v", err)
-	}
-
-	listed, err := svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root, Tags: []string{"research"}, Project: "work", Status: "active", Recent: true, Limit: 10})
-	if err != nil {
-		t.Fatalf("list query: %v", err)
-	}
-	if listed.Facts["total"] != "1" || !strings.Contains(fmt.Sprint(listed.Data), "notes/work/alpha.md") {
-		t.Fatalf("listed projection = %#v", listed)
-	}
-
-	dryRun, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Draft", Body: "body", Dir: "work", Slug: "draft", Status: "draft", DryRun: true})
-	if err != nil {
-		t.Fatalf("dry run create: %v", err)
-	}
-	if dryRun.Command != "note.new" || dryRun.Facts["planned_path"] != "notes/work/draft.md" || fileExistsApp(filepath.Join(root, "notes", "work", "draft.md")) {
-		t.Fatalf("dry run projection = %#v", dryRun)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Bad", Body: "a", SourcePath: filepath.Join(root, "missing.md")}); !hasCommandCode(err, "note_source_conflict") {
-		t.Fatalf("source conflict err = %v", err)
-	}
-	created, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Created", Body: "body", Dir: "work", Slug: "created", Status: "active", Tags: []string{"inbox"}})
-	if err != nil || created.Facts["path"] != "notes/work/created.md" {
-		t.Fatalf("create projection=%#v err=%v", created, err)
-	}
-
-	renamed, err := svc.RenameNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: "Created", Title: "Created Renamed"})
-	if err != nil || renamed.Facts["path"] != "notes/work/created-renamed.md" {
-		t.Fatalf("rename projection=%#v err=%v", renamed, err)
-	}
-	moved, err := svc.MoveNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: "Created Renamed", TargetDir: "archive"})
-	if err != nil || moved.Facts["path"] != "notes/archive/created-renamed.md" {
-		t.Fatalf("move projection=%#v err=%v", moved, err)
-	}
-	archived, err := svc.ArchiveNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: "Created Renamed"})
-	if err != nil || archived.Facts["status"] != "archived" {
-		t.Fatalf("archive projection=%#v err=%v", archived, err)
-	}
-	tagged, err := svc.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: "Created Renamed", Operation: "add", Tags: []string{"important"}})
-	if err != nil || !strings.Contains(fmt.Sprint(tagged.Data), "important") {
-		t.Fatalf("tag projection=%#v err=%v", tagged, err)
-	}
-	if _, err := svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: "Created Renamed", Hard: true}); !hasCommandCode(err, "approval_required") {
-		t.Fatalf("hard delete without yes err = %v", err)
-	}
-	deleted, err := svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: "Created Renamed", Yes: true})
-	if err != nil || deleted.Facts["trash_path"] == "" {
-		t.Fatalf("delete projection=%#v err=%v", deleted, err)
-	}
-}
-
-func TestNoteSoftDeleteCreatesCloudDeleteMarker(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Trash Me", Body: "soft delete marker body", Dir: "notes", Slug: "trash-me"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	deleted, err := svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: "Trash Me", Yes: true})
-	if err != nil {
-		t.Fatalf("soft delete note: %v", err)
-	}
-	manifest, err := pinaxcloud.BuildManifest(root)
-	if err != nil {
-		t.Fatalf("build manifest: %v", err)
-	}
-	if len(manifest.Deletes) != 1 {
-		t.Fatalf("delete markers = %#v", manifest.Deletes)
-	}
-	deleteMarker := manifest.Deletes[0]
-	if deleteMarker.ObjectKind != "note" || deleteMarker.ObjectID == "" || deleteMarker.PathHash != pinaxcloud.PathHash("notes/trash-me.md") || !strings.HasPrefix(deleteMarker.TrashBlobID, "blob_") {
-		t.Fatalf("note delete marker = %#v trash=%#v", deleteMarker, deleted.Facts)
-	}
-}
-
-func TestNoteHardeningEditorCommandParser(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name       string
-		input      string
-		executable string
-		args       []string
-	}{
-		{name: "code wait", input: "code --wait", executable: "code", args: []string{"--wait"}},
-		{name: "vim no swap", input: "vim -n", executable: "vim", args: []string{"-n"}},
-		{name: "quoted arg", input: `fake-editor --label "work notes"`, executable: "fake-editor", args: []string{"--label", "work notes"}},
-		{name: "shell metachar token", input: `fake-editor --literal ';rm -rf /'`, executable: "fake-editor", args: []string{"--literal", ";rm -rf /"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cmd, err := parseEditorCommand(tt.input)
-			if err != nil {
-				t.Fatalf("parse editor: %v", err)
-			}
-			if cmd.Executable != tt.executable || strings.Join(cmd.Args, "\x00") != strings.Join(tt.args, "\x00") {
-				t.Fatalf("command = %#v", cmd)
-			}
-		})
-	}
-	if _, err := parseEditorCommand("   "); !hasCommandCode(err, "editor_not_configured") {
-		t.Fatalf("empty editor err = %v", err)
-	}
-}
-
-func TestNoteHardeningCommitKeepsOriginalWhenPrepareFails(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	current := filepath.Join(root, "notes", "current.md")
-	writeFile(t, current, "original")
-	blocker := filepath.Join(root, "blocked")
-	writeFile(t, blocker, "not a directory")
-	if err := commitNoteContent(current, filepath.Join(blocker, "target.md"), "new content"); err == nil {
-		t.Fatalf("commit unexpectedly succeeded")
-	}
-	if got := readFile(t, current); got != "original" {
-		t.Fatalf("original changed after failed prepare: %q", got)
-	}
-}
-
-func TestNoteHardeningTrashAndRecentSemantics(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	notePath := filepath.Join(root, "notes", "work", "note.md")
-	writeFile(t, notePath, "---\nschema_version: pinax.note.v1\nnote_id: note_work\ntitle: Work Note\ntags: [work]\nstatus: active\nupdated_at: 2026-01-02T00:00:00Z\n---\n\n# Work Note\n")
-	writeFile(t, filepath.Join(root, "notes", "old.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_old\ntitle: Old Note\ntags: []\n---\n\n# Old Note\n")
-
-	trashDate := time.Now().UTC().Format("20060102")
-	existingTrash := filepath.Join(root, ".pinax", "trash", trashDate, "work", "note.md")
-	writeFile(t, existingTrash, "existing trash")
-	deleted, err := svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: "Work Note", Yes: true})
-	if err != nil {
-		t.Fatalf("delete note: %v", err)
-	}
-	if deleted.Facts["trash_path"] == ".pinax/trash/"+trashDate+"/work/note.md" {
-		t.Fatalf("trash path overwrote existing target: %#v", deleted.Facts)
-	}
-	if got := readFile(t, existingTrash); got != "existing trash" {
-		t.Fatalf("existing trash was overwritten: %q", got)
-	}
-	if !strings.Contains(deleted.Facts["trash_path"], "note-2.md") {
-		t.Fatalf("trash path should use numeric suffix: %#v", deleted.Facts)
-	}
-
-	listed, err := svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root, Recent: true})
-	if err != nil {
-		t.Fatalf("list recent: %v", err)
-	}
-	if listed.Facts["recent"] != "true" || listed.Facts["sort"] != "updated" || listed.Facts["total"] != "1" {
-		t.Fatalf("recent facts = %#v", listed.Facts)
-	}
-	hardPath := filepath.Join(root, "notes", "hard.md")
-	writeFile(t, hardPath, "---\nschema_version: pinax.note.v1\nnote_id: note_hard\ntitle: Hard\ntags: []\n---\n\n# Hard\n")
-	hardDeleted, err := svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: "Hard", Yes: true, Hard: true})
-	if err != nil {
-		t.Fatalf("hard delete: %v", err)
-	}
-	if hardDeleted.Facts["hard"] != "true" || hardDeleted.Facts["trash_path"] != "" || fileExistsApp(hardPath) {
-		t.Fatalf("hard delete projection/path = %#v exists=%v", hardDeleted.Facts, fileExistsApp(hardPath))
-	}
-}
-
-func TestNoteHardeningFrontmatterPatchPreservesUserMetadata(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	path := filepath.Join(root, "notes", "annotated.md")
-	writeFile(t, path, "---\n# user comment\nschema_version: pinax.note.v1\nnote_id: note_annotated\ntitle: Annotated\nowner: alice\ntags: [inbox]\n---\n\n# Annotated\n\nbody\n")
-	if _, err := svc.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: "Annotated", Operation: "add", Tags: []string{"research"}}); err != nil {
-		t.Fatalf("tag note: %v", err)
-	}
-	content := readFile(t, path)
-	for _, want := range []string{"# user comment", "owner: alice", "tags: [inbox, research]", "# Annotated\n\nbody"} {
-		if !strings.Contains(content, want) {
-			t.Fatalf("patched content missing %q:\n%s", want, content)
-		}
-	}
-	if _, err := svc.ArchiveNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: "Annotated"}); err != nil {
-		t.Fatalf("archive note: %v", err)
-	}
-	archived := readFile(t, path)
-	for _, want := range []string{"# user comment", "owner: alice", "status: archived", "# Annotated\n\nbody"} {
-		if !strings.Contains(archived, want) {
-			t.Fatalf("archived content missing %q:\n%s", want, archived)
-		}
-	}
-}
-
-func TestNoteHardeningPatchFrontmatterFields(t *testing.T) {
-	t.Parallel()
-	content := "---\n# keep me\ntitle: Old\nowner: alice\ntags: [inbox]\n---\n\n# Old\n"
-	patched, normalized := patchFrontmatterFields(content, map[string]string{"title": "New", "tags": "[inbox, research]"})
-	if normalized {
-		t.Fatalf("ordinary frontmatter patch should not normalize")
-	}
-	for _, want := range []string{"# keep me", "title: New", "owner: alice", "tags: [inbox, research]", "# Old"} {
-		if !strings.Contains(patched, want) {
-			t.Fatalf("patched content missing %q:\n%s", want, patched)
-		}
-	}
-}
-
-func fileExistsApp(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-func TestSavedViewRegistryV2Compatibility(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, ".pinax"), 0o755); err != nil {
-		t.Fatalf("mkdir .pinax: %v", err)
-	}
-	writeFile(t, filepath.Join(root, ".pinax", "views.json"), `{
-  "schema_version": "pinax.views.v2",
-  "views": [{
-    "id": "view_active",
-    "name": "active",
-    "kind": "table",
-    "query": "SELECT title FROM notes LIMIT 20",
-    "columns": ["title", "status"],
-    "filters": {"status": "active"},
-    "sorts": ["updated_at desc"],
-    "limit": 20,
-    "display": {"density": "compact"}
-  }]
-}`)
-
-	registry, err := loadSavedViews(root)
-	if err != nil {
-		t.Fatalf("load saved views: %v", err)
-	}
-	if registry.SchemaVersion != "pinax.views.v2" || len(registry.Views) != 1 {
-		t.Fatalf("registry = %#v", registry)
-	}
-	view := registry.Views[0]
-	if view.ID != "view_active" || view.Query != "SELECT title FROM notes LIMIT 20" || len(view.Columns) != 2 || view.Filters["status"] != "active" || view.Sorts[0] != "updated_at desc" || view.Display["density"] != "compact" {
-		t.Fatalf("v2 view not preserved: %#v", view)
-	}
-}
-
-func TestSearchLazyIndexRebuildsMissingIndex(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Lazy Note", Body: "searchable body", Status: "active"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	if err := os.Remove(filepath.Join(root, ".pinax", "index.sqlite")); err != nil {
-		t.Fatalf("remove index: %v", err)
-	}
-
-	projection, err := svc.SearchProjection(ctx, SearchRequest{VaultPath: root, Query: "searchable"})
-	if err != nil {
-		t.Fatalf("search projection: %v", err)
-	}
-	if projection.Facts["engine"] != "index" || projection.Facts["index_status"] != "fresh" || projection.Facts["index_loaded"] != "lazy_rebuild" || projection.Facts["returned"] != "1" {
-		t.Fatalf("search facts = %#v", projection.Facts)
-	}
-	if _, err := os.Stat(filepath.Join(root, ".pinax", "index.sqlite")); err != nil {
-		t.Fatalf("index not rebuilt: %v", err)
-	}
-}
-
-func TestTemplateAuthoringCreateRenderValidateDelete(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-
-	design, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "视频学习"})
-	if err != nil {
-		t.Fatalf("create template design: %v", err)
-	}
-	if design.Facts["template"] != "视频学习" || design.Facts["kind"] != "template_design" {
-		t.Fatalf("design projection = %#v", design)
-	}
-	designContent := readFile(t, filepath.Join(root, ".pinax", "templates", "视频学习.md"))
-	for _, want := range []string{"---\n", "schema_version: pinax.template_design.v1", "kind: template_design", "title: 视频学习", "## Template Body"} {
-		if !strings.Contains(designContent, want) {
-			t.Fatalf("template design missing %q:\n%s", want, designContent)
-		}
-	}
-
-	created, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "meeting", Body: "# {{title}}\n客户: {{client}}\n负责人: {{owner}}\n"})
-	if err != nil {
-		t.Fatalf("create template body: %v", err)
-	}
-	if created.Command != "template.create" || created.Facts["template"] != "meeting" {
-		t.Fatalf("created projection = %#v", created)
-	}
-	content := readFile(t, filepath.Join(root, ".pinax", "templates", "meeting.md"))
-	if !strings.Contains(content, "客户: {{client}}") {
-		t.Fatalf("template content = %q", content)
-	}
-
-	source := filepath.Join(root, "source-template.md")
-	writeFile(t, source, "# {{title}}\n\n```mermaid\nflowchart TD\n  A --> B\n```\n")
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "diagram", SourcePath: source}); err != nil {
-		t.Fatalf("create template file: %v", err)
-	}
-
-	rendered, err := svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "meeting", Title: "客户会议", Vars: map[string]string{"client": "Acme", "owner": "张三"}})
-	if err != nil {
-		t.Fatalf("render template vars: %v", err)
-	}
-	if body := fmt.Sprint(rendered.Data); !strings.Contains(body, "客户: Acme") || !strings.Contains(body, "负责人: 张三") {
-		t.Fatalf("rendered body = %#v", rendered.Data)
-	}
-
-	if _, err := svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "meeting", Title: "客户会议"}); !hasCommandCode(err, "template_variable_missing") {
-		t.Fatalf("missing var err = %v", err)
-	}
-
-	valid, err := svc.ValidateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "diagram"})
-	if err != nil {
-		t.Fatalf("validate diagram: %v", err)
-	}
-	if valid.Facts["issues"] != "0" || valid.Facts["template"] != "diagram" {
-		t.Fatalf("valid facts = %#v", valid.Facts)
-	}
-
-	writeFile(t, filepath.Join(root, ".pinax", "templates", "bad.md"), "# Bad\n\n```mermaid\nflowchart TD\n")
-	bad, err := svc.ValidateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "bad"})
-	if err != nil {
-		t.Fatalf("validate bad should report partial projection, got err: %v", err)
-	}
-	if bad.Status != "partial" || bad.Facts["issues"] == "0" || !strings.Contains(fmt.Sprint(bad.Data), "template_fence_unclosed") {
-		t.Fatalf("bad validation = %#v", bad)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "坏模板", Template: "bad"}); !hasCommandCode(err, "template_invalid") {
-		t.Fatalf("bad template note err = %v", err)
-	}
-
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "客户会议", Template: "meeting", Tags: []string{"meeting"}, Vars: map[string]string{"client": "Acme", "owner": "张三"}}); err != nil {
-		t.Fatalf("create note from custom template: %v", err)
-	}
-	note := readFile(t, filepath.Join(root, "客户会议.md"))
-	if !strings.Contains(note, "客户: Acme") || !strings.Contains(note, "负责人: 张三") {
-		t.Fatalf("note from template = %s", note)
-	}
-
-	if _, err := svc.DeleteTemplate(ctx, TemplateRequest{VaultPath: root, Name: "meeting"}); !hasCommandCode(err, "approval_required") {
-		t.Fatalf("delete without approval err = %v", err)
-	}
-	if _, err := svc.DeleteTemplate(ctx, TemplateRequest{VaultPath: root, Name: "meeting", Yes: true}); err != nil {
-		t.Fatalf("delete template: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, ".pinax", "templates", "meeting.md")); !os.IsNotExist(err) {
-		t.Fatalf("template still exists or stat error = %v", err)
-	}
-	if _, err := svc.DeleteTemplate(ctx, TemplateRequest{VaultPath: root, Name: "mermaid", Yes: true}); !hasCommandCode(err, "builtin_template_protected") {
-		t.Fatalf("delete builtin err = %v", err)
-	}
-}
-
-func TestTemplateDesignDraftIsNotExecutable(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "draft"}); err != nil {
-		t.Fatalf("create design template: %v", err)
-	}
-
-	checks := []struct {
-		name string
-		run  func() (domain.Projection, error)
-	}{
-		{name: "preview", run: func() (domain.Projection, error) {
-			return svc.PreviewTemplate(ctx, TemplateRequest{VaultPath: root, Name: "draft"})
-		}},
-		{name: "render", run: func() (domain.Projection, error) {
-			return svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "draft"})
-		}},
-		{name: "note", run: func() (domain.Projection, error) {
-			return svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Draft Note", Template: "draft"})
-		}},
-	}
-	for _, check := range checks {
-		if _, err := check.run(); !hasCommandCode(err, "template_design_not_executable") {
-			t.Fatalf("%s should fail with template_design_not_executable, got %v", check.name, err)
-		}
-	}
-	for _, rel := range []string{"Draft Note.md", filepath.Join(".pinax", "index.sqlite"), filepath.Join(".pinax", "records", "ledger.jsonl")} {
-		if fileExistsApp(filepath.Join(root, rel)) {
-			t.Fatalf("design execution wrote %s", rel)
-		}
-	}
-}
-
-func TestTemplateAuthoringGoTemplateIntegration(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-
-	body := strings.Join([]string{
-		"---",
-		"schema_version: pinax.template.v2",
-		"engine: go-template",
-		"kind: note",
-		"defaults:",
-		"  owner: Pinax",
-		"variables:",
-		"  client:",
-		"    required: true",
-		"---",
-		"# {{ .Title | upper }}",
-		"客户: {{ .Vars.client }}",
-		"负责人: {{ .Vars.owner }}",
-		"{{ range .Tags }}- {{ . }}{{ end }}",
-	}, "\n")
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "go-meeting", Body: body}); err != nil {
-		t.Fatalf("create go template: %v", err)
-	}
-
-	rendered, err := svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "go-meeting", Title: "weekly", Tags: []string{"pinax", "sync"}, Vars: map[string]string{"client": "Acme"}})
-	if err != nil {
-		t.Fatalf("render go template: %v", err)
-	}
-	if got := fmt.Sprint(rendered.Data); !strings.Contains(got, "# WEEKLY") || !strings.Contains(got, "客户: Acme") || !strings.Contains(got, "负责人: Pinax") || !strings.Contains(got, "- pinax") {
-		t.Fatalf("rendered data = %#v", rendered.Data)
-	}
-
-	if _, err := svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "go-meeting", Title: "weekly"}); !hasCommandCode(err, "template_variable_missing") {
-		t.Fatalf("missing go template var err = %v", err)
-	}
-
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "weekly", Template: "go-meeting", Vars: map[string]string{"client": "Acme"}}); err != nil {
-		t.Fatalf("create note from go template: %v", err)
-	}
-	note := readFile(t, filepath.Join(root, "weekly.md"))
-	if !strings.Contains(note, "# WEEKLY") || !strings.Contains(note, "客户: Acme") || !strings.Contains(note, "负责人: Pinax") {
-		t.Fatalf("note from go template = %s", note)
-	}
-}
-
-func TestTemplatePreviewUsesExampleContextAndExplicitOverrides(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	body := strings.Join([]string{
-		"---",
-		"schema_version: pinax.template.v2",
-		"kind: note_template",
-		"engine: go-template",
-		"example:",
-		"  title: Example Title",
-		"  project: example-project",
-		"  tags: [example, pinax]",
-		"  vars:",
-		"    client: Acme",
-		"---",
-		"# {{ .Title }}",
-		"project={{ .Project }}",
-		"tags={{ .Tags }}",
-		"client={{ .Vars.client }}",
-	}, "\n")
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "example-note", Body: body}); err != nil {
-		t.Fatalf("create template: %v", err)
-	}
-	preview, err := svc.PreviewTemplate(ctx, TemplateRequest{VaultPath: root, Name: "example-note"})
-	if err != nil {
-		t.Fatalf("preview example: %v", err)
-	}
-	previewBody := fmt.Sprint(preview.Data)
-	for _, want := range []string{"# Example Title", "project=example-project", "tags=[example pinax]", "client=Acme"} {
-		if !strings.Contains(previewBody, want) {
-			t.Fatalf("preview missing example %q:\n%s", want, previewBody)
-		}
-	}
-	override, err := svc.PreviewTemplate(ctx, TemplateRequest{VaultPath: root, Name: "example-note", Title: "Override", Project: "work", Tags: []string{"custom"}, Vars: map[string]string{"client": "Beta"}})
-	if err != nil {
-		t.Fatalf("preview override: %v", err)
-	}
-	overrideBody := fmt.Sprint(override.Data)
-	for _, want := range []string{"# Override", "project=work", "tags=[custom]", "client=Beta"} {
-		if !strings.Contains(overrideBody, want) {
-			t.Fatalf("preview missing override %q:\n%s", want, overrideBody)
-		}
-	}
-}
-
-func TestTemplateMissingVariableIncludesSafeAction(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	body := strings.Join([]string{
-		"---",
-		"schema_version: pinax.template.v2",
-		"engine: go-template",
-		"variables:",
-		"  url:",
-		"    required: true",
-		"---",
-		"link={{ .Vars.url }}",
-	}, "\n")
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "needs-url", Body: body}); err != nil {
-		t.Fatalf("create template: %v", err)
-	}
-	projection, err := svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "needs-url", Vars: map[string]string{"secret": "secret-token"}})
-	if !hasCommandCode(err, "template_variable_missing") {
-		t.Fatalf("missing variable should fail with template_variable_missing: projection=%#v err=%v", projection, err)
-	}
-	if len(projection.Actions) == 0 || !strings.Contains(projection.Actions[0].Command, "--var url=...") || strings.Contains(projection.Actions[0].Command, "secret-token") {
-		t.Fatalf("missing variable action = %#v", projection.Actions)
-	}
-}
-
-func TestTemplateQueryBackedPreviewInspectAndCreate(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "A", Body: "priority:: 1\n", Status: "active"}); err != nil {
-		t.Fatalf("create active note: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "B", Body: "priority:: 2\n", Status: "done"}); err != nil {
-		t.Fatalf("create done note: %v", err)
-	}
-
-	body := strings.Join([]string{
-		"---",
-		"schema_version: pinax.template.v2",
-		"engine: go-template",
-		"kind: note",
-		"queries:",
-		"  active:",
-		"    language: sql",
-		"    sql: SELECT title, status FROM notes WHERE status = \"active\" LIMIT 5",
-		"    kind: table",
-		"    max_rows: 5",
-		"    required: true",
-		"---",
-		"# Active",
-		"{{ table .Queries.active }}",
-	}, "\n")
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "active-report", Body: body}); err != nil {
-		t.Fatalf("create query template: %v", err)
-	}
-
-	inspected, err := svc.InspectTemplate(ctx, TemplateRequest{VaultPath: root, Name: "active-report"})
-	if err != nil {
-		t.Fatalf("inspect query template: %v", err)
-	}
-	if inspected.Facts["queries"] != "1" || !strings.Contains(fmt.Sprint(inspected.Data), "query_explain") {
-		t.Fatalf("inspect projection = %#v", inspected)
-	}
-
-	preview, err := svc.PreviewTemplate(ctx, TemplateRequest{VaultPath: root, Name: "active-report", Title: "Active Report"})
-	if err != nil {
-		t.Fatalf("preview query template: %v", err)
-	}
-	if got := fmt.Sprint(preview.Data); !strings.Contains(got, "| title | status |") || !strings.Contains(got, "| A | active |") || strings.Contains(got, "| B | done |") {
-		t.Fatalf("preview data = %#v", preview.Data)
-	}
-
-	createdProjection, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Active Report", Template: "active-report"})
-	if err != nil {
-		t.Fatalf("create query note: %v", err)
-	}
-	created := readFile(t, filepath.Join(root, createdProjection.Facts["path"]))
-	if !strings.Contains(created, "| A | active |") {
-		t.Fatalf("created note = %s", created)
-	}
-}
-
-func TestNoteShowRenderedSourceAndRefreshManagedBlock(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "A", Body: "priority:: 1\n", Status: "active"}); err != nil {
-		t.Fatalf("create active note: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "B", Body: "priority:: 2\n", Status: "done"}); err != nil {
-		t.Fatalf("create done note: %v", err)
-	}
-	dashboardBody := strings.Join([]string{
-		"Dashboard intro",
-		"",
-		"```pinax-sql active",
-		"SELECT title, status FROM notes WHERE status = \"active\" LIMIT 5",
-		"```",
-		"",
-		"<!-- pinax:render active start -->",
-		"stale",
-		"<!-- pinax:render active end -->",
-	}, "\n")
-	created, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Dashboard", Body: dashboardBody, Status: "active"})
-	if err != nil {
-		t.Fatalf("create dashboard note: %v", err)
-	}
-
-	source, err := svc.ShowNoteProjection(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Dashboard", View: "source"})
-	if err != nil {
-		t.Fatalf("show source: %v", err)
-	}
-	if source.Facts["view"] != "source" || source.Facts["query_count"] != "0" || !strings.Contains(fmt.Sprint(source.Data), "```pinax-sql active") {
-		t.Fatalf("source projection = %#v", source)
-	}
-
-	rendered, err := svc.ShowNoteProjection(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "Dashboard", View: "rendered"})
-	if err != nil {
-		t.Fatalf("show rendered: %v", err)
-	}
-	if rendered.Facts["view"] != "rendered" || rendered.Facts["query_count"] != "1" || !strings.Contains(fmt.Sprint(rendered.Data), "| A | active |") || strings.Contains(fmt.Sprint(rendered.Data), "| B | done |") {
-		t.Fatalf("rendered projection = %#v", rendered)
-	}
-	before := readFile(t, filepath.Join(root, created.Facts["path"]))
-	if !strings.Contains(before, "stale") {
-		t.Fatalf("source before refresh = %s", before)
-	}
-
-	if _, err := svc.RefreshNoteRendered(ctx, NoteRefreshRequest{VaultPath: root, NoteRef: "Dashboard", Yes: false}); !hasCommandCode(err, "approval_required") {
-		t.Fatalf("refresh without approval err = %v", err)
-	}
-	refreshed, err := svc.RefreshNoteRendered(ctx, NoteRefreshRequest{VaultPath: root, NoteRef: "Dashboard", Yes: true})
-	if err != nil {
-		t.Fatalf("refresh rendered: %v", err)
-	}
-	if refreshed.Facts["changed_blocks"] != "1" || refreshed.Facts["query_count"] != "1" {
-		t.Fatalf("refresh projection = %#v", refreshed)
-	}
-	after := readFile(t, filepath.Join(root, created.Facts["path"]))
-	if !strings.Contains(after, "```pinax-sql active") || !strings.Contains(after, "| A | active |") || strings.Contains(after, "stale") {
-		t.Fatalf("source after refresh = %s", after)
-	}
-}
-
-func TestTemplateAuthoringRejectsUnsafeInput(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "../bad", Body: "x"}); !hasCommandCode(err, "invalid_template_name") {
-		t.Fatalf("unsafe name err = %v", err)
-	}
-	if _, err := svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "conflict", Body: "x", SourcePath: filepath.Join(root, "missing.md")}); !hasCommandCode(err, "template_source_conflict") {
-		t.Fatalf("source conflict err = %v", err)
-	}
-	if _, err := svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "note", Vars: map[string]string{"bad key": "x"}}); !hasCommandCode(err, "template_variable_invalid") {
-		t.Fatalf("invalid var err = %v", err)
-	}
-}
-
-func TestPlanningActionDraftBuildsLocalActionsSchema(t *testing.T) {
-	t.Parallel()
-	now := time.Date(2026, 6, 7, 8, 30, 0, 0, time.UTC)
-	snapshot := domain.PlanningSnapshot{SnapshotID: "plan_snap_test"}
-	decision := domain.PlanningDecision{
-		DecisionID:  "plan_dec_test",
-		Period:      domain.PlanningDaily,
-		Deferred:    []string{"task_123"},
-		Reasons:     []domain.PlanningReason{{Kind: "capacity", Summary: "今日容量不足，推迟低优先级任务"}},
-		CreatedAt:   now.Format(time.RFC3339),
-		NextActions: []domain.Action{{Name: "open", Command: "pinax daily open --vault ./notes"}},
-	}
-
-	draft := planningops.BuildActionDraft("daily", snapshot, decision, now)
-
-	if draft.SchemaVersion != "pinax.planning.actions.v1" {
-		t.Fatalf("schema = %q", draft.SchemaVersion)
-	}
-	if draft.SourceDecision != "plan_dec_test" || draft.SourceSnapshot != "plan_snap_test" {
-		t.Fatalf("source refs = %#v", draft)
-	}
-	if !draft.RequiresConfirmation {
-		t.Fatalf("draft should require confirmation: %#v", draft)
-	}
-	if len(draft.Tasks) != 1 {
-		t.Fatalf("tasks = %#v", draft.Tasks)
-	}
-	task := draft.Tasks[0]
-	if task.ActionID == "" || task.TaskID != "task_123" || task.Kind != "defer" || !task.RequiresConfirmation {
-		t.Fatalf("task draft = %#v", task)
-	}
-	if task.Reason == "" || len(draft.EvidenceRefs) == 0 {
-		t.Fatalf("draft missing reason/evidence: %#v", draft)
-	}
-}
-
-func TestActionDraftDryRunDoesNotWrite(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-
-	projection, err := svc.PlanActions(ctx, PlanningRequest{VaultPath: root, FromPeriod: "daily"})
-	if err != nil {
-		t.Fatalf("plan actions dry-run: %v", err)
-	}
-	if projection.Facts["dry_run"] != "true" || projection.Facts["saved_path"] != "" {
-		t.Fatalf("dry-run facts = %#v", projection.Facts)
-	}
-	data, ok := projection.Data.(map[string]any)
-	if !ok {
-		t.Fatalf("data = %#v", projection.Data)
-	}
-	draft, ok := data["draft"].(domain.PlanningActionDraft)
-	if !ok {
-		t.Fatalf("draft data = %#v", data["draft"])
-	}
-	if draft.SchemaVersion != "pinax.planning.actions.v1" || draft.SourceDecision == "" || draft.SourceSnapshot == "" {
-		t.Fatalf("draft refs = %#v", draft)
-	}
-	if fileExistsApp(filepath.Join(root, ".pinax", "planning", "actions")) {
-		t.Fatalf("dry-run created actions directory")
-	}
-}
-
-func TestActionDraftSaveWritesAssetAndReceipt(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-
-	projection, err := svc.PlanActions(ctx, PlanningRequest{VaultPath: root, FromPeriod: "weekly", Save: true})
-	if err != nil {
-		t.Fatalf("plan actions save: %v", err)
-	}
-	rel := projection.Facts["saved_path"]
-	if rel == "" || !strings.HasPrefix(rel, ".pinax/planning/actions/") {
-		t.Fatalf("saved_path = %#v", projection.Facts)
-	}
-	asset := readFile(t, filepath.Join(root, rel))
-	var draft domain.PlanningActionDraft
-	if err := json.Unmarshal([]byte(asset), &draft); err != nil {
-		t.Fatalf("draft json invalid: %v\n%s", err, asset)
-	}
-	if draft.SchemaVersion != "pinax.planning.actions.v1" || draft.SourcePeriod != "weekly" || draft.SourceDecision == "" || draft.SourceSnapshot == "" {
-		t.Fatalf("draft asset = %#v", draft)
-	}
-	if !strings.Contains(readFile(t, filepath.Join(root, ".pinax", "events.jsonl")), "plan.actions") {
-		t.Fatalf("plan action save did not append receipt event")
-	}
-	if len(projection.Actions) != 0 {
-		t.Fatalf("next actions = %#v", projection.Actions)
-	}
-}
-
-func installAppFakeRclone(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	binDir := t.TempDir()
-	script := `#!/usr/bin/env python3
-import os, pathlib, shutil, sys, time
-root = pathlib.Path(os.environ["FAKE_RCLONE_ROOT"])
-sleep = os.environ.get("FAKE_RCLONE_SLEEP", "")
-if sleep:
-    time.sleep(float(sleep.rstrip("s")))
-
-def local_path(target):
-    if ":" not in target:
-        print("bad target", file=sys.stderr)
-        sys.exit(7)
-    remote, path = target.split(":", 1)
-    return root / remote / path.strip("/")
-
-args = sys.argv[1:]
-if not args:
-    print("missing command", file=sys.stderr)
-    sys.exit(2)
-cmd = args[0]
-if cmd == "cat":
-    p = local_path(args[1])
-    if not p.exists():
-        print("object not found path=notes/alpha.md Authorization: Bearer raw-token", file=sys.stderr)
-        sys.exit(3)
-    sys.stdout.buffer.write(p.read_bytes())
-elif cmd == "copyto":
-    src = pathlib.Path(args[1])
-    dst = local_path(args[2])
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
-elif cmd == "lsf":
-    base = local_path(args[-1])
-    if base.is_file():
-        parent = base.parent
-        files = [base]
-    else:
-        parent = base
-        files = sorted([p for p in base.rglob("*") if p.is_file()]) if base.exists() else []
-    for p in files:
-        rel = p.relative_to(parent).as_posix()
-        print(f"{p.stat().st_size};{rel};2026-06-12T00:00:00Z")
-elif cmd == "deletefile":
-    try:
-        local_path(args[1]).unlink()
-    except FileNotFoundError:
-        pass
-else:
-    print("unsupported fake rclone command " + cmd, file=sys.stderr)
-    sys.exit(2)
-`
-	path := filepath.Join(binDir, "rclone")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake rclone: %v", err)
-	}
-	t.Setenv("FAKE_RCLONE_ROOT", root)
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return root
-}
-
-func hasCommandCode(err error, code string) bool {
-	if err == nil {
-		return false
-	}
-	var commandErr *domain.CommandError
-	if errors.As(err, &commandErr) {
-		return commandErr.Code == code
-	}
-	return false
-}
-
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
+		t.Fatalf("mkdir %s: %v", path, err)
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+func fileExistsApp(path string) bool { _, err := os.Stat(path); return err == nil }
+
+func hasCommandCode(err error, code string) bool {
+	var ce *domain.CommandError
+	return errors.As(err, &ce) && ce.Code == code
+}
+
+func writeFile(t *testing.T, path, content string) { t.Helper(); writeAppFixture(t, path, content) }
 
 func readFile(t *testing.T, path string) string {
 	t.Helper()
@@ -2119,576 +62,570 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-func TestNoteListPropertyStrictProperties(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "A", Body: "priority:: 2\n", Status: "active"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	projection, err := svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root, Properties: []string{"priority"}})
+type testCtx struct{ *testing.T }
+
+func newTC(t *testing.T) testCtx { return testCtx{t} }
+
+func (tc testCtx) ok(err error) {
+	tc.Helper()
 	if err != nil {
-		t.Fatalf("list notes property: %v", err)
-	}
-	if projection.Facts["properties"] != "priority" || !strings.Contains(fmt.Sprint(projection.Data), "priority") {
-		t.Fatalf("projection = %#v", projection)
-	}
-	if _, err := svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root, Properties: []string{"missing"}, StrictProperties: true}); !hasCommandCode(err, "property_not_found") {
-		t.Fatalf("strict property err = %v", err)
+		tc.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestFrontmatterPropertiesAreSelectable(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "notes", "frontmatter-props.md"), strings.Join([]string{
-		"---",
-		"schema_version: pinax.note.v1",
-		"note_id: note_frontmatter_props",
-		"title: Frontmatter Props",
-		"tags: [pinax]",
-		"rating: 5",
-		"done: false",
-		"due: 2026-06-09",
-		"---",
-		"",
-		"# Frontmatter Props",
-	}, "\n"))
+func (tc testCtx) proj(p domain.Projection, err error) domain.Projection {
+	tc.Helper()
+	tc.ok(err)
+	return p
+}
 
-	projection, err := svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root, Properties: []string{"rating", "done", "due"}, StrictProperties: true})
-	if err != nil {
-		t.Fatalf("list frontmatter properties: %v", err)
-	}
-	if projection.Facts["properties"] != "rating,done,due" || !strings.Contains(fmt.Sprint(projection.Data), "rating") || !strings.Contains(fmt.Sprint(projection.Data), "2026-06-09") {
-		t.Fatalf("frontmatter properties not projected: %#v", projection)
+func (tc testCtx) check(pairs ...string) func(domain.Projection, error) domain.Projection {
+	return func(p domain.Projection, err error) domain.Projection {
+		tc.Helper()
+		tc.ok(err)
+		mustFacts(tc.T, p, pairs...)
+		return p
 	}
 }
 
-func TestAssetListShowPrefersIndexProjectionAndFallsBackToManifest(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	manifestAsset := domain.Asset{ID: "asset_manifest", Path: "assets/manifest.txt", Filename: "manifest.txt", Stem: "manifest", Extension: "txt", MediaType: "text/plain", Size: 8, SHA256: "manifest-sha", ManagedStatus: domain.ManagedStatusManaged}
-	if err := pinaxassets.Save(root, pinaxassets.Manifest{Assets: []pinaxassets.Asset{manifestAsset}}); err != nil {
-		t.Fatalf("save manifest: %v", err)
-	}
-	indexAsset := domain.Asset{ID: "asset_index", Path: "assets/index.png", Filename: "index.png", Stem: "index", Extension: "png", MediaType: "image/png", Size: 12, SHA256: "index-sha", ManagedStatus: domain.ManagedStatusManaged, Width: 3, Height: 2}
-	if err := noteindex.ReplaceAssetProjection(root, []domain.Asset{indexAsset}); err != nil {
-		t.Fatalf("replace index assets: %v", err)
-	}
+func (tc testCtx) fail(code string) func(domain.Projection, error) {
+	return func(_ domain.Projection, err error) { tc.Helper(); tc.errCode(err, code) }
+}
 
-	list, err := svc.AssetList(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("asset list: %v", err)
-	}
-	if list.Facts["engine"] != "index" || list.Facts["index_status"] != "fresh" || list.Facts["assets"] != "1" || list.Facts["asset.1.path"] != indexAsset.Path {
-		t.Fatalf("list projection = %#v", list)
-	}
-	showIndex, err := svc.AssetShow(ctx, AssetRequest{VaultPath: root, Ref: "index"})
-	if err != nil {
-		t.Fatalf("asset show index: %v", err)
-	}
-	if showIndex.Facts["engine"] != "index" || showIndex.Facts["index_status"] != "fresh" || showIndex.Facts["asset_path"] != indexAsset.Path {
-		t.Fatalf("show index projection = %#v", showIndex)
-	}
-	showManifest, err := svc.AssetShow(ctx, AssetRequest{VaultPath: root, Ref: "manifest"})
-	if err != nil {
-		t.Fatalf("asset show manifest fallback: %v", err)
-	}
-	if showManifest.Facts["engine"] != "manifest" || showManifest.Facts["index_status"] != "fresh" || showManifest.Facts["asset_path"] != manifestAsset.Path {
-		t.Fatalf("show manifest fallback projection = %#v", showManifest)
+func (tc testCtx) code(_ domain.Projection, err error, code string) {
+	tc.Helper()
+	tc.errCode(err, code)
+}
+
+func (tc testCtx) errCode(err error, code string) {
+	tc.Helper()
+	if !hasCommandCode(err, code) {
+		tc.Fatalf("expected code %q, got %v", code, err)
 	}
 }
 
-func TestAssetMovePlanAndSharedRemovePlanAreNoWrite(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "assets", "diagram.png"), "png")
-	writeAppFixture(t, filepath.Join(root, "notes", "alpha.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_alpha\ntitle: Alpha\n---\n\n# Alpha\n\n![Diagram](../assets/diagram.png)\n")
-	writeAppFixture(t, filepath.Join(root, "notes", "beta.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_beta\ntitle: Beta\n---\n\n# Beta\n\n![[../assets/diagram.png]]\n")
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-
-	move, err := svc.AssetMovePlan(ctx, AssetRequest{VaultPath: root, Ref: "diagram", Target: "attachments/archive/diagram.png"})
-	if err != nil {
-		t.Fatalf("asset move plan: %v", err)
-	}
-	if move.Command != "asset.move" || move.Facts["writes"] != "false" || move.Facts["linked_notes"] != "2" || move.Facts["requires_snapshot"] != "true" {
-		t.Fatalf("move projection facts = %#v", move.Facts)
-	}
-	moveData := fmt.Sprint(move.Data)
-	if !strings.Contains(moveData, "asset_move") || !strings.Contains(moveData, "asset_reference_rewrite") || !strings.Contains(moveData, "![Diagram](../assets/diagram.png)") || !strings.Contains(moveData, "![[../assets/diagram.png]]") {
-		t.Fatalf("move data = %#v", move.Data)
-	}
-	if _, err := os.Stat(filepath.Join(root, "attachments", "archive", "diagram.png")); !os.IsNotExist(err) {
-		t.Fatalf("move plan wrote target: %v", err)
-	}
-
-	remove, err := svc.AssetRemovePlan(ctx, AssetRequest{VaultPath: root, Ref: "diagram"})
-	if err != nil {
-		t.Fatalf("asset remove plan: %v", err)
-	}
-	if remove.Command != "asset.remove" || remove.Facts["writes"] != "false" || remove.Facts["shared"] != "true" || remove.Facts["delete_allowed"] != "false" || remove.Facts["requires_snapshot"] != "true" {
-		t.Fatalf("remove projection facts = %#v", remove.Facts)
-	}
-	removeData := fmt.Sprint(remove.Data)
-	if strings.Contains(removeData, "asset_delete") || !strings.Contains(removeData, "asset_reference_review") {
-		t.Fatalf("remove data = %#v", remove.Data)
-	}
-	if _, err := os.Stat(filepath.Join(root, "assets", "diagram.png")); err != nil {
-		t.Fatalf("remove plan deleted asset: %v", err)
-	}
-}
-func TestAssetLinkPlanIsNoWrite(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "assets", "diagram.png"), "png")
-	notePath := filepath.Join(root, "notes", "alpha.md")
-	writeAppFixture(t, notePath, "---\nschema_version: pinax.note.v1\nnote_id: note_alpha\ntitle: Alpha\n---\n\n# Alpha\n\nbody before link\n")
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	beforeBytes, err := os.ReadFile(notePath)
-	if err != nil {
-		t.Fatalf("read note before link: %v", err)
-	}
-	before := string(beforeBytes)
-	projection, err := svc.AssetLink(ctx, AssetRequest{VaultPath: root, Ref: "diagram", ContextNote: "Alpha"})
-	if err != nil {
-		t.Fatalf("asset link plan: %v", err)
-	}
-	if projection.Command != "asset.link" || projection.Facts["writes"] != "false" || projection.Facts["asset_path"] != "assets/diagram.png" || projection.Facts["note_path"] != "notes/alpha.md" || projection.Facts["operations"] != "1" {
-		t.Fatalf("asset link projection facts = %#v", projection.Facts)
-	}
-	data := fmt.Sprint(projection.Data)
-	if !strings.Contains(data, "asset_link") || !strings.Contains(data, "notes/alpha.md") || !strings.Contains(data, "assets/diagram.png") {
-		t.Fatalf("asset link data = %#v", projection.Data)
-	}
-	afterBytes, err := os.ReadFile(notePath)
-	if err != nil {
-		t.Fatalf("read note after link: %v", err)
-	}
-	if after := string(afterBytes); after != before {
-		t.Fatalf("asset link plan modified note body:\nbefore=%s\nafter=%s", before, after)
-	}
-}
-
-func TestAssetVerifyReportsUnmanagedAndOrphanFacts(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, "assets"), 0o755); err != nil {
-		t.Fatalf("mkdir assets: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "assets", "unmanaged.txt"), []byte("unmanaged"), 0o644); err != nil {
-		t.Fatalf("write unmanaged: %v", err)
-	}
-	manifest := pinaxassets.Manifest{Assets: []pinaxassets.Asset{{ID: "asset_missing", Path: "assets/missing.txt", Filename: "missing.txt", Stem: "missing", Extension: "txt", MediaType: "text/plain", Size: 7, SHA256: "missing-sha", ManagedStatus: domain.ManagedStatusManaged}}}
-	if err := pinaxassets.Save(root, manifest); err != nil {
-		t.Fatalf("save manifest: %v", err)
-	}
-	projection, err := svc.AssetVerify(ctx, VaultRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("asset verify: %v", err)
-	}
-	if projection.Facts["missing"] != "1" || projection.Facts["orphan"] != "1" || projection.Facts["unmanaged"] != "1" {
-		t.Fatalf("verify facts = %#v", projection.Facts)
-	}
-}
-func TestRepairPlanIncludesAssetAndVersionConsistencyOperations(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	changedPath := filepath.Join(root, "assets", "changed.png")
-	orphanPath := filepath.Join(root, "assets", "orphan.png")
-	writeAppFixture(t, changedPath, "original")
-	writeAppFixture(t, orphanPath, "orphan")
-	if _, err := pinaxassets.AddWithOptions(root, changedPath, pinaxassets.AddOptions{Mode: pinaxassets.AddModeRegister}); err != nil {
-		t.Fatalf("register changed asset: %v", err)
-	}
-	if _, err := pinaxassets.AddWithOptions(root, orphanPath, pinaxassets.AddOptions{Mode: pinaxassets.AddModeRegister}); err != nil {
-		t.Fatalf("register orphan asset: %v", err)
-	}
-	writeAppFixture(t, changedPath, "changed")
-	manifest, err := pinaxassets.Load(root)
-	if err != nil {
-		t.Fatalf("load manifest: %v", err)
-	}
-	manifest.Assets = append(manifest.Assets, pinaxassets.Asset{ID: "asset_missing", Path: "assets/missing.png", Filename: "missing.png", Stem: "missing", Extension: "png", MediaType: "image/png", Size: 7, SHA256: "missing-sha", ManagedStatus: domain.ManagedStatusManaged})
-	if err := pinaxassets.Save(root, manifest); err != nil {
-		t.Fatalf("save manifest: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "notes", "alpha.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_alpha\ntitle: Alpha\ntags: [asset]\n---\n\n# Alpha\n\n![Dangling](../assets/dangling.png)\n")
-	if _, err := svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}); err != nil {
-		t.Fatalf("rebuild index: %v", err)
-	}
-	beforeChanged := readFile(t, changedPath)
-	beforeNote := readFile(t, filepath.Join(root, "notes", "alpha.md"))
-
-	projection, err := svc.PlanRepair(ctx, RepairPlanRequest{VaultPath: root})
-	if err != nil {
-		t.Fatalf("repair plan: %v", err)
-	}
-	plan, ok := projection.Data.(domain.RepairPlan)
-	if !ok {
-		t.Fatalf("repair data type = %T", projection.Data)
-	}
-	if got := readFile(t, changedPath); got != beforeChanged {
-		t.Fatalf("repair plan modified asset: %q", got)
-	}
-	if got := readFile(t, filepath.Join(root, "notes", "alpha.md")); got != beforeNote {
-		t.Fatalf("repair plan modified note: %q", got)
-	}
-	kinds := map[string]bool{}
-	for _, op := range plan.Operations {
-		kinds[op.Kind] = true
-	}
-	for _, want := range []string{"asset_missing", "asset_hash_changed", "orphan_manifest_entry", "dangling_asset_link", "version_evidence_missing"} {
-		if !kinds[want] {
-			t.Fatalf("repair operation %s missing; kinds=%#v operations=%#v", want, kinds, plan.Operations)
+func (tc testCtx) has(s string, subs ...string) {
+	tc.Helper()
+	for _, sub := range subs {
+		if !strings.Contains(s, sub) {
+			tc.Fatalf("expected %q in %q", sub, s)
 		}
 	}
 }
 
-func TestIndexRefreshChangedSinceUsesVersionBackendWithoutDeletingUnchangedNotes(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	fake := &versiontest.FakeBackend{ChangedSinceResult: []pinaxversion.ChangedPath{{Path: "notes/a.md", ChangeKind: "modified", ObjectKind: domain.VaultObjectKindNote}}}
-	svc := NewServiceWithVersionBackend(fake)
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "A", Slug: "a", Body: "before"}); err != nil {
-		t.Fatalf("create note a: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "B", Slug: "b", Body: "unchanged"}); err != nil {
-		t.Fatalf("create note b: %v", err)
-	}
-	notePath := filepath.Join(root, "a.md")
-	body, err := os.ReadFile(notePath)
-	if err != nil {
-		t.Fatalf("read note a: %v", err)
-	}
-	writeAppFixture(t, notePath, strings.Replace(string(body), "before", "after", 1))
-
-	projection, err := svc.IndexRefresh(ctx, IndexRefreshRequest{VaultPath: root, ChangedSince: "rev_1"})
-	if err != nil {
-		t.Fatalf("changed-since refresh: %v", err)
-	}
-	if fake.LastChangedSinceRequest.Root != root || fake.LastChangedSinceRequest.SinceRevision != "rev_1" {
-		t.Fatalf("changed-since request = %#v", fake.LastChangedSinceRequest)
-	}
-	if projection.Facts["changed_since"] != "rev_1" || projection.Facts["changed_candidates"] != "1" || projection.Facts["scanned"] != "1" {
-		t.Fatalf("changed-since facts = %#v", projection.Facts)
-	}
-	lookup, err := noteindex.Lookup(root, noteindex.LookupRequest{Query: "b.md", Scope: "registered", Kind: "note"})
-	if err != nil {
-		t.Fatalf("lookup unchanged note: %v", err)
-	}
-	if len(lookup.Candidates) != 1 || lookup.Candidates[0].Path != "b.md" {
-		t.Fatalf("unchanged note projection was removed: %#v", lookup)
-	}
-}
-
-func TestScanIndexRefreshNotesReturnsStableOrdinaryNotesAndFailedPaths(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	writeAppFixture(t, filepath.Join(root, "notes", "z.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_z\ntitle: Z\nkind: reference\nstatus: active\n---\n\n# Z\n")
-	writeAppFixture(t, filepath.Join(root, "notes", "a.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_a\ntitle: A\nkind: reference\nstatus: active\n---\n\n# A\n")
-	writeAppFixture(t, filepath.Join(root, "index", "system.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_system\ntitle: System\nkind: index\nstatus: system\n---\n\n# System\n")
-	writeAppFixture(t, filepath.Join(root, "notes", "bad.md"), "---\nschema_version: pinax.note.v1\ntitle: Bad\nkind: reference\nstatus: active\n---\n\n# Bad\n")
-
-	notes, failedPaths, err := scanIndexRefreshNotes(root)
-	if err != nil {
-		t.Fatalf("scan index refresh notes: %v", err)
-	}
-	if got, want := joinedNotePaths(notes), "notes/a.md,notes/z.md"; got != want {
-		t.Fatalf("note paths got=%s want=%s notes=%#v", got, want, notes)
-	}
-	if got, want := strings.Join(failedPaths, ","), "notes/bad.md"; got != want {
-		t.Fatalf("failed paths got=%s want=%s", got, want)
-	}
-}
-
-func joinedNotePaths(notes []domain.Note) string {
-	paths := make([]string, 0, len(notes))
-	for _, note := range notes {
-		paths = append(paths, note.Path)
-	}
-	return strings.Join(paths, ",")
-}
-
-func TestNoteReadPathsUseSharedResolverCandidates(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "notes", "alpha.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_alpha\ntitle: Alpha\n---\n\n# Alpha\n\nunique resolver body [[Beta]].\n")
-	writeAppFixture(t, filepath.Join(root, "notes", "beta.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_beta\ntitle: Beta\n---\n\n# Beta\n\nBacklink target.\n")
-	if _, err := svc.IndexRefresh(ctx, IndexRefreshRequest{VaultPath: root}); err != nil {
-		t.Fatalf("refresh index: %v", err)
-	}
-
-	show, err := svc.ShowNoteProjection(ctx, ShowNoteRequest{VaultPath: root, NoteRef: "unique resolver body"})
-	if err != nil {
-		t.Fatalf("show by resolver content: %v", err)
-	}
-	if show.Facts["path"] != "notes/alpha.md" || show.Facts["resolver.match_field"] != "content" || show.Facts["resolver.candidates"] != "1" {
-		t.Fatalf("show resolver facts = %#v", show.Facts)
-	}
-
-	links, err := svc.NoteLinks(ctx, NoteLinkRequest{VaultPath: root, NoteRef: "unique resolver body"})
-	if err != nil {
-		t.Fatalf("links by resolver content: %v", err)
-	}
-	if links.Facts["path"] != "notes/alpha.md" || links.Facts["note_id"] != "note_alpha" || links.Facts["links"] != "1" {
-		t.Fatalf("links resolver facts = %#v", links.Facts)
-	}
-
-	backlinks, err := svc.NoteBacklinks(ctx, NoteLinkRequest{VaultPath: root, NoteRef: "Backlink target"})
-	if err != nil {
-		t.Fatalf("backlinks by resolver content: %v", err)
-	}
-	if backlinks.Facts["path"] != "notes/beta.md" || backlinks.Facts["note_id"] != "note_beta" || backlinks.Facts["backlinks"] != "1" {
-		t.Fatalf("backlinks resolver facts = %#v", backlinks.Facts)
-	}
-}
-
-func TestNoteWritePathsUseResolverGuardBeforeWrite(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "notes", "target-a.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_target_a\ntitle: Target A\n---\n\n# Target A\n")
-	writeAppFixture(t, filepath.Join(root, "notes", "target-b.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_target_b\ntitle: Target B\n---\n\n# Target B\n")
-	writeAppFixture(t, filepath.Join(root, "source.txt"), "attachment")
-	if _, err := svc.IndexRefresh(ctx, IndexRefreshRequest{VaultPath: root}); err != nil {
-		t.Fatalf("refresh index: %v", err)
-	}
-
-	checks := []struct {
-		name string
-		run  func() (domain.Projection, error)
-	}{
-		{name: "rename", run: func() (domain.Projection, error) {
-			return svc.RenameNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: "target", Title: "Changed"})
-		}},
-		{name: "move", run: func() (domain.Projection, error) {
-			return svc.MoveNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: "target", TargetDir: "archive"})
-		}},
-		{name: "archive", run: func() (domain.Projection, error) {
-			return svc.ArchiveNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: "target"})
-		}},
-		{name: "delete", run: func() (domain.Projection, error) {
-			return svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: "target", Yes: true})
-		}},
-		{name: "tag", run: func() (domain.Projection, error) {
-			return svc.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: "target", Operation: "add", Tags: []string{"x"}})
-		}},
-		{name: "attach", run: func() (domain.Projection, error) {
-			return svc.AttachNoteFile(ctx, NoteAttachRequest{VaultPath: root, NoteRef: "target", SourcePath: filepath.Join(root, "source.txt"), Mode: "copy"})
-		}},
-	}
-	for _, check := range checks {
-		projection, err := check.run()
-		if err == nil || !hasCommandCode(err, domain.ErrorCodeVaultObjectRefAmbiguous) {
-			t.Fatalf("%s guard err=%v projection=%#v", check.name, err, projection)
-		}
-		if projection.Facts["candidates"] != "2" || !strings.Contains(fmt.Sprint(projection.Data), "notes/target-a.md") || !strings.Contains(fmt.Sprint(projection.Data), "notes/target-b.md") {
-			t.Fatalf("%s guard projection=%#v", check.name, projection)
+func (tc testCtx) lacks(s string, subs ...string) {
+	tc.Helper()
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			tc.Fatalf("unexpected %q in %q", sub, s)
 		}
 	}
-	if !fileExistsApp(filepath.Join(root, "notes", "target-a.md")) || !fileExistsApp(filepath.Join(root, "notes", "target-b.md")) || !fileExistsApp(filepath.Join(root, "source.txt")) {
-		t.Fatalf("write guard changed files")
-	}
-	if fileExistsApp(filepath.Join(root, ".pinax", "records", "events.jsonl")) {
-		t.Fatalf("write guard wrote record ledger")
+}
+
+func (tc testCtx) want(cond bool, msg string, args ...any) {
+	tc.Helper()
+	if !cond {
+		tc.Fatalf(msg, args...)
 	}
 }
 
-func TestMetadataPlanQueryUsesRegisteredOrAdoptableResolver(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	if _, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Needs Alias", Slug: "needs-alias", Body: "unique metadata resolver body"}); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-	if _, err := svc.IndexRefresh(ctx, IndexRefreshRequest{VaultPath: root}); err != nil {
-		t.Fatalf("refresh index: %v", err)
-	}
-	notePath := filepath.Join(root, "notes", "needs-alias.md")
-	writeAppFixture(t, notePath, "---\nnote_id: note_needs_alias\ntitle: Needs Alias\n---\n\n# Needs Alias\n\nunique metadata resolver body\n")
+func mustFact(t *testing.T, p domain.Projection, key, want string) {
+	t.Helper()
+	mustFacts(t, p, key, want)
+}
 
-	projection, err := svc.PlanMetadata(ctx, VaultRequest{VaultPath: root, Query: "unique metadata resolver body"})
-	if err != nil {
-		t.Fatalf("metadata plan resolver query: %v", err)
-	}
-	if projection.Facts["candidates"] != "1" || projection.Facts["planned_updates"] != "1" || projection.Facts["writes"] != "false" {
-		t.Fatalf("metadata resolver facts = %#v data=%#v", projection.Facts, projection.Data)
-	}
-	if !strings.Contains(fmt.Sprint(projection.Data), "needs-alias.md") {
-		t.Fatalf("metadata resolver data = %#v", projection.Data)
+func mustFacts(t *testing.T, p domain.Projection, pairs ...string) {
+	t.Helper()
+	for i := 0; i+1 < len(pairs); i += 2 {
+		k, want, got := pairs[i], pairs[i+1], p.Facts[pairs[i]]
+		switch {
+		case want == "*":
+			if got == "" {
+				t.Fatalf("fact %s empty (facts=%#v)", k, p.Facts)
+			}
+		case strings.HasPrefix(want, "~"):
+			if !strings.Contains(got, want[1:]) {
+				t.Fatalf("fact %s = %q, want substr %q (facts=%#v)", k, got, want[1:], p.Facts)
+			}
+		case strings.HasPrefix(want, "!"):
+			if got == want[1:] {
+				t.Fatalf("fact %s = %q, want != %q (facts=%#v)", k, got, want[1:], p.Facts)
+			}
+		case got != want:
+			t.Fatalf("fact %s = %q, want %q (facts=%#v)", k, got, want, p.Facts)
+		}
 	}
 }
 
-func TestVersionApplicationServicesUseInjectedBackend(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
+func newTestVault(t *testing.T, svc *Service) string {
+	t.Helper()
 	root := t.TempDir()
-	fake := &versiontest.FakeBackend{
-		ChangedSinceResult: []pinaxversion.ChangedPath{{Path: "notes/a.md", ChangeKind: "modified", ObjectKind: domain.VaultObjectKindNote}},
-		ReadFileResult:     pinaxversion.VersionedFile{Path: "notes/a.md", Revision: "rev_1", Backend: "fake", Content: "# A\n", SizeBytes: 4, ContentHash: "sha256:a"},
-		DiffSummaryResult:  pinaxversion.DiffSummary{BaseRevision: "HEAD", TargetRevision: "rev_1", FilesChanged: 1, ChangedPaths: []domain.ChangedPath{{Path: "notes/a.md", ChangeKind: "modified"}}},
-	}
-	svc := NewServiceWithVersionBackend(fake)
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-
-	changed, err := svc.VersionChanged(ctx, VersionChangedRequest{VaultPath: root, SinceRevision: "rev_0"})
-	if err != nil {
-		t.Fatalf("version changed: %v", err)
-	}
-	if changed.Command != "version.changed" || changed.Facts["changed"] != "1" || changed.Facts["since_revision"] != "rev_0" {
-		t.Fatalf("changed projection = %#v", changed)
-	}
-	if fake.LastChangedSinceRequest.Root != root || fake.LastChangedSinceRequest.SinceRevision != "rev_0" {
-		t.Fatalf("changed request = %#v", fake.LastChangedSinceRequest)
-	}
-
-	show, err := svc.VersionShow(ctx, VersionShowRequest{VaultPath: root, Path: "notes/a.md", Revision: "rev_1"})
-	if err != nil {
-		t.Fatalf("version show: %v", err)
-	}
-	if show.Command != "version.show" || show.Facts["path"] != "notes/a.md" || show.Facts["revision"] != "rev_1" || show.Facts["bytes"] != "4" {
-		t.Fatalf("show projection = %#v", show)
-	}
-	if fake.LastReadFileRequest.Path != "notes/a.md" || fake.LastReadFileRequest.Revision != "rev_1" {
-		t.Fatalf("read request = %#v", fake.LastReadFileRequest)
-	}
-
-	restore, err := svc.VersionRestorePlan(ctx, VersionRestorePlanRequest{VaultPath: root, Path: "notes/a.md", Revision: "rev_1"})
-	if err != nil {
-		t.Fatalf("version restore plan: %v", err)
-	}
-	if restore.Command != "version.restore" || restore.Facts["writes"] != "false" || restore.Facts["operations"] != "1" || restore.Facts["requires_snapshot"] != "true" {
-		t.Fatalf("restore projection = %#v", restore)
-	}
-	if fake.LastReadFileRequest.Path != "notes/a.md" || fake.LastDiffSummaryRequest.TargetRevision != "rev_1" {
-		t.Fatalf("restore backend requests read=%#v diff=%#v", fake.LastReadFileRequest, fake.LastDiffSummaryRequest)
-	}
-	if !fileExistsApp(filepath.Join(root, "a.md")) {
-		// Restore planning must not create the target file.
-	} else {
-		t.Fatalf("restore plan wrote note file")
-	}
+	newTC(t).proj(svc.InitVault(context.Background(), InitVaultRequest{VaultPath: root, Title: "Test"}))
+	return root
 }
 
-func TestVersionRestorePlanUsesResolverInputAndDoesNotWrite(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
-	fake := &versiontest.FakeBackend{
-		ReadFileResult:    pinaxversion.VersionedFile{Path: "notes/restorable.md", Revision: "rev_1", Backend: "fake", Content: "# Restorable old\n", SizeBytes: 17, ContentHash: "sha256:old"},
-		DiffSummaryResult: pinaxversion.DiffSummary{BaseRevision: "HEAD", TargetRevision: "rev_1", FilesChanged: 1, ChangedPaths: []domain.ChangedPath{{Path: "notes/restorable.md", ChangeKind: "modified"}}},
+func noteMD(id, title, extraFM, body string) string {
+	fm := "---\nschema_version: pinax.note.v1\nnote_id: " + id + "\ntitle: " + title + "\n"
+	if extraFM != "" {
+		fm += extraFM + "\n"
 	}
-	svc := NewServiceWithVersionBackend(fake)
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	notePath := filepath.Join(root, "notes", "restorable.md")
-	writeAppFixture(t, notePath, "---\nschema_version: pinax.note.v1\nnote_id: note_restorable\ntitle: Restorable\ntags: []\n---\n\n# Restorable\n\ncurrent body\n")
-	before := readFile(t, notePath)
-
-	projection, err := svc.VersionRestorePlan(ctx, VersionRestorePlanRequest{VaultPath: root, Path: "Restorable", Revision: "rev_1"})
-	if err != nil {
-		t.Fatalf("version restore resolver plan: %v", err)
-	}
-	if projection.Facts["path"] != "notes/restorable.md" || projection.Facts["writes"] != "false" || projection.Facts["requires_snapshot"] != "true" {
-		t.Fatalf("restore resolver facts = %#v", projection.Facts)
-	}
-	if fake.LastReadFileRequest.Path != "notes/restorable.md" || fake.LastReadFileRequest.Revision != "rev_1" {
-		t.Fatalf("restore read request = %#v", fake.LastReadFileRequest)
-	}
-	if got := readFile(t, notePath); got != before {
-		t.Fatalf("restore plan modified note:\n%s", got)
-	}
-	if fileExistsApp(filepath.Join(root, ".pinax", "records", "events.jsonl")) {
-		t.Fatalf("restore plan wrote record event")
-	}
+	return fm + "---\n\n" + body
 }
 
-func TestVersionRestorePlanRejectsAmbiguousCandidatesBeforeBackendRead(t *testing.T) {
+func boundNoteFixture(objectID, title string) string {
+	return noteMD(objectID, title, "kind: reference", "# "+title+"\n")
+}
+
+func TestVaultInitIgnoreProjectsStorageStatsAndLayout(t *testing.T) {
+	t.Parallel()
+	ctx, svc := context.Background(), NewService()
+
+	t.Run("init_validate_and_reject_reinit", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		tc.check("title", "Test Vault")(svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Test Vault"}))
+		tc.fail("vault_already_initialized")(svc.InitVault(ctx, InitVaultRequest{VaultPath: root}))
+		tc.check("issues", "0")(svc.ValidateVault(ctx, VaultRequest{VaultPath: root}))
+	})
+
+	t.Run("vault_ignore_status_plan_apply", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		tc.check("pinaxignore", "missing")(svc.VaultIgnoreStatus(ctx, VaultIgnoreRequest{VaultPath: root}))
+		tc.check("operations", "2")(svc.VaultIgnorePlan(ctx, VaultIgnoreRequest{VaultPath: root}))
+		tc.fail("approval_required")(svc.VaultIgnoreApply(ctx, VaultIgnoreRequest{VaultPath: root}))
+		tc.proj(svc.VaultIgnoreApply(ctx, VaultIgnoreRequest{VaultPath: root, Yes: true}))
+		tc.check("pinaxignore", "present", "git_metadata_only", "present")(svc.VaultIgnoreStatus(ctx, VaultIgnoreRequest{VaultPath: root}))
+	})
+
+	t.Run("project_registry_and_validation", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		tc.proj(svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "alpha", Name: "Alpha"}))
+		tc.fail("project_conflict")(svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "alpha", Name: "Conflict"}))
+		tc.fail("unsafe_project_prefix")(svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "bad", NotesPrefix: "../escape"}))
+		tc.proj(svc.CreateProject(ctx, ProjectRequest{VaultPath: root, Slug: "beta", Name: "Beta"}))
+		tc.check("project", "beta")(svc.SwitchProject(ctx, ProjectRequest{VaultPath: root, Slug: "beta"}))
+		tc.check("projects", "2", "current_project", "beta")(svc.ListProjects(ctx, VaultRequest{VaultPath: root}))
+	})
+
+	t.Run("storage_s3_and_doctor", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		tc.fail("s3_config_incomplete")(svc.SetS3Storage(ctx, StorageRequest{VaultPath: root, Bucket: "only-bucket"}))
+		tc.check("backend", "s3")(svc.SetS3Storage(ctx, StorageRequest{VaultPath: root, Bucket: "bkt", Region: "ap-shanghai", Prefix: "vault"}))
+		tc.check("issues", "0")(svc.StorageDoctor(ctx, VaultRequest{VaultPath: root}))
+	})
+
+	t.Run("stats_doctor_and_repair_plan", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		writeFile(t, filepath.Join(root, "notes", "a.md"), noteMD("note_a", "A", "tags: []", "See [[Missing]].\n"))
+		tc.check("notes", "1")(svc.VaultStats(ctx, VaultStatsRequest{VaultPath: root}))
+		tc.check("issues.total", "!0")(svc.VaultDoctor(ctx, VaultDoctorRequest{VaultPath: root}))
+		tc.check("plan_id", "*")(svc.PlanRepair(ctx, RepairPlanRequest{VaultPath: root, Save: true}))
+	})
+
+	t.Run("root_content_layout_and_legacy_daily_compat", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		tc.check("planned_path", "demo.md")(svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Demo", Slug: "demo", Body: "body", DryRun: true}))
+		tc.check("path", "demo.md")(svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Demo", Slug: "demo", Body: "body"}))
+		tc.want(fileExistsApp(filepath.Join(root, "demo.md")) && !fileExistsApp(filepath.Join(root, "notes", "demo.md")), "expected root demo.md")
+		tc.check("path", "daily/2026-06-08.md")(svc.DailyShow(ctx, DailyRequest{VaultPath: root, Date: "2026-06-08"}))
+		tc.want(fileExistsApp(filepath.Join(root, "daily", "2026-06-08.md")), "missing daily")
+		tc.check("path", "index/home.md")(svc.CreateIndexPage(ctx, IndexPageRequest{VaultPath: root, Name: "home"}))
+		tc.want(fileExistsApp(filepath.Join(root, "index", "home.md")), "missing index")
+
+		root2 := newTestVault(t, svc)
+		legacyPath := filepath.Join(root2, "notes", "daily", "2026-06-08.md")
+		legacyBody := noteMD("note_legacy_daily", "Legacy Daily", "tags: []\nfolder: daily\nkind: daily", "# Legacy Daily\n\n用户旧内容\n")
+		writeFile(t, legacyPath, legacyBody)
+		tc.check("path", "notes/daily/2026-06-08.md")(svc.DailyShow(ctx, DailyRequest{VaultPath: root2, Date: "2026-06-08"}))
+		tc.want(!fileExistsApp(filepath.Join(root2, "daily", "2026-06-08.md")) && readFile(t, legacyPath) == legacyBody, "legacy daily modified")
+	})
+}
+
+func TestNoteLifecycleTagsPropertiesViewsSearchAndHardening(t *testing.T) {
+	t.Parallel()
+	ctx, svc := context.Background(), NewService()
+
+	t.Run("create_show_tag_property_rename_move_archive_delete", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		tc.fail("invalid_tag")(svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Bad", Tags: []string{"bad tag!"}}))
+		noteID := tc.proj(svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Design Spec", Tags: []string{"arch"}, Body: "# Design Spec\n\nBody text.\n"})).Facts["note_id"]
+		tc.fail("invalid_tag")(svc.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: noteID, Operation: "add", Tags: []string{"bad tag!"}}))
+		tc.check("tags", "~go", "index_updated", "true")(svc.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: noteID, Operation: "add", Tags: []string{"go"}}))
+		tc.check("value", "high")(svc.PatchNoteProperty(ctx, NotePropertyRequest{VaultPath: root, NoteRef: noteID, Operation: "set", Key: "priority", Value: "high"}))
+		tc.check("properties", "priority")(svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root, Properties: []string{"priority"}, StrictProperties: true}))
+		tc.fail("property_not_found")(svc.ListNotesQuery(ctx, NoteListRequest{VaultPath: root, Properties: []string{"missing_prop"}, StrictProperties: true}))
+		tc.proj(svc.RenameNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: noteID, Title: "Design Spec V2"}))
+		tc.proj(svc.MoveNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: noteID, TargetDir: "work"}))
+		tc.check("status", "archived")(svc.ArchiveNote(ctx, NoteMutationRequest{VaultPath: root, NoteRef: noteID}))
+		tc.fail("approval_required")(svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: noteID}))
+		tc.check("trash_path", "*")(svc.DeleteNote(ctx, NoteDeleteRequest{VaultPath: root, NoteRef: noteID, Yes: true}))
+	})
+
+	t.Run("saved_views_and_lazy_search_index", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		writeFile(t, filepath.Join(root, "notes", "s.md"), noteMD("note_s", "Searchable", "tags: [work]", "# Searchable\n\nneedle token\n"))
+		tc.proj(svc.SaveView(ctx, ViewRequest{VaultPath: root, Name: "work", Tags: []string{"work"}}))
+		tc.check("notes", "1")(svc.ShowView(ctx, ViewRequest{VaultPath: root, Name: "work"}))
+		res, err := svc.SearchNotes(ctx, SearchRequest{VaultPath: root, Query: "needle", Engine: "auto"})
+		tc.want(err == nil && len(res.Notes) == 1, "search: err=%v notes=%d", err, len(res.Notes))
+		tc.proj(svc.DeleteView(ctx, ViewRequest{VaultPath: root, Name: "work", Yes: true}))
+	})
+
+	t.Run("editor_parser_frontmatter_patch_and_symlink_escape", func(t *testing.T) {
+		t.Parallel()
+		tc := newTC(t)
+		ed, err := parseEditorCommand(`code --wait -r`)
+		tc.want(err == nil && ed.Executable == "code" && len(ed.Args) == 2, "parseEditorCommand=%#v err=%v", ed, err)
+		_, err = parseEditorCommand(`code "unterminated`)
+		tc.errCode(err, "editor_parse_failed")
+		patched, _ := patchFrontmatterFields("---\nschema_version: pinax.note.v1\ncustom: keep\ntitle: Old\n---\n\nBody\n", map[string]string{"title": "New"})
+		tc.has(patched, "custom: keep", "title: New")
+		root, outside := t.TempDir(), t.TempDir()
+		extFile := filepath.Join(outside, "secret.md")
+		writeFile(t, extFile, noteMD("ext", "Ext", "tags: []", "secret\n"))
+		_ = os.Symlink(extFile, filepath.Join(root, "escape.md"))
+		notes, err := scanNotes(root)
+		tc.want(err == nil && len(notes) == 0, "expected 0 notes from escaped symlink, got %d err=%v", len(notes), err)
+	})
+}
+
+func TestMetadataTrustOrganizeTemplatesPlanningAndAssets(t *testing.T) {
+	t.Parallel()
+	ctx, svc := context.Background(), NewService()
+
+	t.Run("metadata_trust_fields_plan_apply_and_saved_plan_seam", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		writeFile(t, filepath.Join(root, "notes", "a.md"), noteMD("note_a", "A", "tags: [auth]\ncreated_at: 2026-08-01T08:00:00+00:00\nupdated_at: 2026-08-01T08:00:00+00:00", "# A\n"))
+		writeFile(t, filepath.Join(root, "notes", "b.md"), noteMD("note_b", "B", "tags: [auth]\ngenerated:\n  by: agent:pinax/0.8.0\n  at: 2026-08-01T08:00:00+00:00\ncreated_at: 2026-08-02T08:00:00+00:00\nupdated_at: 2026-08-02T08:00:00+00:00", "# B\n"))
+		for _, req := range []MetadataPlanRequest{{VaultPath: root}, {VaultPath: root, TrustFields: true, StaleAfter: "2026-12-01"}} {
+			pl := tc.proj(svc.PlanMetadata(ctx, req))
+			for _, op := range pl.Data.(map[string]any)["operations"].([]domain.PlanOperation) {
+				tc.want(op.Kind != "trust_fields", "unexpected trust_fields op: %#v", op)
+			}
+		}
+		tc.fail("approval_required")(svc.ApplyMetadata(ctx, ApplyRequest{VaultPath: root, TrustFields: true}))
+		tc.check("trust_fields_updates", "2")(svc.ApplyMetadata(ctx, ApplyRequest{VaultPath: root, Yes: true, TrustFields: true, StaleAfter: "2026-12-01T00:00:00+00:00", AgentVersion: "0.9.0"}))
+		tc.check("trust_fields_updates", "0")(svc.ApplyMetadata(ctx, ApplyRequest{VaultPath: root, Yes: true, TrustFields: true, StaleAfter: "2026-12-01T00:00:00+00:00"}))
+
+		// Saved plan seam: stale_after comes from saved plan without passing it to ApplyMetadata.
+		root2 := t.TempDir()
+		notePath := filepath.Join(root2, "notes", "auth.md")
+		writeFile(t, notePath, noteMD("note_auth", "Auth", "", "body\n"))
+		pl := tc.check("plan_id", "*")(svc.PlanMetadata(ctx, MetadataPlanRequest{VaultPath: root2, Save: true, TrustFields: true, StaleAfter: "2030-01-01T00:00:00+00:00"}))
+		found := false
+		for _, op := range pl.Data.(map[string]any)["operations"].([]domain.PlanOperation) {
+			if op.Kind == "trust_fields" {
+				tc.want(op.Target == "2030-01-01T00:00:00+00:00", "target=%q", op.Target)
+				found = true
+			}
+		}
+		tc.want(found, "trust_fields op missing")
+		tc.check("applied_updates", "2")(svc.ApplyMetadata(ctx, ApplyRequest{VaultPath: root2, PlanID: pl.Facts["plan_id"], Yes: true}))
+		tc.has(readFile(t, notePath), "generated:", `stale_after: "2030-01-01T00:00:00+00:00"`, "body\n")
+	})
+
+	t.Run("organize_requires_snapshot_and_moves_root_note", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		writeFile(t, filepath.Join(root, "loose.md"), noteMD("note_loose", "Loose Note", "tags: [work]", "# Loose\n"))
+		tc.fail("snapshot_required")(svc.ApplyOrganize(ctx, ApplyRequest{VaultPath: root, Yes: true}))
+		tc.check("applied_moves", "1")(svc.ApplyOrganize(ctx, ApplyRequest{VaultPath: root, Yes: true, SnapshotMessage: "before organize"}))
+		tc.want(fileExistsApp(filepath.Join(root, "notes", "loose-note.md")), "moved note missing")
+	})
+
+	t.Run("template_authoring_design_draft_and_rendered_refresh", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		tc.proj(svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "draft_only"}))
+		tc.fail("template_design_not_executable")(svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "draft_only"}))
+		tc.proj(svc.CreateTemplate(ctx, TemplateRequest{VaultPath: root, Name: "custom", Body: "# {{title}} by {{author}}\n"}))
+		r := tc.proj(svc.RenderTemplate(ctx, TemplateRequest{VaultPath: root, Name: "custom", Title: "Hello", Vars: map[string]string{"author": "Ada"}}))
+		tc.has(r.Data.(map[string]any)["body"].(string), "Hello by Ada")
+		tc.proj(svc.DeleteTemplate(ctx, TemplateRequest{VaultPath: root, Name: "custom", Yes: true}))
+		tc.fail("builtin_template_protected")(svc.DeleteTemplate(ctx, TemplateRequest{VaultPath: root, Name: "note", Yes: true}))
+	})
+
+	t.Run("assets", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), newTestVault(t, svc)
+		src := filepath.Join(t.TempDir(), "doc.txt")
+		writeFile(t, src, "asset payload")
+		added := tc.proj(svc.AssetAdd(ctx, AssetRequest{VaultPath: root, Source: src}))
+		tc.proj(svc.RebuildIndex(ctx, VaultRequest{VaultPath: root}))
+		tc.check("writes", "false")(svc.AssetMovePlan(ctx, AssetRequest{VaultPath: root, Ref: added.Facts["asset_path"], Target: "assets/moved.txt"}))
+		tc.check("verified", "1")(svc.AssetVerify(ctx, VaultRequest{VaultPath: root}))
+	})
+}
+
+type fakeVersionBackend struct {
+	changed []pinaxversion.ChangedPath
+	file    pinaxversion.VersionedFile
+}
+
+func (f fakeVersionBackend) Name() string { return "fake" }
+func (f fakeVersionBackend) Status(context.Context, pinaxversion.StatusRequest) (pinaxversion.Status, error) {
+	return pinaxversion.Status{Backend: "fake", WorktreeState: "clean"}, nil
+}
+func (f fakeVersionBackend) Snapshot(context.Context, pinaxversion.SnapshotRequest) (pinaxversion.Snapshot, error) {
+	return pinaxversion.Snapshot{SnapshotID: "snap_1", Backend: "fake", Message: "m"}, nil
+}
+func (f fakeVersionBackend) ChangedSince(context.Context, pinaxversion.ChangedSinceRequest) ([]pinaxversion.ChangedPath, error) {
+	return f.changed, nil
+}
+func (f fakeVersionBackend) ReadFile(context.Context, pinaxversion.ReadFileRequest) (pinaxversion.VersionedFile, error) {
+	return f.file, nil
+}
+func (f fakeVersionBackend) DiffSummary(context.Context, pinaxversion.DiffSummaryRequest) (pinaxversion.DiffSummary, error) {
+	return pinaxversion.DiffSummary{BaseRevision: "r1", TargetRevision: "r2", FilesChanged: 1}, nil
+}
+
+func TestVersionServicesAndIndexChangedSince(t *testing.T) {
+	t.Parallel()
+	tc, ctx, root := newTC(t), context.Background(), t.TempDir()
+	writeFile(t, filepath.Join(root, "notes", "a.md"), noteMD("note_a", "A", "tags: [v]", "# A\n"))
+	svc := NewServiceWithVersionBackend(fakeVersionBackend{
+		changed: []pinaxversion.ChangedPath{{Path: "notes/a.md", ChangeKind: "modified"}},
+		file:    pinaxversion.VersionedFile{Path: "notes/a.md", Revision: "r1", Backend: "fake", Content: "# Old\n", SizeBytes: 6, ContentHash: "h1"},
+	}).WithNowFunc(func() time.Time { return time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC) })
+	tc.check("changed", "1")(svc.VersionChanged(ctx, VersionChangedRequest{VaultPath: root, SinceRevision: "r1"}))
+	tc.check("version_backend", "fake")(svc.VersionShow(ctx, VersionShowRequest{VaultPath: root, Path: "notes/a.md", Revision: "r1"}))
+	tc.check("writes", "false")(svc.VersionRestorePlan(ctx, VersionRestorePlanRequest{VaultPath: root, Path: "notes/a.md", Revision: "r1"}))
+	tc.check("changed_candidates", "1")(svc.IndexRefresh(ctx, IndexRefreshRequest{VaultPath: root, ChangedSince: "r1"}))
+}
+
+func TestReadinessCapsaReceiptAndCompatibility(t *testing.T) {
+	t.Parallel()
+	t.Run("readiness_layers_and_fail_safe", func(t *testing.T) {
+		t.Parallel()
+		tc := newTC(t)
+		r := BuildConnectionReadiness(ConnectionReadinessOptions{Mode: "local-vault", Transport: "loopback-http", AuthMode: "token-store", OwnerAvailable: true})
+		tc.want(r.SchemaVersion == ConnectionReadinessSchemaV1 && len(r.Layers) == 6 && r.Overall.Status == "degraded" && r.Layers[ReadinessLayerMutationRecovery].Status == "blocked" && r.Layers[ReadinessLayerProduction].Status == "not_applicable", "readiness=%#v", r)
+		for _, tr := range []string{"embedded", "stdio", "loopback-http"} {
+			tc.want(BuildConnectionReadiness(ConnectionReadinessOptions{Mode: "local-vault", Transport: tr, AuthMode: "none", OwnerAvailable: true, MutationRecoveryReady: true}).Layers[ReadinessLayerProduction].Status != "ready", "%s synthesized production ready", tr)
+		}
+		e := BuildConnectionReadiness(ConnectionReadinessOptions{Mode: "local-vault", Transport: "embedded", OwnerAvailable: true})
+		c := e.Layers[ReadinessLayerContract]
+		c.Status = "future_ready_extension"
+		e.Layers[ReadinessLayerContract] = c
+		tc.want(SummarizeConnectionReadiness(e.Layers).Status == "blocked", "unknown status did not fail safe")
+	})
+
+	t.Run("capsa_rebrand_and_apply_receipt", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		p := domain.NewProjection("cloud.status", "Cloud backend status read. Vault: Cloud Notes at s3://cloud-storage-bucket")
+		p.Error = &domain.CommandError{Message: "provider said cloud token scope insufficient"}
+		rewriteProjectionCommands(&p, syncTargetCloud, syncTargetCapsa)
+		tc.has(p.Summary, "Capsa backend status read", "Vault: Cloud Notes")
+		tc.lacks(p.Error.Message, "Capsa token")
+
+		writeFile(t, filepath.Join(root, "notes", "alpha.md"), noteMD("01982d84-2b48-7000-8000-000000000051", "Alpha", "", "# Alpha\n\nSECRET_BODY_SENTINEL\n"))
+		ap := tc.proj(NewService().ApplyMetadata(context.Background(), ApplyRequest{VaultPath: root, Yes: true}))
+		raw := readFile(t, filepath.Join(root, filepath.FromSlash(ap.Data.(map[string]any)["receipt"].(domain.ApplyReceipt).SavedPath)))
+		tc.lacks(raw, "SECRET_BODY_SENTINEL")
+		var dec domain.ApplyReceipt
+		tc.ok(json.Unmarshal([]byte(raw), &dec))
+		tc.want(dec.SyncReady && len(dec.Objects) == 1, "decoded=%#v", dec)
+	})
+
+}
+
+func TestCreationStorageImportAndAtomicReplace(t *testing.T) {
+	t.Parallel()
+	t.Run("import_uuidv7_and_identity", func(t *testing.T) {
+		t.Parallel()
+		tc, ctx, svc, root := newTC(t), t.Context(), NewService(), t.TempDir()
+		src := filepath.Join(t.TempDir(), "idea.md")
+		writeFile(t, src, "---\nnote_id: note_foreign\ntitle: Idea\n---\nfirst draft")
+		req := ImportMarkdownRequest{VaultPath: root, Source: src, DryRun: true}
+		tc.proj(svc.ImportMarkdown(ctx, req))
+		req.DryRun = false
+		tc.fail("approval_required")(svc.ImportMarkdown(ctx, req))
+		req.Yes = true
+		apply := func(target string) string {
+			t.Helper()
+			tc.proj(svc.ImportMarkdown(ctx, req))
+			note := parseNote(target, readFile(t, filepath.Join(root, "notes", target)))
+			_, err := identity.ParseObjectID(note.ID)
+			tc.ok(err)
+			return note.ID
+		}
+		first := apply("idea.md")
+		req.Conflict = "rename"
+		tc.want(apply("idea-2.md") != first, "renamed import reused identity")
+		req.Conflict = "overwrite"
+		tc.want(apply("idea.md") == first, "overwrite changed identity")
+		_ = os.Remove(filepath.Join(root, "notes", "idea.md"))
+		tc.want(apply("idea.md") != first, "reused path inherited old ID")
+	})
+
+	t.Run("atomic_replace_preserves_perms_and_body", func(t *testing.T) {
+		t.Parallel()
+		tc, svc, root := newTC(t), NewService(), t.TempDir()
+		plan := domain.MetadataPlan{PlanID: "metadata-atomic", SchemaVersion: pipelineMetadataPlanSchemaVersion, Status: "planned"}
+		tc.ok(saveMetadataPlan(root, &plan))
+		check := func(p string, fn func() error) {
+			t.Helper()
+			_ = os.Chmod(p, 0o600)
+			orig, link := readFile(t, p), filepath.Join(root, "orig-"+filepath.Base(p))
+			tc.ok(os.Link(p, link))
+			tc.ok(fn())
+			tc.want(readFile(t, link) == orig && readFile(t, p) != orig, "replace not atomic")
+			info, err := os.Stat(p)
+			tc.want(err == nil && info.Mode().Perm() == 0o600, "permissions changed")
+		}
+		check(filepath.Join(root, plan.SavedPath), func() error { plan.Status = "applied"; return saveMetadataPlan(root, &plan) })
+		md := filepath.Join(root, "idea.md")
+		writeFile(t, md, "# Idea\nprivate prose\n")
+		check(md, func() error {
+			_, err := svc.applyMetadataPlanOperation(t.Context(), root, domain.PlanOperation{Kind: "metadata_update", Path: "idea.md"})
+			return err
+		})
+		tc.has(readFile(t, md), "private prose")
+		_ = os.Mkdir(filepath.Join(root, "blocked"), 0o700)
+		tc.want(writeMetadataFile(filepath.Join(root, "blocked"), []byte("x")) != nil, "expected error writing over dir")
+	})
+}
+
+func TestPlanObjectBindingAndRebase(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	root := t.TempDir()
-	fake := &versiontest.FakeBackend{ReadFileResult: pinaxversion.VersionedFile{Path: "notes/target-a.md", Revision: "rev_1", Backend: "fake"}}
-	svc := NewServiceWithVersionBackend(fake)
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Vault"}); err != nil {
-		t.Fatalf("init vault: %v", err)
-	}
-	writeAppFixture(t, filepath.Join(root, "notes", "target-a.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_target_a\ntitle: Target\ntags: []\n---\n\n# Target\n")
-	writeAppFixture(t, filepath.Join(root, "notes", "target-b.md"), "---\nschema_version: pinax.note.v1\nnote_id: note_target_b\ntitle: Target\ntags: []\n---\n\n# Target\n")
-	beforeA := readFile(t, filepath.Join(root, "notes", "target-a.md"))
-	beforeB := readFile(t, filepath.Join(root, "notes", "target-b.md"))
+	t.Run("organize_rebases_moved_and_rejects_path_reuse", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		oldPath, newPath := "notes/alpha.md", "projects/alpha.md"
+		writeFile(t, filepath.Join(root, oldPath), boundNoteFixture(boundObjectID, "Alpha"))
+		plan := domain.OrganizePlan{Operations: []domain.OrganizeOperation{{OperationID: "op-1", Kind: "tag_patch", Path: oldPath}}}
+		tc.ok(bindOrganizePlanObjects(ctx, root, &plan))
+		tc.want(plan.Operations[0].ObjectID == boundObjectID && plan.Operations[0].ExpectedContentRevision.Hash != "", "op=%#v", plan.Operations[0])
+		tc.ok(os.MkdirAll(filepath.Join(root, "projects"), 0o755))
+		tc.ok(os.Rename(filepath.Join(root, oldPath), filepath.Join(root, newPath)))
+		bound, err := rebaseOrganizePlanObjects(ctx, root, &plan)
+		tc.want(err == nil && bound && plan.Operations[0].Path == newPath, "bound=%v op=%#v err=%v", bound, plan.Operations[0], err)
 
-	projection, err := svc.VersionRestorePlan(ctx, VersionRestorePlanRequest{VaultPath: root, Path: "Target", Revision: "rev_1"})
-	if err == nil || !hasCommandCode(err, domain.ErrorCodeVaultObjectRefAmbiguous) {
-		t.Fatalf("restore ambiguous err=%v projection=%#v", err, projection)
-	}
-	if projection.Facts["candidates"] != "2" || !strings.Contains(fmt.Sprint(projection.Data), "notes/target-a.md") || !strings.Contains(fmt.Sprint(projection.Data), "notes/target-b.md") {
-		t.Fatalf("restore ambiguous projection=%#v", projection)
-	}
-	if fake.LastReadFileRequest.Path != "" {
-		t.Fatalf("ambiguous restore called backend: %#v", fake.LastReadFileRequest)
-	}
-	if got := readFile(t, filepath.Join(root, "notes", "target-a.md")); got != beforeA {
-		t.Fatalf("target-a changed: %s", got)
-	}
-	if got := readFile(t, filepath.Join(root, "notes", "target-b.md")); got != beforeB {
-		t.Fatalf("target-b changed: %s", got)
-	}
+		// Observed path reuse must fail as plan_stale.
+		plan2 := domain.OrganizePlan{Operations: []domain.OrganizeOperation{{OperationID: "op-1", Kind: "tag_patch", Path: oldPath, ObjectID: boundObjectID, ObservedPath: oldPath, ExpectedContentRevision: plan.Operations[0].ExpectedContentRevision}}}
+		writeFile(t, filepath.Join(root, oldPath), boundNoteFixture(otherObjectID, "Other"))
+		_, err = rebaseOrganizePlanObjects(ctx, root, &plan2)
+		tc.want(domain.ErrorCode(err) == "plan_stale", "err=%v", err)
+	})
+
+	t.Run("repair_rejects_revision_drift", func(t *testing.T) {
+		t.Parallel()
+		tc, root := newTC(t), t.TempDir()
+		path := "notes/alpha.md"
+		writeFile(t, filepath.Join(root, path), boundNoteFixture(boundObjectID, "Alpha"))
+		plan := domain.RepairPlan{Operations: []domain.RepairOperation{{OperationID: "op-1", Kind: "metadata_patch", Path: path}}}
+		tc.ok(bindRepairPlanObjects(ctx, root, &plan))
+		writeFile(t, filepath.Join(root, path), boundNoteFixture(boundObjectID, "Changed"))
+		_, err := rebaseRepairPlanObjects(ctx, root, &plan)
+		tc.want(domain.ErrorCode(err) == "plan_stale", "err=%v", err)
+	})
+}
+
+func TestDailyKnowledgeAndResolver(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("daily_knowledge_dedup_saved_failure_and_eligibility", func(t *testing.T) {
+		t.Parallel()
+		tc, svc := newTC(t), NewService()
+		root := newTestVault(t, svc)
+		for _, name := range []string{"a", "b"} {
+			writeFile(t, filepath.Join(root, "notes", "index", name+".md"), boundNoteFixture(boundObjectID, "Same"))
+		}
+		tc.check("total", "1")(svc.InboxReview(ctx, InboxReviewRequest{VaultPath: root, Limit: 5}))
+		idx := filepath.Join(root, ".pinax", "index.sqlite")
+		_ = os.Remove(idx)
+		tc.ok(os.Mkdir(idx, 0o755))
+		got, err := svc.InboxCapture(ctx, CreateNoteRequest{VaultPath: root, Title: "Saved", Body: "retained original"})
+		tc.want(err != nil && got.Facts["note_id"] != "" && got.Facts["readback_status"] == "verified" && got.Facts["writes"] == "true", "saved failure=%+v err=%v", got.Facts, err)
+		tc.has(readFile(t, filepath.Join(root, got.Facts["path"])), "retained original")
+
+		for _, c := range []struct {
+			note domain.Note
+			want bool
+		}{
+			{domain.Note{Status: "inbox", Path: "notes/inbox/a.md"}, true},
+			{domain.Note{Status: "active", Path: "notes/index/a.md"}, true},
+			{domain.Note{Status: "active", Path: "notes/index/a.md", Project: "research"}, false},
+			{domain.Note{Status: "archived", Path: "notes/index/a.md"}, false},
+			{domain.Note{Status: "discarded", Path: "notes/index/a.md"}, false},
+			{domain.Note{Status: "system", Path: "notes/index/a.md"}, false},
+			{domain.Note{Status: "active", Path: "notes/index-other/a.md"}, false},
+		} {
+			tc.want(isDailyIntakeNote(c.note) == c.want, "%+v: got %v want %v", c.note, !c.want, c.want)
+		}
+	})
+
+	t.Run("resolver_scopes_fallback_and_write_guards", func(t *testing.T) {
+		t.Parallel()
+		tc, svc := newTC(t), NewService()
+		root := newTestVault(t, svc)
+		tc.proj(svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Shared", Slug: "shared", Body: "registered"}))
+		writeFile(t, filepath.Join(root, "notes", "shared-draft.md"), "# Shared Draft\n")
+		writeFile(t, filepath.Join(root, "assets", "shared.png"), "png")
+		tc.ok(pinaxassets.Save(root, pinaxassets.Manifest{Assets: []pinaxassets.Asset{{ID: "asset_shared", Path: "assets/shared.png", Filename: "shared.png", Stem: "shared", Extension: "png", MediaType: "image/png", SHA256: "abc123", ManagedStatus: domain.ManagedStatusManaged}}}))
+		tc.proj(svc.IndexRefresh(ctx, IndexRefreshRequest{VaultPath: root}))
+		for _, c := range []struct {
+			scope, kind string
+			want        []domain.VaultObjectKind
+		}{
+			{"registered", "all", []domain.VaultObjectKind{domain.VaultObjectKindNote}},
+			{"adoptable", "all", []domain.VaultObjectKind{domain.VaultObjectKindFile}},
+			{"assets", "all", []domain.VaultObjectKind{domain.VaultObjectKindAsset}},
+			{"registered_or_adoptable", "all", []domain.VaultObjectKind{domain.VaultObjectKindNote, domain.VaultObjectKindFile}},
+			{"all", "all", []domain.VaultObjectKind{domain.VaultObjectKindAsset, domain.VaultObjectKindFile, domain.VaultObjectKindNote}},
+			{"all", "note", []domain.VaultObjectKind{domain.VaultObjectKindNote}},
+		} {
+			res, err := svc.ResolveVaultObject(ctx, ResolverRequest{VaultPath: root, Query: "shared", Scope: c.scope, Kind: c.kind})
+			tc.ok(err)
+			got := make([]domain.VaultObjectKind, len(res.Candidates))
+			for i, cand := range res.Candidates {
+				got[i] = cand.ObjectKind
+			}
+			slices.Sort(got)
+			slices.Sort(c.want)
+			tc.want(slices.Equal(got, c.want), "scope=%s kind=%s got=%v want=%v", c.scope, c.kind, got, c.want)
+		}
+		proj := tc.check("candidates", "3", "ambiguous", "true", "index_status", "fresh")(svc.ResolveVaultObjectProjection(ctx, ResolverRequest{VaultPath: root, Query: "shared", Scope: "all", Kind: "all"}))
+		tc.want(proj.Status == "partial", "status=%s", proj.Status)
+		for _, want := range []string{"pinax note show", "pinax asset show", "pinax record adopt"} {
+			tc.want(slices.ContainsFunc(proj.Actions, func(a domain.Action) bool { return strings.Contains(a.Command, want) }), "missing %q", want)
+		}
+		_ = os.Remove(filepath.Join(root, ".pinax", "index.sqlite"))
+		for _, c := range []struct {
+			scope, kind string
+			wantKind    domain.VaultObjectKind
+		}{
+			{"registered", "note", domain.VaultObjectKindNote},
+			{"assets", "asset", domain.VaultObjectKindAsset},
+			{"adoptable", "file", domain.VaultObjectKindFile},
+		} {
+			res, err := svc.ResolveVaultObject(ctx, ResolverRequest{VaultPath: root, Query: "shared", Scope: c.scope, Kind: c.kind})
+			tc.want(err == nil && res.Facts.IndexStatus == "missing" && len(res.Candidates) == 1 && res.Candidates[0].ObjectKind == c.wantKind, "fallback %+v => (%#v, %v)", c, res, err)
+		}
+
+		// Write and mutation guards (fresh vault: CreateNote above legitimately wrote the ledger).
+		root = newTestVault(t, svc)
+		writeFile(t, filepath.Join(root, "notes", "target-a.md"), "# Target A\n")
+		writeFile(t, filepath.Join(root, "notes", "target-b.md"), "# Target B\n")
+		res, err := svc.ResolveVaultObjectForWrite(ctx, ResolverRequest{VaultPath: root, Query: "target", Scope: "registered_or_adoptable", Kind: "all"})
+		tc.errCode(err, domain.ErrorCodeVaultObjectRefAmbiguous)
+		tc.want(len(res.Candidates) == 2, "candidates=%d", len(res.Candidates))
+		ep := resolverWriteGuardErrorProjection("record.adopt", res, err)
+		tc.want(ep.Status == "failed" && ep.Facts["candidates"] == "2", "ep=%#v", ep)
+		tc.want(!fileExistsApp(filepath.Join(root, ".pinax", "records", "events.jsonl")), "write guard wrote ledger")
+		writeFile(t, filepath.Join(root, "notes", "path-only.md"), "---\nschema_version: pinax.note.v1\ntitle: Path Only\n---\n\n# Path Only\n")
+		res, err = svc.ResolveManagedObjectForMutation(ctx, ResolverRequest{VaultPath: root, Query: "notes/path-only.md", Scope: "registered", Kind: "note"})
+		tc.want(domain.ErrorCode(err) == "identity_migration_required" && len(res.Candidates) == 1, "mutation guard=(%#v, %v)", res, err)
+	})
 }

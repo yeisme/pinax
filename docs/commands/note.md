@@ -1,5 +1,7 @@
 # note Command
 
+For experimental renderer-independent trees and stable version references, see [rendered views](../guides/note-proposals-and-rendered-views.md). Use `pinax note preview <note> --view rendered --display card|context|body --format tree|json|html`; the default local preview shows a bounded excerpt. `pinax note ref <note> [--copy] [--floating] [--pick N]` emits references. `pinax note ref resolve <pinax-uri> [--resolved-revision <revision>]` resolves exact versions or caller-pinned drift without writing the vault.
+
 `pinax note` is the main entry point for individual notes and note relationships. It handles creating, reading, editing, moving, archiving, deleting, tags, links, attachments, and rendered view.
 
 ## Common Subcommands
@@ -19,6 +21,7 @@
 | `note delete <note> --yes` | Move to trash; `--hard --yes` truly deletes. | Writes vault. |
 | `note tag add|remove|set` | Update tags. | Writes Markdown frontmatter. |
 | `note tags|folders|kinds|groups` | View organization dimensions. | Does not write. |
+| `note verify <note>` | Append a human verification event to note trust frontmatter. | Writes Markdown frontmatter. |
 
 ## Creating and Reading
 
@@ -26,8 +29,8 @@
 pinax note add "Research Log" --body "Today's observations" --tags research --status active --vault ./my-notes
 pinax note add "Meeting Notes" --stdin --vault ./my-notes
 pinax note list --tag research --recent --limit 20 --vault ./my-notes
-pinax note show "Research Log" --view source --vault ./my-notes
-pinax note show "Research Log" --view rendered --vault ./my-notes
+pinax note describe "Research Log" --view source --vault ./my-notes
+pinax note describe "Research Log" --view rendered --vault ./my-notes
 pinax note read "Research Log" --display card --vault ./my-notes --json
 pinax note read "Research Log" --display body --vault ./my-notes --json
 pinax note preview "Research Log" --vault ./my-notes
@@ -35,7 +38,21 @@ pinax note preview "Research Log" --vault ./my-notes
 
 `note read|show --display card|detail|context` returns bounded note metadata, excerpts, and `agent_context` without exposing the full note body. `--display body` is the explicit body exposure mode for source editing and review. Agent output stays compact and should not include full body content unless the caller explicitly selected body mode through JSON/detail workflows.
 
-`note preview` is optimized for direct reading. In default human mode it renders the preview body only; it does not print a separate success table such as `Local note read.`. If the rendered body is empty, a successful preview is silent. Use `--json` or `--agent` when automation needs the success envelope, note path, resolver facts, or render metadata.
+`note preview` shows a bounded excerpt in human mode. Use `--display body` to read the full rendered document. A successful preview of empty content is silent. Use `--json` or `--agent` when automation needs the success envelope, note path, resolver facts, or render metadata.
+
+## Trust and Lifecycle Verification
+
+```bash
+pinax note verify "Auth Design" --actor human:ye --vault ./my-notes --json
+pinax note verify "Auth Design" --vault ./my-notes --json
+```
+
+`note verify` appends one entry to the optional `verified` frontmatter list following the OKF trust contract: `verified: [{by, at}]` with an ISO8601 UTC-offset timestamp, plus an optional one-line `note:` recorded through `--note`.
+
+- The actor defaults to the configured `identity` (`pinax config set identity <id>`, treated as `human:<id>`); without a configured identity the command fails closed with `actor_required` and requires an explicit `--actor`.
+- Verification is idempotent per actor per UTC day: a repeat call returns the existing event with `idempotent=true` and `writes=false` instead of appending a duplicate.
+- The write goes through the atomic YAML-node frontmatter patcher; body content and unrelated frontmatter keys (including comments) are preserved byte-for-byte.
+- Derived trust tiers (`unverified` / `machine` / `human`) and freshness (`stale_after`) are computed at consumption time and are never written back to frontmatter. `pinax metadata plan --trust-fields` backfills `generated`/`stale_after` through the normal plan/apply safety model.
 
 ## Individual Note Maintenance
 
@@ -85,7 +102,7 @@ User-visible note paths use vault-relative canonical paths: by default, regular 
 新 note 和 journal 使用 canonical UUIDv7 `object_id`；`note_id` 保持为兼容字段和 frontmatter 镜像。rename/move 只改变当前 path，不改变对象 ID。所有 managed-object mutation 先走统一 resolver；缺少对象身份时返回 `identity_migration_required`。
 
 ```bash
-pinax note show <object-id> --display card --vault ./my-notes --json
+pinax note describe <object-id> --display card --vault ./my-notes --json
 pinax note rename <object-id> "New title" --vault ./my-notes --json
 pinax note move <object-id> archive --vault ./my-notes --json
 pinax note delete <object-id> --vault ./my-notes --yes --json

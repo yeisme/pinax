@@ -1,5 +1,7 @@
 # Pinax
 
+Experimental owner-local note proposals and rendered trees are available through CLI/MCP. See [note proposals and rendered references](docs/guides/note-proposals-and-rendered-views.md). Default MCP hides proposal writes; note edits require local owner approval. These additions do not complete real-use or multi-device acceptance gates.
+
 [中文说明](./README.zh-CN.md)
 
 Pinax is a **personal local knowledge tool for Markdown**. It gives one person a short path to capture notes, clear an inbox, keep a journal, search a vault, manage projects, and create local version evidence. Your Markdown files stay the source of truth.
@@ -16,6 +18,8 @@ credentialctl set gemini/personal-default --preset local-ai --json
 The default CLI intentionally shows only the everyday local commands. Existing sync, Capsa, API, Agent, publish, and plugin surfaces remain available for compatibility through `pinax commands`.
 
 ## The everyday loop
+
+For Agent-assisted capture, read-only review batches and reading in your existing Markdown editor, see the [daily knowledge workflow](./docs/guides/daily-knowledge.md). Long inbox content supports `pinax inbox capture "Title" --stdin`; `pinax inbox review` previews five pending items without changing them.
 
 Start locally without configuring a daemon, cloud account, remote backend, or multi-device topology:
 
@@ -66,27 +70,35 @@ Agent plans bind the object ID plus the observed path and expected content/recor
 
 Prerequisites:
 
-- Go 1.26.1 or newer, or download a prebuilt archive/package below.
+- Go 1.26.9 or newer, or download a prebuilt archive/package below.
 - Optional: [Task](https://taskfile.dev/) for `task check` and local development shortcuts.
 
-Install from source:
+Anonymous install of the current stable release `v0.2.0` (no GitHub token; public mirror [`yeisme/yeisme-dist`](https://github.com/yeisme/yeisme-dist)):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yeisme/yeisme-dist/main/install.sh | bash -s -- pinax v0.2.0
+export PATH="$HOME/.yeisme/bin:$PATH"
+pinax version
+```
+
+Install from source (needs Go, and the module repo must be reachable):
 
 ```bash
 go install github.com/yeisme/pinax/cmd/pinax@latest
 ```
 
-Download a prebuilt archive from GitHub Releases (current stable tag: `v0.2.0`):
+Download a prebuilt archive from the public mirror (current stable tag: `v0.2.0`):
 
 ```bash
 # linux x86_64 (adjust os/arch for your platform: darwin, windows; x86_64, aarch64)
-curl -L -o pinax.tar.gz https://github.com/yeisme/pinax/releases/download/v0.2.0/pinax_0.2.0_linux_x86_64.tar.gz
-curl -L -o checksums.txt https://github.com/yeisme/pinax/releases/download/v0.2.0/checksums.txt
+curl -fsSL -o pinax.tar.gz https://github.com/yeisme/yeisme-dist/releases/download/pinax/v0.2.0/pinax_0.2.0_linux_x86_64.tar.gz
+curl -fsSL -o checksums.txt https://github.com/yeisme/yeisme-dist/releases/download/pinax/v0.2.0/checksums.txt
 sha256sum -c checksums.txt --ignore-missing
 tar xzf pinax.tar.gz
 ./pinax version
 ```
 
-Windows uses a `.zip` archive instead of `.tar.gz`. See the release page for the full asset list (`darwin`, `linux`, `windows` × `x86_64`, `aarch64`), `checksums.txt`, source archives, and archive SBOMs.
+Windows uses a `.zip` archive instead of `.tar.gz`. See the [mirror release](https://github.com/yeisme/yeisme-dist/releases/tag/pinax/v0.2.0) for the full asset list (`darwin`, `linux`, `windows` × `x86_64`, `aarch64`), `checksums.txt`, source archives, and archive SBOMs. The product repo `yeisme/pinax` stays private.
 
 Install the current public release with Homebrew on macOS or Linux:
 
@@ -464,6 +476,8 @@ Start the read-only MCP surface:
 pinax mcp serve --vault ./my-notes
 ```
 
+Optional [MCP collaboration](docs/interfaces/mcp-collaboration.md) adds Markdown and structured results. Enable `--collaboration` for enhanced reads; add `--allow-note-body --allow-note-write` for explicit body reads and preview-bound daily writes. Original tools retain their read-only behavior. Actual client conversation acceptance is tracked separately from protocol tests.
+
 The local REST/RPC projection adapter binds only to localhost and only reuses application service projections; it is not a public hosted API. The root path returns a small discovery projection, while `/v1/capabilities` lists callable REST/RPC capabilities:
 
 ```bash
@@ -517,7 +531,7 @@ Server and rclone backends are explicit transports, not aliases for Local API. S
 
 See [Capsa command docs](./docs/commands/capsa.md), [sync command docs](./docs/commands/sync.md), and [Capsa Sync architecture](./docs/architecture/cloud-sync-design.md).
 
-MCP tools and resources are read-only, including `pinax.note.links`, `pinax.note.backlinks`, `pinax.note.context`, and `pinax.vault.graph_summary`. They reuse the CLI relationship projection and return bounded facts, candidate summaries, and next-step commands. They do not return full note bodies and do not write Markdown, `.pinax/`, Git, providers, or remote state.
+MCP tools and resources are read-only, including `pinax_note_links`, `pinax_note_backlinks`, `pinax_note_context`, and `pinax_vault_graph_summary`. They reuse the CLI relationship projection and return bounded facts, candidate summaries, and next-step commands. They do not return full note bodies and do not write Markdown, `.pinax/`, Git, providers, or remote state.
 
 ## Local validation
 

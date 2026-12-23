@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/yeisme/pinax/internal/index/model"
-	"github.com/yeisme/pinax/internal/index/query"
+	"gorm.io/gorm"
 )
 
 func indexedTokenMatches(rows []*model.SearchTokenRecord, queryTokens []string) map[string]indexedTokenMatch {
@@ -40,11 +41,31 @@ func indexedTokenMatches(rows []*model.SearchTokenRecord, queryTokens []string) 
 	return matches
 }
 
-func indexedTokenMatchesForQuery(q *query.Query, ctx context.Context, queryTokens []string) (map[string]indexedTokenMatch, error) {
+func indexedTokenMatchesForQuery(db *gorm.DB, ctx context.Context, queryTokens []string) (map[string]indexedTokenMatch, error) {
 	if len(queryTokens) == 0 {
 		return map[string]indexedTokenMatch{}, nil
 	}
-	orderedTokens, err := tokenLookupsByRarity(q, ctx, queryTokens)
+	if len(queryTokens) == 1 {
+		token := queryTokens[0]
+		if !containsNonASCII(token) {
+			var rows []*model.SearchTokenRecord
+			if err := db.WithContext(ctx).Where("token = ?", token).Find(&rows).Error; err != nil {
+				return nil, err
+			}
+			if len(rows) > 0 {
+				return indexedTokenMatches(rows, queryTokens), nil
+			}
+		}
+		var rows []*model.SearchTokenRecord
+		if err := db.WithContext(ctx).Where("token LIKE ?", "%"+token+"%").Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		if len(rows) == 0 {
+			return map[string]indexedTokenMatch{}, nil
+		}
+		return indexedTokenMatches(rows, queryTokens), nil
+	}
+	orderedTokens, err := tokenLookupsByRarity(db, ctx, queryTokens)
 	if err != nil {
 		return nil, err
 	}
@@ -54,20 +75,20 @@ func indexedTokenMatchesForQuery(q *query.Query, ctx context.Context, queryToken
 	rows := make([]*model.SearchTokenRecord, 0)
 	candidateObjectIDs := []string(nil)
 	for i, lookup := range orderedTokens {
-		search := q.SearchTokenRecord.WithContext(ctx)
+		search := db.WithContext(ctx)
 		if lookup.like {
-			search = search.Where(q.SearchTokenRecord.Token.Like("%" + lookup.token + "%"))
+			search = search.Where("token LIKE ?", "%"+lookup.token+"%")
 		} else {
-			search = search.Where(q.SearchTokenRecord.Token.Eq(lookup.token))
+			search = search.Where("token = ?", lookup.token)
 		}
 		if i > 0 {
 			if len(candidateObjectIDs) == 0 {
 				return map[string]indexedTokenMatch{}, nil
 			}
-			search = search.Where(q.SearchTokenRecord.ObjectID.In(candidateObjectIDs...))
+			search = search.Where("object_id IN ?", candidateObjectIDs)
 		}
-		tokenRows, err := search.Find()
-		if err != nil {
+		var tokenRows []*model.SearchTokenRecord
+		if err := search.Find(&tokenRows).Error; err != nil {
 			return nil, err
 		}
 		if len(tokenRows) == 0 {
@@ -79,21 +100,21 @@ func indexedTokenMatchesForQuery(q *query.Query, ctx context.Context, queryToken
 	return indexedTokenMatches(rows, queryTokens), nil
 }
 
-func tokenLookupsByRarity(q *query.Query, ctx context.Context, queryTokens []string) ([]tokenLookup, error) {
+func tokenLookupsByRarity(db *gorm.DB, ctx context.Context, queryTokens []string) ([]tokenLookup, error) {
 	type tokenCount struct {
 		lookup tokenLookup
 		count  int64
 	}
 	counts := make([]tokenCount, 0, len(queryTokens))
 	for _, token := range queryTokens {
-		count, err := q.SearchTokenRecord.WithContext(ctx).Where(q.SearchTokenRecord.Token.Eq(token)).Count()
-		if err != nil {
+		var count int64
+		if err := db.WithContext(ctx).Model(&model.SearchTokenRecord{}).Where("token = ?", token).Count(&count).Error; err != nil {
 			return nil, err
 		}
 		lookup := tokenLookup{token: token}
 		if count == 0 || containsNonASCII(token) {
-			likeCount, err := q.SearchTokenRecord.WithContext(ctx).Where(q.SearchTokenRecord.Token.Like("%" + token + "%")).Count()
-			if err != nil {
+			var likeCount int64
+			if err := db.WithContext(ctx).Model(&model.SearchTokenRecord{}).Where("token LIKE ?", "%"+token+"%").Count(&likeCount).Error; err != nil {
 				return nil, err
 			}
 			if likeCount == 0 {
@@ -160,32 +181,54 @@ func noteRecordObjectIDs(records []NoteRecord) []string {
 	return objectIDs
 }
 
-func findTagsForObjectIDs(q *query.Query, ctx context.Context, objectIDs []string) ([]*model.TagRecord, error) {
+func findBatchByObjectIDs[T any](objectIDs []string, fetch func([]string) ([]*T, error)) ([]*T, error) {
 	if len(objectIDs) == 0 {
 		return nil, nil
 	}
-	return q.TagRecord.WithContext(ctx).Where(q.TagRecord.ObjectID.In(objectIDs...)).Find()
+	if len(objectIDs) <= defaultIndexBatchSize {
+		return fetch(objectIDs)
+	}
+	out := make([]*T, 0, len(objectIDs))
+	for chunk := range slices.Chunk(objectIDs, defaultIndexBatchSize) {
+		rows, err := fetch(chunk)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
 }
 
-func findTextsForObjectIDs(q *query.Query, ctx context.Context, objectIDs []string) ([]*model.NoteTextRecord, error) {
-	if len(objectIDs) == 0 {
-		return nil, nil
-	}
-	return q.NoteTextRecord.WithContext(ctx).Where(q.NoteTextRecord.ObjectID.In(objectIDs...)).Find()
+func findTagsForObjectIDs(db *gorm.DB, ctx context.Context, objectIDs []string) ([]*model.TagRecord, error) {
+	return findBatchByObjectIDs(objectIDs, func(ids []string) ([]*model.TagRecord, error) {
+		var rows []*model.TagRecord
+		err := db.WithContext(ctx).Where("object_id IN ?", ids).Find(&rows).Error
+		return rows, err
+	})
 }
 
-func findLinksForObjectIDs(q *query.Query, ctx context.Context, objectIDs []string) ([]*model.LinkRecord, error) {
-	if len(objectIDs) == 0 {
-		return nil, nil
-	}
-	return q.LinkRecord.WithContext(ctx).Where(q.LinkRecord.SourceObjectID.In(objectIDs...)).Find()
+func findTextsForObjectIDs(db *gorm.DB, ctx context.Context, objectIDs []string) ([]*model.NoteTextRecord, error) {
+	return findBatchByObjectIDs(objectIDs, func(ids []string) ([]*model.NoteTextRecord, error) {
+		var rows []*model.NoteTextRecord
+		err := db.WithContext(ctx).Where("object_id IN ?", ids).Find(&rows).Error
+		return rows, err
+	})
 }
 
-func findAttachmentsForObjectIDs(q *query.Query, ctx context.Context, objectIDs []string) ([]*model.AttachmentRecord, error) {
-	if len(objectIDs) == 0 {
-		return nil, nil
-	}
-	return q.AttachmentRecord.WithContext(ctx).Where(q.AttachmentRecord.ObjectID.In(objectIDs...)).Find()
+func findLinksForObjectIDs(db *gorm.DB, ctx context.Context, objectIDs []string) ([]*model.LinkRecord, error) {
+	return findBatchByObjectIDs(objectIDs, func(ids []string) ([]*model.LinkRecord, error) {
+		var rows []*model.LinkRecord
+		err := db.WithContext(ctx).Where("source_object_id IN ?", ids).Find(&rows).Error
+		return rows, err
+	})
+}
+
+func findAttachmentsForObjectIDs(db *gorm.DB, ctx context.Context, objectIDs []string) ([]*model.AttachmentRecord, error) {
+	return findBatchByObjectIDs(objectIDs, func(ids []string) ([]*model.AttachmentRecord, error) {
+		var rows []*model.AttachmentRecord
+		err := db.WithContext(ctx).Where("object_id IN ?", ids).Find(&rows).Error
+		return rows, err
+	})
 }
 
 func sortResults(items []ResultItem, mode string) {

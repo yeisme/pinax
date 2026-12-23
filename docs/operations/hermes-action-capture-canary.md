@@ -31,30 +31,30 @@ Canary 只需要三个 Pinax 工具。禁用同一 MCP server 的其他工具：
 
 ```bash
 hermes tools disable --platform cli \
-  pinax:pinax.search \
-  pinax:pinax.brain.context \
-  pinax:pinax.brain.answer \
-  pinax:pinax.brain.sources \
-  pinax:pinax.brain.maintenance_plan \
-  pinax:pinax.query.run \
-  pinax:pinax.database.view.show \
-  pinax:pinax.database.view.render \
-  pinax:pinax.note.read \
-  pinax:pinax.note.links \
-  pinax:pinax.note.backlinks \
-  pinax:pinax.note.context \
-  pinax:pinax.vault.graph_summary \
-  pinax:pinax.project.board \
-  pinax:pinax.task.adopt_plan \
-  pinax:pinax.organize.plan \
-  pinax:pinax.git.snapshot_plan
+  pinax:pinax_search \
+  pinax:pinax_brain_context \
+  pinax:pinax_brain_answer \
+  pinax:pinax_brain_sources \
+  pinax:pinax_brain_maintenance_plan \
+  pinax:pinax_query_run \
+  pinax:pinax_database_view_show \
+  pinax:pinax_database_view_render \
+  pinax:pinax_note_read \
+  pinax:pinax_note_links \
+  pinax:pinax_note_backlinks \
+  pinax:pinax_note_context \
+  pinax:pinax_vault_graph_summary \
+  pinax:pinax_project_board \
+  pinax:pinax_task_adopt_plan \
+  pinax:pinax_organize_plan \
+  pinax:pinax_git_snapshot_plan
 ```
 
 确认剩余 MCP 工具为：
 
-- `pinax.agent.context`
-- `pinax.agent.memory_recall`
-- `pinax.agent.handoff_read`
+- `pinax_agent_context`
+- `pinax_agent_memory_recall`
+- `pinax_agent_handoff_read`
 
 检查实际过滤结果：
 
