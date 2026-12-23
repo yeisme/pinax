@@ -2,174 +2,25 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+	"time"
 
-	judgment "github.com/yeisme/judgment-sdk"
-	"github.com/yeisme/judgment-sdk/providers"
-	pinaxconfig "github.com/yeisme/pinax/internal/config"
 	"github.com/yeisme/pinax/internal/domain"
-	"github.com/yeisme/pinax/internal/inboxjudgment"
+	"github.com/yeisme/pinax/internal/operation"
+	"github.com/yeisme/pinax/internal/records"
+	pinaxversion "github.com/yeisme/pinax/internal/version"
 )
 
-type InboxReviewRequest struct {
-	VaultPath string
-	Limit     int
-	After     string
-}
-
-type InboxReviewItem struct {
-	NoteID  string          `json:"note_id,omitempty"`
-	Path    string          `json:"path"`
-	Title   string          `json:"title"`
-	Source  string          `json:"source"`
-	Status  string          `json:"status,omitempty"`
-	Snippet string          `json:"snippet,omitempty"`
-	Reason  string          `json:"reason"`
-	Related []SearchShowRef `json:"related,omitempty"`
-	Actions []domain.Action `json:"actions"`
-}
-
-type InboxReviewResult struct {
-	Items     []InboxReviewItem `json:"items"`
-	Total     int               `json:"total"`
-	Remaining int               `json:"remaining"`
-	NextAfter string            `json:"next_after,omitempty"`
-}
-
-// InboxReview 只装配现有笔记投影，不写索引/审阅状态，也不调用模型。
-func (s *Service) InboxReview(_ context.Context, req InboxReviewRequest) (domain.Projection, error) {
-	const command = "inbox.review"
-	if req.Limit < 1 || req.Limit > 20 {
-		err := &domain.CommandError{Code: "invalid_limit", Message: "Review batch size must be between 1 and 20", Hint: "Use --limit 5"}
-		return errorProjection(command, err), err
-	}
-	root, err := cleanVaultPath(req.VaultPath)
-	if err != nil {
-		return errorProjection(command, err), err
-	}
-	if info, statErr := os.Stat(filepath.Join(root, ".pinax", "config.yaml")); statErr != nil || !info.Mode().IsRegular() {
-		err := &domain.CommandError{Code: "vault_not_initialized", Message: "Review requires an initialized local vault", Hint: "Run pinax vault list --agent and select the intended local vault with --vault"}
-		return errorProjection(command, err), err
-	}
-	notes, err := scanNotes(root)
-	if err != nil {
-		return errorProjection(command, err), err
-	}
-	notes = ordinaryNotes(notes)
-	sort.Slice(notes, func(i, j int) bool { return notes[i].Path < notes[j].Path })
-	pending := make([]domain.Note, 0)
-	seen := map[string]bool{}
-	for _, note := range notes {
-		if !isDailyIntakeNote(note) || seen[stableNoteRef(note)] {
-			continue
-		}
-		seen[stableNoteRef(note)] = true
-		pending = append(pending, note)
-	}
-	start := 0
-	if req.After != "" {
-		cursor, resolveErr := resolveNoteRef(pending, req.After)
-		if resolveErr != nil {
-			err := &domain.CommandError{Code: "review_cursor_stale", Message: "The review cursor is missing or ambiguous in the pending list", Hint: "Run pinax inbox review again without --after; no notes were changed"}
-			return errorProjection(command, err), err
-		}
-		for i, note := range pending {
-			if note.Path == cursor.Path {
-				start = i + 1
-				break
-			}
-		}
-	}
-	end := min(start+req.Limit, len(pending))
-	result := InboxReviewResult{Items: []InboxReviewItem{}, Total: len(pending), Remaining: len(pending) - end}
-	projection := domain.NewProjection(command, "Pending notes ready for review; nothing changed.")
-	projection.Facts["writes"] = "false"
-	projection.Facts["total"] = fmt.Sprint(result.Total)
-	projection.Facts["returned"] = fmt.Sprint(end - start)
-	projection.Facts["remaining"] = fmt.Sprint(result.Remaining)
-	projection.Facts["suggestion_basis"] = "shared_tags_only"
-	for i, note := range pending[start:end] {
-		source := "index"
-		if note.Status == "inbox" {
-			source = "inbox"
-		}
-		ref := stableNoteRef(note)
-		related := searchShowNeighbors(notes, note)
-		reason := "No tag-based destination evidence; read before choosing a folder."
-		if len(related) > 0 {
-			reason = "Related notes share tags; review them before choosing a destination."
-		}
-		actions := []domain.Action{
-			{Name: "inspect", Command: fmt.Sprintf("pinax search show %s --vault %s", shellQuote(ref), shellQuote(root))},
-			{Name: "open", Command: fmt.Sprintf("pinax note open %s --vault %s", shellQuote(ref), shellQuote(root))},
-		}
-		result.Items = append(result.Items, InboxReviewItem{NoteID: note.ID, Path: note.Path, Title: note.Title, Source: source, Status: note.Status, Snippet: searchShowSnippet(note), Reason: reason, Related: related, Actions: actions})
-		prefix := fmt.Sprintf("item.%d.", i+1)
-		projection.Facts[prefix+"ref"] = ref
-		projection.Facts[prefix+"title"] = note.Title
-		projection.Facts[prefix+"source"] = source
-		projection.Facts[prefix+"snippet"] = searchShowSnippet(note)
-		projection.Facts[prefix+"reason"] = reason
-		projection.Actions = append(projection.Actions, domain.Action{Name: fmt.Sprintf("inspect_%d", i+1), Command: actions[0].Command})
-	}
-	if result.Remaining > 0 {
-		result.NextAfter = stableNoteRef(pending[end-1])
-		projection.Actions = append(projection.Actions, domain.Action{Name: "next", Command: fmt.Sprintf("pinax inbox review --after %s --limit %d --vault %s", shellQuote(result.NextAfter), req.Limit, shellQuote(root))})
-	}
-	refs := make([]string, 0, len(result.Items))
-	for _, item := range result.Items {
-		refs = append(refs, item.NoteID)
-	}
-	if selected, err := selectedOrganizeNotes(root, refs); err == nil {
-		selection := make([]domain.OrganizeSelection, 0, len(selected))
-		for _, note := range selected {
-			selection = append(selection, domain.OrganizeSelection{ObjectID: note.ID})
-		}
-		projection.Actions = append(projection.Actions, domain.Action{Name: "organize_preview", Command: scopedOrganizeCommand(root, selection)})
-	}
-	projection.Data = result
-	return projection, nil
-}
-
-func isDailyIntakeNote(note domain.Note) bool {
-	if note.Status == "archived" || note.Status == "discarded" || note.Status == "system" {
-		return false
-	}
-	return note.Status == "inbox" || (strings.HasPrefix(note.Path, "notes/index/") && note.Project == "")
-}
-
-// inbox judgment 宿主接线：config 只提供开关与模式，state 是本 owner 的
-// 持久回执库，执行 profile 由显式、非秘密的环境选择给出。默认 dormant：
-// 不装配 SDK、不读取凭据、不发起任何外部调用。
-//
-// 本文件不改变领域真源：suggestion/evidence 只作为建议返回，采纳仍经原
-// inbox 审阅门；vault 写入、tag、move 与长期记忆确认都不在这里发生。
-
 const (
-	// InboxJudgmentCommand 是 CLI/API 共享的命令标识。
-	InboxJudgmentCommand = "inbox.judgment"
-
-	// judgmentOwner 是公共 SDK 合同里的 owner 身份。
-	judgmentOwner = "pinax"
-	// judgmentDefaultProject 是未显式配置 project 时使用的 owner 作用域。
-	judgmentDefaultProject = "inbox-judgment"
-
-	// judgmentDefaultLimit 是候选上下文的默认条数。
-	judgmentDefaultLimit = 5
-	// judgmentMaxExcerptRunes 限制单条候选/收件箱正文进入投影前的长度。
-	judgmentMaxExcerptRunes = 1200
-)
-
-// judgment 执行 profile 的显式环境选择。只保存引用与选择，不保存密钥：
-// 凭据值始终来自进程环境或宿主注入的 resolver。
-const (
+	inboxCaptureCapabilityID    = "inbox.capture"
+	folderRenameCapabilityID    = "folder.rename"
+	InboxJudgmentCommand        = "inbox.judgment"
 	JudgmentEnvProfile          = "PINAX_JUDGMENT_PROFILE"
 	JudgmentEnvProfileRevision  = "PINAX_JUDGMENT_PROFILE_REVISION"
 	JudgmentEnvProvider         = "PINAX_JUDGMENT_PROVIDER"
@@ -181,591 +32,617 @@ const (
 	JudgmentEnvAttempt          = "PINAX_JUDGMENT_ATTEMPT"
 )
 
-var judgmentAttemptPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
-
-// InboxJudgmentProfile 是显式、非秘密的执行 profile 选择。
-// 空值表示未配置；启用模式缺少它一律 fail closed。
-type InboxJudgmentProfile struct {
-	ID               string
-	Revision         uint64
-	Provider         string
-	Model            string
-	CredentialSource string
-	CredentialRef    string
-	CredentialEnv    string
-	Project          string
+type InboxReviewRequest struct {
+	VaultPath, After string
+	Limit            int
+}
+type InboxReviewItem struct {
+	NoteID  string          `json:"note_id,omitempty"`
+	Path    string          `json:"path"`
+	Title   string          `json:"title"`
+	Source  string          `json:"source"`
+	Status  string          `json:"status,omitempty"`
+	Snippet string          `json:"snippet,omitempty"`
+	Reason  string          `json:"reason"`
+	Related []SearchShowRef `json:"related,omitempty"`
+	Actions []domain.Action `json:"actions"`
+}
+type InboxReviewResult struct {
+	Items     []InboxReviewItem `json:"items"`
+	Total     int               `json:"total"`
+	Remaining int               `json:"remaining"`
+	NextAfter string            `json:"next_after,omitempty"`
+}
+type DraftPromoteRequest struct {
+	VaultPath, NoteRef, Status, Folder, Kind string
+	Yes, DryRun                              bool
+}
+type InboxPromoteRequest struct {
+	VaultPath, NoteRef, To, Group, Folder, Kind string
+	Yes, DryRun                                 bool
+}
+type RemoteOperationIdentity struct {
+	OperationID, IdempotencyKey, BindingID string
+	Access                                 OperationAccess
+}
+type inboxOperationResult struct {
+	Path          string `json:"path,omitempty"`
+	PlannedPath   string `json:"planned_path,omitempty"`
+	NoteID        string `json:"note_id,omitempty"`
+	RecordEventID string `json:"record_event_id,omitempty"`
+	LedgerSeq     string `json:"ledger_seq,omitempty"`
+}
+type inboxOperationReceipt struct {
+	NoteID        string `json:"note_id"`
+	Path          string `json:"path"`
+	RecordEventID string `json:"record_event_id,omitempty"`
+	Proof         string `json:"proof"`
+}
+type folderOperationResult struct {
+	SourcePath     string `json:"source_path"`
+	TargetPath     string `json:"target_path"`
+	SnapshotID     string `json:"snapshot_id"`
+	RevisionBefore string `json:"revision_before"`
+	RevisionAfter  string `json:"revision_after,omitempty"`
+	UpdatedNotes   string `json:"updated_notes,omitempty"`
+}
+type folderOperationReceipt struct {
+	SourcePath     string `json:"source_path"`
+	TargetPath     string `json:"target_path"`
+	SnapshotID     string `json:"snapshot_id"`
+	RevisionBefore string `json:"revision_before"`
+	RevisionAfter  string `json:"revision_after"`
+	Proof          string `json:"proof"`
+}
+type remoteOpHooks struct {
+	capabilityID, failMsg, preflightMsg, applyMsg, completeMsg string
+	preflight                                                  func() (domain.Projection, error)
+	marshalPrepared                                            func(domain.Projection) ([]byte, error)
+	apply                                                      func(domain.Projection) (domain.Projection, error)
+	buildOutcome                                               func(domain.Projection) (operation.Outcome, bool)
+	fromRow                                                    func(operation.OperationRow, bool) (domain.Projection, error)
+	retryableErr                                               func(error) bool
 }
 
-// Configured 报告 profile 是否声明了执行所需的全部引用。
-func (p InboxJudgmentProfile) Configured() bool {
-	return strings.TrimSpace(p.ID) != "" &&
-		strings.TrimSpace(p.Provider) != "" &&
-		strings.TrimSpace(p.Model) != "" &&
-		strings.TrimSpace(p.CredentialSource) != ""
-}
-
-// InboxJudgmentRequest 是 CLI/RPC/REST 共享的入口请求。
-type InboxJudgmentRequest struct {
-	VaultPath string
-	// NoteRef 为空时选择当前第一个待处理 inbox 笔记。
-	NoteRef string
-	// Limit 是候选上下文条数；0 使用默认值，上限由 owner 合同固定。
-	Limit int
-	// DryRun 只构建确定性投影，零 provider 调用、零凭据读取。
-	DryRun bool
-	// AttemptID 显式要求一个新的执行 attempt；为空时复用原 attempt 身份，
-	// 因此未知结果不会被自动重提。
-	AttemptID string
-	// Profile 为测试与未来显式 flag 保留；为空时读取环境选择。
-	Profile InboxJudgmentProfile
-	// Actor 是 owner-local 主体标识，进入 projection 的 principal digest。
-	Actor string
-}
-
-// InboxJudgmentProfileFromEnvironment 读取显式非秘密执行 profile 选择。
-func InboxJudgmentProfileFromEnvironment() InboxJudgmentProfile {
-	revision := uint64(0)
-	if raw := strings.TrimSpace(os.Getenv(JudgmentEnvProfileRevision)); raw != "" {
-		if parsed, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			revision = parsed
+func (s *Service) InboxReview(_ context.Context, req InboxReviewRequest) (domain.Projection, error) {
+	const command = "inbox.review"
+	if req.Limit < 1 || req.Limit > 20 {
+		return cmdErrProj(command, "invalid_limit", "Review batch size must be between 1 and 20", "Use --limit 5")
+	}
+	return runVault(command, req.VaultPath, false, func(root string) (domain.Projection, error) {
+		if info, statErr := os.Stat(filepath.Join(root, ".pinax", "config.yaml")); statErr != nil || !info.Mode().IsRegular() {
+			return cmdErrProj(command, "vault_not_initialized", "Review requires an initialized local vault", "Run pinax vault list --agent and select the intended local vault with --vault")
 		}
-	}
-	project := strings.TrimSpace(os.Getenv(JudgmentEnvProject))
-	if project == "" {
-		project = judgmentDefaultProject
-	}
-	return InboxJudgmentProfile{
-		ID:               strings.TrimSpace(os.Getenv(JudgmentEnvProfile)),
-		Revision:         revision,
-		Provider:         strings.TrimSpace(os.Getenv(JudgmentEnvProvider)),
-		Model:            strings.TrimSpace(os.Getenv(JudgmentEnvModel)),
-		CredentialSource: strings.TrimSpace(os.Getenv(JudgmentEnvCredentialSource)),
-		CredentialRef:    strings.TrimSpace(os.Getenv(JudgmentEnvCredentialRef)),
-		CredentialEnv:    strings.TrimSpace(os.Getenv(JudgmentEnvCredentialEnv)),
-		Project:          project,
-	}
+		notes := ordinaryNotes(must1(scanNotes(root)))
+		sort.Slice(notes, func(i, j int) bool { return notes[i].Path < notes[j].Path })
+		pending, seen := []domain.Note{}, map[string]bool{}
+		for _, note := range notes {
+			if ref := stableNoteRef(note); isDailyIntakeNote(note) && !seen[ref] {
+				seen[ref], pending = true, append(pending, note)
+			}
+		}
+		start := 0
+		if req.After != "" {
+			cursor, resolveErr := resolveNoteRef(pending, req.After)
+			if resolveErr != nil {
+				return cmdErrProj(command, "review_cursor_stale", "The review cursor is missing or ambiguous in the pending list", "Run pinax inbox review again without --after; no notes were changed")
+			}
+			for i, note := range pending {
+				if note.Path == cursor.Path {
+					start = i + 1
+					break
+				}
+			}
+		}
+		end := min(start+req.Limit, len(pending))
+		result := InboxReviewResult{Items: []InboxReviewItem{}, Total: len(pending), Remaining: len(pending) - end}
+		proj, _ := okProj(command, "Pending notes ready for review; nothing changed.", nil,
+			"writes", "false", "total", intFact(result.Total), "returned", intFact(end-start), "remaining", intFact(result.Remaining), "suggestion_basis", "shared_tags_only")
+		refs := make([]string, 0, end-start)
+		for i, note := range pending[start:end] {
+			source := map[bool]string{true: "inbox", false: "index"}[note.Status == "inbox"]
+			ref, related, snippet := stableNoteRef(note), searchShowNeighbors(notes, note), searchShowSnippet(note)
+			reason := map[bool]string{true: "Related notes share tags; review them before choosing a destination.", false: "No tag-based destination evidence; read before choosing a folder."}[len(related) > 0]
+			actions := acts("inspect", fmt.Sprintf("pinax search show %s --vault %s", shellQuote(ref), shellQuote(root)), "open", fmt.Sprintf("pinax note open %s --vault %s", shellQuote(ref), shellQuote(root)))
+			result.Items, refs = append(result.Items, InboxReviewItem{NoteID: note.ID, Path: note.Path, Title: note.Title, Source: source, Status: note.Status, Snippet: snippet, Reason: reason, Related: related, Actions: actions}), append(refs, note.ID)
+			p := fmt.Sprintf("item.%d.", i+1)
+			setNonEmptyFacts(proj.Facts, p+"ref", ref, p+"title", note.Title, p+"source", source, p+"snippet", snippet, p+"reason", reason)
+			proj.Actions = append(proj.Actions, act(fmt.Sprintf("inspect_%d", i+1), actions[0].Command))
+		}
+		if result.Remaining > 0 {
+			result.NextAfter = stableNoteRef(pending[end-1])
+			proj.Actions = append(proj.Actions, act("next", fmt.Sprintf("pinax inbox review --after %s --limit %d --vault %s", shellQuote(result.NextAfter), req.Limit, shellQuote(root))))
+		}
+		if selected, err := selectedOrganizeNotes(root, refs); err == nil {
+			var cmdBuf strings.Builder
+			cmdBuf.WriteString("pinax organize plan --vault " + shellQuote(root))
+			for _, n := range selected {
+				cmdBuf.WriteString(" --note " + shellQuote(n.ID))
+			}
+			proj.Actions = append(proj.Actions, act("organize_preview", cmdBuf.String()))
+		}
+		proj.Data = result
+		return proj, nil
+	})
 }
-
-// InboxJudgment 评估一条 inbox 笔记的关联/重复建议。它只在显式启用且
-// 注入了执行 profile 时调用外部判断；否则返回 off 投影或明确的配置错误。
-func (s *Service) InboxJudgment(ctx context.Context, req InboxJudgmentRequest) (domain.Projection, error) {
-	const command = InboxJudgmentCommand
-	root, err := cleanVaultPath(req.VaultPath)
+func isDailyIntakeNote(note domain.Note) bool {
+	if note.Status == "archived" || note.Status == "discarded" || note.Status == "system" {
+		return false
+	}
+	return note.Status == "inbox" || (strings.HasPrefix(note.Path, "notes/index/") && note.Project == "")
+}
+func isValidTransition(from, to string) bool {
+	from, to = strings.ToLower(strings.TrimSpace(from)), strings.ToLower(strings.TrimSpace(to))
+	if from == to {
+		return true
+	}
+	switch from {
+	case "inbox":
+		return to == "draft" || to == "active" || to == "archived" || to == "discarded"
+	case "draft":
+		return to == "active" || to == "archived" || to == "discarded"
+	case "active":
+		return to == "archived" || to == "discarded"
+	}
+	return false
+}
+func inferLifecycleStatus(status, path, kind string) string {
+	switch s := strings.ToLower(strings.TrimSpace(status)); s {
+	case "inbox", "draft", "active", "archived", "discarded", "system":
+		return s
+	}
+	if rel := strings.ToLower(path); strings.HasPrefix(rel, "inbox/") || kind == "inbox" {
+		return "inbox"
+	} else if strings.HasPrefix(rel, "drafts/") || kind == "draft" {
+		return "draft"
+	}
+	return "active"
+}
+func (s *Service) transitionNoteLifecycle(ctx context.Context, vaultPath, noteRef, toStatus, group, folder, kind string, yes, dryRun bool, command, successSummary string) (domain.Projection, error) {
+	return runProj(command, func() (domain.Projection, error) {
+		root, note, path, content, meta, err := s.loadMutableNoteForWrite(ctx, vaultPath, noteRef)
+		checkErr(err)
+		toStatus = strings.ToLower(strings.TrimSpace(toStatus))
+		fromStatus := inferLifecycleStatus(note.Status, note.Path, note.Kind)
+		if !isValidTransition(fromStatus, toStatus) {
+			return cmdErrProj(command, "invalid_lifecycle_transition", fmt.Sprintf("Invalid status transition: %s -> %s", fromStatus, toStatus), "Confirm this lifecycle stage allows the operation")
+		}
+		if !dryRun && !yes {
+			return cmdErrProj(command, "approval_required", "Operation requires confirmation", fmt.Sprintf("Add --yes or yes=true to confirm this %s operation", command))
+		}
+		targetRel := note.Path
+		switch {
+		case toStatus == "discarded":
+			targetRel = must1(uniqueTrashRel(root, note.Path, time.Now().UTC()))
+		case group != "" || folder != "":
+			folder = must1(validateOptionalNoteFolder(folder))
+			prefix := "notes"
+			if group != "" {
+				checkErr(validateProjectSlug(group))
+				prefix = filepath.ToSlash(filepath.Join("notes", group))
+				if project, err := findProject(root, group); err == nil && strings.TrimSpace(project.NotesPrefix) != "" {
+					prefix = project.NotesPrefix
+				}
+			}
+			targetRel = filepath.ToSlash(filepath.Join(prefix, folder, filepath.Base(note.Path)))
+		case fromStatus == "inbox" && toStatus == "draft" && strings.HasPrefix(note.Path, "inbox/"):
+			targetRel = filepath.ToSlash(filepath.Join("drafts", filepath.Base(note.Path)))
+		}
+		targetPath := must1(safeJoin(root, targetRel))
+		if targetRel != note.Path {
+			if _, err := os.Stat(targetPath); err == nil {
+				return cmdErrProj(command, "note_path_conflict", "Target note path already exists", "Choose another folder or handle the existing file first")
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return errProj(command, err)
+			}
+		}
+		if dryRun {
+			return okProj(command, "Dry-run status transition preview generated.", nil, "writes", "false", "old_status", fromStatus, "new_status", toStatus, "path", note.Path, "planned_path", targetRel, "approval_required", boolFact(!yes), "index_update_expectation", "true")
+		}
+		if toStatus == "discarded" {
+			proj, _ := okProj(command, successSummary, map[string]any{"path": note.Path, "trash_path": targetRel}, "writes", "true", "deleted", "false", "note_id", note.ID, "title", note.Title, "path", note.Path, "old_status", fromStatus, "new_status", toStatus, "status", toStatus)
+			return moveNoteToTrash(ctx, root, note, path, targetRel, proj)
+		}
+		meta["status"], meta["updated_at"] = toStatus, time.Now().UTC().Format(time.RFC3339)
+		for k, v := range map[string]string{"kind": kind, "project": group, "folder": folder} {
+			if v != "" {
+				meta[k] = v
+			}
+		}
+		updated, _ := patchFrontmatterFields(content, meta)
+		checkErr(commitNoteContent(path, targetPath, updated))
+		recordKind := domain.RecordEventNoteMetadataUpdated
+		if toStatus == "archived" {
+			recordKind = domain.RecordEventNoteArchived
+		} else if targetRel != note.Path {
+			recordKind = domain.RecordEventNoteMoved
+		}
+		event := must1(recordLifecycleChange(ctx, root, command, recordKind, parseNote(targetRel, updated), note.Path, "", func() error { return commitNoteContent(targetPath, path, content) }))
+		appendEventWarned(root, command, "success", map[string]string{"from": note.Path, "to": targetRel, "status": toStatus})
+		proj := noteMutationProjection(command, successSummary, targetRel, meta)
+		applyRecordEventFacts(&proj, event)
+		setNonEmptyFacts(proj.Facts, "writes", "true", "status", toStatus, "old_status", fromStatus, "new_status", toStatus, "path", targetRel)
+		proj.Evidence = []string{targetRel, ".pinax/index.sqlite"}
+		return finalizeNoteMutationIndex(root, proj), nil
+	})
+}
+func (s *Service) showLifecycleNote(ctx context.Context, req ShowNoteRequest, command string, actions []domain.Action) (domain.Projection, error) {
+	proj, err := s.ShowNoteProjection(ctx, req)
 	if err != nil {
-		return errorProjection(command, err), err
+		return proj, err
 	}
-	if info, statErr := os.Stat(root + string(os.PathSeparator) + ".pinax" + string(os.PathSeparator) + "config.yaml"); statErr != nil || !info.Mode().IsRegular() {
-		cerr := &domain.CommandError{Code: "vault_not_initialized", Message: "Inbox judgment requires an initialized local vault", Hint: "Run pinax vault list --agent and select the intended local vault with --vault"}
-		return errorProjection(command, cerr), cerr
-	}
-	gate, gateErr := judgmentGateFor(root)
-	if gateErr != nil {
-		return errorProjection(command, gateErr), gateErr
-	}
-	if gate.Dormant() {
-		return dormantInboxJudgmentProjection(), nil
-	}
-
-	profile := req.Profile
-	if !profile.Configured() {
-		profile = InboxJudgmentProfileFromEnvironment()
-	}
-	if !profile.Configured() {
-		cerr := &domain.CommandError{
-			Code:    "judgment_profile_not_configured",
-			Message: "Experimental inbox judgment is enabled but no execution profile is configured",
-			Hint: fmt.Sprintf("Set %s, %s, %s and %s (non-secret references only); no adapter or credential is discovered automatically",
-				JudgmentEnvProfile, JudgmentEnvProvider, JudgmentEnvModel, JudgmentEnvCredentialSource),
+	proj.Command = command
+	var status, path, kind string
+	if dm, ok := proj.Data.(map[string]any); ok {
+		switch n := dm["note"].(type) {
+		case domain.Note:
+			status, path, kind = n.Status, n.Path, n.Kind
+		case domain.NoteDisplay:
+			status, path, kind = n.Status, n.Path, n.Kind
 		}
-		return errorProjection(command, cerr), cerr
 	}
-	executionProfile, profileErr := profile.executionProfile()
-	if profileErr != nil {
-		return errorProjection(command, profileErr), profileErr
+	proj.Facts["status"], proj.Facts["lifecycle_status"], proj.Actions = status, inferLifecycleStatus(status, path, kind), actions
+	return proj, nil
+}
+func (s *Service) DraftCreate(ctx context.Context, req CreateNoteRequest) (domain.Projection, error) {
+	if req.Folder == "" && req.Dir == "" {
+		req.Folder = "drafts"
 	}
-	if profile.Project == "" {
-		profile.Project = judgmentDefaultProject
+	req.Status = "draft"
+	proj, err := s.CreateNote(ctx, req)
+	if err != nil {
+		return errProj("draft.create", err)
 	}
-
-	notes, noteErr := judgmentVaultNotes(root)
-	if noteErr != nil {
-		return errorProjection(command, noteErr), noteErr
+	proj.Command, proj.Summary = "draft.create", "Draft note created."
+	return proj, nil
+}
+func (s *Service) DraftList(ctx context.Context, req VaultRequest) (domain.Projection, error) {
+	proj, err := s.ListNotesQuery(ctx, NoteListRequest{VaultPath: req.VaultPath, Status: "draft", Sort: "updated"})
+	if err != nil {
+		return errProj("draft.list", err)
 	}
-	inboxNote, noteErr := judgmentInboxNote(notes, req.NoteRef)
-	if noteErr != nil {
-		return errorProjection(command, noteErr), noteErr
+	proj.Command, proj.Summary = "draft.list", "Draft notes listed."
+	if proj.Facts == nil {
+		proj.Facts = map[string]string{}
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = judgmentDefaultLimit
-	}
-	candidates := judgmentCandidates(notes, inboxNote, limit)
-	if len(candidates) == 0 {
-		cerr := &domain.CommandError{
-			Code:    "judgment_candidates_required",
-			Message: "Inbox judgment requires at least one authorized candidate note",
-			Hint:    "Tag the inbox note (or add related tagged notes) so candidates stay inside the current vault; nothing was sent anywhere",
-		}
-		return errorProjection(command, cerr), cerr
-	}
-	input := inboxjudgment.InboxJudgmentInput{
-		VaultRoot:     root,
-		Principal:     judgmentPrincipal(req.Actor),
-		InboxNoteID:   judgmentNoteID(inboxNote),
-		InboxRevision: inboxNote.ContentDigest,
-		InboxText:     judgmentExcerpt(inboxNote.Body),
-		Candidates:    candidates,
-	}
-	allowed := make([]string, 0, len(candidates)+1)
-	allowed = append(allowed, input.InboxNoteID)
-	for _, candidate := range candidates {
-		allowed = append(allowed, candidate.NoteID)
-	}
-	authorizer := inboxjudgment.VaultJudgmentAuthorizer{VaultRoot: root, AllowedNoteIDs: allowed}
-	limits := inboxjudgment.DefaultInboxJudgmentLimits()
-	limits.MaxCandidates = inboxjudgment.InboxJudgmentDefaultMaxCandidates
-	binding := inboxjudgment.InboxJudgmentBinding{
-		TransportProvider:  judgmentTransportProvider(executionProfile.Provider),
-		Mode:               gate.Mode,
-		Model:              executionProfile.Model,
-		AdapterVersion:     judgmentAdapterVersion(executionProfile.Provider),
-		QuestionSetID:      inboxjudgment.InboxJudgmentQuestionSetID,
-		QuestionSetVersion: inboxjudgment.InboxJudgmentQuestionSetVersion,
-		QuestionSetDigest:  inboxjudgment.InboxJudgmentQuestionSetDigest(),
-		PolicyID:           inboxjudgment.InboxJudgmentPolicyID,
-		PolicyVersion:      inboxjudgment.InboxJudgmentPolicyVersion,
-		PolicyDigest:       inboxjudgment.InboxJudgmentPolicyDigest(),
-	}
-	projection, buildErr := inboxjudgment.BuildInboxJudgmentProjection(ctx, binding, authorizer, input, limits)
-	if buildErr != nil {
-		return errorProjection(command, buildErr), buildErr
-	}
-	if req.DryRun {
-		return dryRunInboxJudgmentProjection(projection, inboxNote, gate.Mode), nil
-	}
-
-	attemptID, attemptErr := judgmentAttemptID(req.AttemptID, projection.Digest)
-	if attemptErr != nil {
-		return errorProjection(command, attemptErr), attemptErr
-	}
-	requestID := judgmentRequestID(projection.Digest)
-	store, storeErr := inboxjudgment.OpenReceiptStore(root)
-	if storeErr != nil {
-		cerr := &domain.CommandError{Code: "judgment_receipt_store_unavailable", Message: "Judgment receipt store is unavailable", Hint: "Check vault write permissions for .pinax/api, or run the dry-run preview instead"}
-		return errorProjection(command, cerr), cerr
+	proj.Facts["fact.returned"], proj.Facts["fact.total"], proj.Facts["fact.filter.status"] = proj.Facts["returned"], proj.Facts["total"], "draft"
+	proj.Actions = []domain.Action{act("Promote draft", "pinax draft promote <note_id>")}
+	return proj, nil
+}
+func (s *Service) DraftShow(ctx context.Context, req ShowNoteRequest) (domain.Projection, error) {
+	return s.showLifecycleNote(ctx, req, "draft.show", acts("Promote draft", "pinax draft promote <note_id>", "Discard draft", "pinax draft discard <note_id>"))
+}
+func (s *Service) DraftPromote(ctx context.Context, req DraftPromoteRequest) (domain.Projection, error) {
+	return s.transitionNoteLifecycle(ctx, req.VaultPath, req.NoteRef, trimmedOr(req.Status, "active"), "", req.Folder, req.Kind, req.Yes, req.DryRun, "draft.promote", "Draft note promoted.")
+}
+func (s *Service) DraftArchive(ctx context.Context, req NoteMutationRequest) (domain.Projection, error) {
+	return s.transitionNoteLifecycle(ctx, req.VaultPath, req.NoteRef, "archived", "", "", "", req.Yes, req.DryRun, "draft.archive", "Draft note archived.")
+}
+func (s *Service) DraftDiscard(ctx context.Context, req NoteMutationRequest) (domain.Projection, error) {
+	return s.transitionNoteLifecycle(ctx, req.VaultPath, req.NoteRef, "discarded", "", "", "", req.Yes, req.DryRun, "draft.discard", "Draft note discarded.")
+}
+func (s *Service) InboxShow(ctx context.Context, req ShowNoteRequest) (domain.Projection, error) {
+	return s.showLifecycleNote(ctx, req, "inbox.show", acts("Triage/promote", "pinax inbox promote <note_id> --to <active|draft>", "Discard inbox item", "pinax inbox discard <note_id>"))
+}
+func (s *Service) InboxPromote(ctx context.Context, req InboxPromoteRequest) (domain.Projection, error) {
+	return s.transitionNoteLifecycle(ctx, req.VaultPath, req.NoteRef, trimmedOr(req.To, "active"), req.Group, req.Folder, req.Kind, req.Yes, req.DryRun, "inbox.promote", "Inbox note promoted.")
+}
+func (s *Service) InboxDiscard(ctx context.Context, req NoteMutationRequest) (domain.Projection, error) {
+	return s.transitionNoteLifecycle(ctx, req.VaultPath, req.NoteRef, "discarded", "", "", "", req.Yes, req.DryRun, "inbox.discard", "Inbox note discarded.")
+}
+func runRemoteOp(ctx context.Context, root string, createReq operation.CreateRequest, h remoteOpHooks) (domain.Projection, error) {
+	store, err := operation.Open(root)
+	if err != nil {
+		return operationErrorProjection(h.capabilityID, err)
 	}
 	defer func() { _ = store.Close() }()
-
-	authorize := judgmentSourceAuthorizer(profile.Project, allowed)
-	bridge, bridgeErr := inboxjudgment.NewManagedJudgmentSDKBridge(providers.Options{
-		Profile:     executionProfile,
-		Credentials: providers.Resolver{Environment: os.LookupEnv},
-		Authorize:   authorize,
-	}, store)
-	if bridgeErr != nil {
-		cerr := judgmentCommandError(bridgeErr)
-		return errorProjection(command, cerr), cerr
-	}
-	if bridge == nil {
-		cerr := &domain.CommandError{Code: "judgment_not_enabled", Message: "Judgment profile is disabled", Hint: "Enable the explicit execution profile or keep judgment.mode=off"}
-		return errorProjection(command, cerr), cerr
-	}
-	caps, capsErr := bridge.DescribeCapabilities(ctx)
-	if capsErr != nil {
-		cerr := judgmentCommandError(capsErr)
-		return errorProjection(command, cerr), cerr
-	}
-	consumer, consumerErr := gate.Assemble(inboxjudgment.InboxJudgmentOptions{
-		ProjectID:      profile.Project,
-		RequestID:      requestID,
-		AttemptID:      attemptID,
-		Model:          executionProfile.Model,
-		AdapterVersion: caps.AdapterVersion,
-		Transport:      bridge,
-		Capabilities:   caps,
-		Authorizer:     authorizer,
-		Limits:         limits,
-		ReviewRefs:     []string{stableNoteRef(inboxNote)},
-	})
-	if consumerErr != nil {
-		cerr := judgmentCommandError(consumerErr)
-		return errorProjection(command, cerr), cerr
-	}
-	outcome, evaluateErr := consumer.Evaluate(ctx, input)
-	if evaluateErr != nil {
-		cerr := judgmentCommandError(evaluateErr)
-		return errorProjection(command, cerr), cerr
-	}
-	return inboxJudgmentOutcomeProjection(outcome, inboxNote, gate.Mode, profile, requestID, attemptID, len(candidates))
-}
-
-// judgmentGateFor 读取 vault 配置里的实验开关并 fail-fast 校验组合。
-// app 层自己读取配置，使 CLI、REST 与 RPC 三种入口共享同一门。
-func judgmentGateFor(root string) (inboxjudgment.ExperimentalJudgmentGate, *domain.CommandError) {
-	paths := pinaxconfig.ResolvePaths(pinaxconfig.PathOptions{VaultPath: root})
-	result, err := pinaxconfig.Load(pinaxconfig.LoadOptions{VaultPath: root, UserConfigPath: paths.User, ProjectConfigPath: paths.Project})
+	created, err := store.CreateAccepted(ctx, createReq)
 	if err != nil {
-		return inboxjudgment.ExperimentalJudgmentGate{}, &domain.CommandError{Code: "config_invalid", Message: "Judgment switch configuration is invalid", Hint: "Run pinax config doctor --json and fix judgment.enabled/judgment.mode"}
+		return operationErrorProjection(h.capabilityID, err)
 	}
-	gate := inboxjudgment.ExperimentalJudgmentGate{Enabled: result.Config.Judgment.Enabled, Mode: result.Config.Judgment.Mode}
-	if err := gate.Validate(); err != nil {
-		return gate, &domain.CommandError{Code: "config_invalid", Message: "Judgment switch configuration is invalid", Hint: "Set judgment.enabled=true with judgment.mode=shadow or assist, or keep judgment.mode=off"}
+	if created.Replay && !created.RetryClaimed && created.Operation.Status != operation.StatusAccepted {
+		return h.fromRow(created.Operation, true)
 	}
-	return gate, nil
-}
-
-func judgmentVaultNotes(root string) ([]domain.Note, *domain.CommandError) {
-	notes, err := scanNotes(root)
-	if err != nil {
-		var cerr *domain.CommandError
-		if errors.As(err, &cerr) {
-			return nil, cerr
-		}
-		return nil, &domain.CommandError{Code: "vault_scan_failed", Message: "Vault notes could not be scanned for judgment", Hint: "Run pinax vault doctor --json and retry"}
-	}
-	return ordinaryNotes(notes), nil
-}
-
-func judgmentInboxNote(notes []domain.Note, ref string) (domain.Note, *domain.CommandError) {
-	if strings.TrimSpace(ref) != "" {
-		note, err := resolveNoteRef(notes, ref)
-		if err != nil {
-			return domain.Note{}, &domain.CommandError{Code: "note_not_found", Message: "The selected inbox note is missing or ambiguous", Hint: "Run pinax inbox list --json and pass a stable note reference"}
-		}
-		if !isDailyIntakeNote(note) {
-			return domain.Note{}, &domain.CommandError{Code: "note_not_inbox", Message: "Inbox judgment only evaluates pending inbox or unclassified index notes", Hint: "Pick a note from pinax inbox review"}
-		}
-		return note, nil
-	}
-	for _, note := range notes {
-		if isDailyIntakeNote(note) {
-			return note, nil
-		}
-	}
-	return domain.Note{}, &domain.CommandError{Code: "no_pending_inbox_note", Message: "There is no pending inbox note to judge", Hint: "Capture a note with pinax inbox capture, or pass an explicit note reference"}
-}
-
-// judgmentCandidates 复用已有确定性证据：共享 tag 的笔记与内容 digest 全等
-// 的重复笔记。它不猜测语义关联，也不把候选顺序当成模型结论。
-func judgmentCandidates(notes []domain.Note, inbox domain.Note, limit int) []inboxjudgment.InboxJudgmentCandidate {
-	if limit <= 0 {
-		limit = judgmentDefaultLimit
-	}
-	if limit > inboxjudgment.InboxJudgmentDefaultMaxCandidates {
-		limit = inboxjudgment.InboxJudgmentDefaultMaxCandidates
-	}
-	inboxID := judgmentNoteID(inbox)
-	tags := map[string]bool{}
-	for _, tag := range inbox.Tags {
-		if value := strings.TrimSpace(tag); value != "" {
-			tags[value] = true
-		}
-	}
-	type ranked struct {
-		note     domain.Note
-		exact    bool
-		overlap  int
-		position int
-	}
-	items := make([]ranked, 0, len(notes))
-	for index, note := range notes {
-		if note.Path == inbox.Path || note.ContentDigest == "" {
-			continue
-		}
-		if judgmentNoteID(note) == inboxID {
-			continue
-		}
-		overlap := 0
-		for _, tag := range note.Tags {
-			if tags[strings.TrimSpace(tag)] {
-				overlap++
+	opID := createReq.OperationID
+	plan, planErr := h.preflight()
+	if planErr != nil {
+		if !created.RetryClaimed {
+			if _, aErr := store.StartApplying(ctx, opID); aErr != nil {
+				if cur, gErr := store.Get(ctx, opID); gErr == nil {
+					return h.fromRow(cur, true)
+				}
+				return operationErrorProjection(h.capabilityID, aErr)
 			}
 		}
-		exact := inbox.ContentDigest != "" && note.ContentDigest == inbox.ContentDigest
-		if overlap == 0 && !exact {
-			continue
+		if row, cErr := store.CompleteFailed(ctx, opID, operation.Outcome{ErrorCode: domain.ErrorCode(planErr), ErrorMessage: h.preflightMsg, Retryable: h.retryableErr != nil && h.retryableErr(planErr), ReplaySafe: true}); cErr == nil {
+			addOperationFacts(&plan, row, false)
 		}
-		items = append(items, ranked{note: note, exact: exact, overlap: overlap, position: index})
+		return plan, planErr
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].exact != items[j].exact {
-			return items[i].exact
-		}
-		if items[i].overlap != items[j].overlap {
-			return items[i].overlap > items[j].overlap
-		}
-		return items[i].position < items[j].position
-	})
-	if len(items) > limit {
-		items = items[:limit]
+	preparedJSON, err := h.marshalPrepared(plan)
+	if err != nil {
+		return operationErrorProjection(h.capabilityID, err)
 	}
-	candidates := make([]inboxjudgment.InboxJudgmentCandidate, 0, len(items))
-	for index, item := range items {
-		candidates = append(candidates, inboxjudgment.InboxJudgmentCandidate{
-			CandidateID:    judgmentNoteID(item.note),
-			NoteID:         judgmentNoteID(item.note),
-			SourceRevision: item.note.ContentDigest,
-			SourceDigest:   item.note.ContentDigest,
-			InlineText:     judgmentExcerpt(item.note.Body),
-			BaselineRank:   index + 1,
-		})
-	}
-	return candidates
-}
-
-func judgmentNoteID(note domain.Note) string {
-	if id := strings.TrimSpace(note.ID); id != "" {
-		return id
-	}
-	return stableNoteRef(note)
-}
-
-func judgmentExcerpt(text string) string {
-	trimmed := strings.TrimSpace(text)
-	runes := []rune(trimmed)
-	if len(runes) <= judgmentMaxExcerptRunes {
-		return trimmed
-	}
-	return string(runes[:judgmentMaxExcerptRunes])
-}
-
-func judgmentPrincipal(actor string) string {
-	if value := strings.TrimSpace(actor); value != "" {
-		return value
-	}
-	return "owner:local"
-}
-
-// judgmentRequestID 把投影 digest 绑定成稳定 request 身份：同一输入与同一
-// profile 的重跑落在同一 request 上，因此未知结果只会复用原回执。
-func judgmentRequestID(projectionDigest string) string {
-	digest := strings.TrimPrefix(projectionDigest, "sha256:")
-	if len(digest) > 40 {
-		digest = digest[:40]
-	}
-	if digest == "" {
-		digest = "unbound"
-	}
-	return "judgment-" + digest
-}
-
-// judgmentAttemptID 默认复用原 attempt；显式传入才创建新 attempt，让“再次
-// 提交”成为用户可见的决定，而不是自动重试。
-func judgmentAttemptID(explicit, projectionDigest string) (string, *domain.CommandError) {
-	if strings.TrimSpace(explicit) != "" {
-		if !judgmentAttemptPattern.MatchString(strings.TrimSpace(explicit)) {
-			return "", &domain.CommandError{Code: "invalid_attempt_id", Message: "Judgment attempt id is not a valid opaque reference", Hint: "Use letters, digits, dot, dash, colon or underscore, starting with a letter or digit"}
-		}
-		return strings.TrimSpace(explicit), nil
-	}
-	digest := strings.TrimPrefix(projectionDigest, "sha256:")
-	if len(digest) > 16 {
-		digest = digest[:16]
-	}
-	if digest == "" {
-		digest = "unbound"
-	}
-	return "judgment-" + digest + "-a1", nil
-}
-
-// judgmentSourceAuthorizer 在 SDK 分发前复核 owner 作用域与 source 授权：
-// 只有本次投影里已授权的 inbox 笔记与候选可以离开发起进程。
-func judgmentSourceAuthorizer(project string, allowed []string) func(context.Context, *judgment.Request) error {
-	permitted := make(map[string]bool, len(allowed))
-	for _, id := range allowed {
-		permitted["inbox:"+id] = true
-		permitted["note:"+id] = true
-	}
-	return func(_ context.Context, request *judgment.Request) error {
-		if request == nil {
-			return errors.New("judgment_request_missing")
-		}
-		if request.Scope.OwnerID == nil || *request.Scope.OwnerID != judgmentOwner {
-			return errors.New("judgment_owner_scope_denied")
-		}
-		if request.Scope.ProjectID != nil && project != "" && *request.Scope.ProjectID != project {
-			return errors.New("judgment_project_scope_denied")
-		}
-		for _, source := range request.Sources {
-			if !permitted[source.SourceID] {
-				return errors.New("judgment_source_scope_denied")
+	applying := created.Operation
+	if !created.RetryClaimed {
+		if applying, err = store.StartApplyingWithOutcome(ctx, opID, operation.Outcome{Result: preparedJSON}); err != nil {
+			if operation.IsCode(err, operation.CodeIllegalTransition) {
+				if cur, gErr := store.Get(ctx, opID); gErr == nil {
+					return h.fromRow(cur, true)
+				}
 			}
+			return operationErrorProjection(h.capabilityID, err)
 		}
-		return nil
 	}
-}
-
-func (p InboxJudgmentProfile) executionProfile() (providers.ExecutionProfile, *domain.CommandError) {
-	revision := p.Revision
-	if revision == 0 {
-		revision = 1
-	}
-	profile := providers.ExecutionProfile{
-		ID:         p.ID,
-		Revision:   revision,
-		Provider:   p.Provider,
-		Model:      p.Model,
-		Enabled:    true,
-		Credential: providers.CredentialBinding{Source: p.CredentialSource, Ref: p.CredentialRef, Env: p.CredentialEnv},
-	}
-	if err := profile.Validate(); err != nil {
-		return providers.ExecutionProfile{}, &domain.CommandError{Code: "judgment_profile_invalid", Message: "Judgment execution profile selection is not a supported reference set", Hint: "Use a supported provider/model pair with an env or shared credential reference; secrets never belong in configuration"}
-	}
-	return profile, nil
-}
-
-func judgmentTransportProvider(provider string) string {
-	switch provider {
-	case "openai_decisions":
-		return "openai"
-	case "typesafe":
-		return "typesafe"
-	case "openrouter":
-		return "openrouter"
-	default:
-		return provider
-	}
-}
-
-func judgmentAdapterVersion(provider string) string {
-	switch provider {
-	case "openai_decisions":
-		return "openai-decisions-sdk-0.2.0"
-	case "typesafe":
-		return "typesafe-judgment"
-	case "openrouter":
-		return "openrouter-decisions"
-	default:
-		return provider
-	}
-}
-
-// judgmentCommandError 把判断边界的稳定错误码映射成 CLI envelope 错误。
-// 未知结果保留 reconcile 语义，不伪装成“没有建议”。
-func judgmentCommandError(err error) *domain.CommandError {
-	var transportErr *inboxjudgment.JudgmentTransportError
-	if errors.As(err, &transportErr) {
-		code := transportErr.Code
-		if code == "" {
-			code = inboxjudgment.JudgmentCodeUnavailable
+	markReconcile := func(proj *domain.Projection, outcome operation.Outcome) {
+		if row, rErr := store.RequireReconcile(ctx, opID, outcome); rErr == nil {
+			addOperationFacts(proj, row, false)
+		} else {
+			addOperationFacts(proj, applying, false)
 		}
-		return &domain.CommandError{Code: code, Message: "Judgment provider call did not complete", Hint: judgmentErrorHint(code)}
 	}
-	var cerr *domain.CommandError
-	if errors.As(err, &cerr) {
-		return cerr
-	}
-	return &domain.CommandError{Code: "judgment_unavailable", Message: "Inbox judgment is unavailable", Hint: "Check the local judgment profile and provider readiness; the vault and the original review flow are unchanged"}
-}
-
-func judgmentErrorHint(code string) string {
-	switch code {
-	case inboxjudgment.JudgmentCodeOutcomeUnknown:
-		return "The original attempt is unresolved: reconcile the recorded receipt first and pass an explicit --attempt only after confirming the provider side"
-	case inboxjudgment.JudgmentCodeUnauthorized:
-		return "Check the owner scope and the explicit execution profile; judgment never falls back to another credential"
-	case inboxjudgment.JudgmentCodeRateLimited:
-		return "Wait for the provider budget to reset; the original attempt was not submitted"
-	case inboxjudgment.JudgmentCodeInvalidRequest, inboxjudgment.JudgmentCodeUnsupportedCapability:
-		return "Adjust the explicit selection or the bounded candidate set; nothing was written to the vault"
-	case inboxjudgment.JudgmentCodeInvalidResponse:
-		return "The stored or returned result failed validation; keep the original review flow and do not resubmit"
-	default:
-		return "The provider boundary is unavailable; the original review flow stays authoritative"
-	}
-}
-
-func dormantInboxJudgmentProjection() domain.Projection {
-	projection := domain.NewProjection(InboxJudgmentCommand, "Experimental inbox judgment is off; the original inbox review flow is authoritative.")
-	projection.Facts["judgment_mode"] = inboxjudgment.InboxJudgmentModeOff
-	projection.Facts["judgment_status"] = inboxjudgment.InboxJudgmentStatusOff
-	projection.Facts["provider_dispatch"] = "none"
-	projection.Facts["credential_reads"] = "none"
-	projection.Facts["writes"] = "false"
-	projection.Actions = []domain.Action{{Name: "Review inbox notes", Command: "pinax inbox review --json"}}
-	return projection
-}
-
-func dryRunInboxJudgmentProjection(projection inboxjudgment.InboxJudgmentProjection, inbox domain.Note, mode string) domain.Projection {
-	result := domain.NewProjection(InboxJudgmentCommand, "Deterministic inbox judgment projection built; no provider call and no credential read.")
-	result.Facts["judgment_mode"] = mode
-	result.Facts["judgment_status"] = "planned"
-	result.Facts["provider_dispatch"] = "none"
-	result.Facts["credential_reads"] = "none"
-	result.Facts["writes"] = "false"
-	result.Facts["inbox_ref"] = stableNoteRef(inbox)
-	result.Facts["candidates"] = strconv.Itoa(len(projection.Candidates))
-	result.Facts["projection_digest"] = projection.Digest
-	result.Facts["deterministic_findings"] = strconv.Itoa(len(projection.Deterministic))
-	result.Data = projection
-	result.Actions = []domain.Action{{Name: "Evaluate for real", Command: fmt.Sprintf("pinax inbox judgment --note %s --json", shellQuote(stableNoteRef(inbox)))}}
-	return result
-}
-
-func inboxJudgmentOutcomeProjection(outcome inboxjudgment.InboxJudgmentOutcome, inbox domain.Note, mode string, profile InboxJudgmentProfile, requestID, attemptID string, candidateCount int) (domain.Projection, error) {
-	if outcome.Suggestion != nil {
-		handoff, err := outcome.Suggestion.ReviewHandoff(outcome.Evidence, []string{stableNoteRef(inbox)})
-		if err != nil {
-			return errorProjection(InboxJudgmentCommand, err), err
+	proj, applyErr := h.apply(plan)
+	if applyErr != nil {
+		if h.retryableErr != nil && h.retryableErr(applyErr) {
+			if row, cErr := store.CompleteFailed(ctx, opID, operation.Outcome{Result: preparedJSON, ErrorCode: domain.ErrorCode(applyErr), ErrorMessage: h.failMsg, Retryable: true, ReplaySafe: true}); cErr == nil {
+				addOperationFacts(&proj, row, false)
+			}
+		} else {
+			markReconcile(&proj, operation.Outcome{Result: preparedJSON, ErrorCode: string(operation.CodeReconcileRequired), ErrorMessage: h.applyMsg})
 		}
-		projection, err := handoff.Projection()
-		if err != nil {
-			return errorProjection(InboxJudgmentCommand, err), err
-		}
-		projection.Facts["judgment_mode"] = mode
-		projection.Facts["judgment_status"] = outcome.Status
-		projection.Facts["provider_dispatch"] = "completed"
-		projection.Facts["inbox_ref"] = stableNoteRef(inbox)
-		projection.Facts["candidates"] = strconv.Itoa(candidateCount)
-		projection.Facts["model"] = profile.Model
-		projection.Facts["request_id"] = requestID
-		projection.Facts["attempt_id"] = attemptID
-		projection.Facts["writes"] = "false"
-		return projection, nil
+		return proj, applyErr
 	}
-	projection := domain.NewProjection(InboxJudgmentCommand, "Inbox judgment produced no suggestion; the original inbox review flow stays authoritative.")
-	projection.Status = "partial"
-	projection.Facts["judgment_mode"] = mode
-	projection.Facts["judgment_status"] = outcome.Status
-	projection.Facts["provider_dispatch"] = judgmentDispatchFact(outcome.Evidence)
-	projection.Facts["inbox_ref"] = stableNoteRef(inbox)
-	projection.Facts["candidates"] = strconv.Itoa(candidateCount)
-	projection.Facts["model"] = profile.Model
-	projection.Facts["request_id"] = requestID
-	projection.Facts["attempt_id"] = attemptID
-	projection.Facts["reason_code"] = outcome.Evidence.ReasonCode
-	projection.Facts["submission_state"] = outcome.Evidence.SubmissionState
-	projection.Facts["retry_class"] = outcome.Evidence.RetryClass
-	projection.Facts["writes"] = "false"
-	projection.Warnings = append(projection.Warnings, domain.ProjectionWarning{
-		Code:    judgmentWarningCode(outcome.Evidence),
-		Message: "Inbox judgment did not produce an adoptable suggestion",
-		Hint:    "Reconcile the original attempt before retrying; do not resubmit automatically",
+	outcome, ok := h.buildOutcome(proj)
+	if !ok {
+		markReconcile(&proj, operation.Outcome{Result: preparedJSON, ErrorCode: string(operation.CodeReconcileRequired), ErrorMessage: h.completeMsg})
+		return proj, nil
+	}
+	completed, err := store.CompleteSucceeded(ctx, opID, outcome)
+	if err != nil {
+		outcome.ErrorCode, outcome.ErrorMessage = string(operation.CodeReconcileRequired), h.completeMsg
+		markReconcile(&proj, outcome)
+		return operationStoreFailureProjection(h.capabilityID, proj, opID)
+	}
+	addOperationFacts(&proj, completed, false)
+	return proj, nil
+}
+func buildRemoteCreateReq(root, capID, revBefore string, id RemoteOperationIdentity, digestPayload map[string]any) (operation.CreateRequest, error) {
+	pDig, sDig := strings.TrimSpace(id.Access.PrincipalDigest), strings.TrimSpace(id.Access.ScopeDigest)
+	if id.Access.OwnerLocal {
+		pDig, sDig = operation.IdentityDigest("pinax-owner", "local"), operation.IdentityDigest("pinax-vault", root)
+	}
+	reqDig, err := operation.CanonicalDigest(digestPayload)
+	if err != nil {
+		return operation.CreateRequest{}, err
+	}
+	cr := operation.CreateRequest{OperationID: strings.TrimSpace(id.OperationID), IdempotencyKey: strings.TrimSpace(id.IdempotencyKey), CapabilityID: capID, BindingID: strings.TrimSpace(id.BindingID), PrincipalDigest: pDig, ScopeDigest: sDig, RequestDigest: reqDig, RevisionBefore: strings.TrimSpace(revBefore)}
+	return cr, operation.ValidateCreateRequest(cr)
+}
+func (s *Service) InboxCaptureRemote(ctx context.Context, req CreateNoteRequest, id RemoteOperationIdentity) (domain.Projection, error) {
+	if req.DryRun {
+		proj, err := s.InboxCapture(ctx, req)
+		setNonEmptyFacts(proj.Facts, "operation_status", "planned", "remote_write", "false", "idempotent_replay", "false")
+		return proj, err
+	}
+	if strings.TrimSpace(id.OperationID) == "" && strings.TrimSpace(id.IdempotencyKey) == "" {
+		return s.InboxCapture(ctx, req)
+	}
+	root, err := cleanVaultPath(req.VaultPath)
+	if err != nil {
+		return errProj(inboxCaptureCapabilityID, err)
+	}
+	req.VaultPath = root
+	cr, err := buildRemoteCreateReq(root, inboxCaptureCapabilityID, "", id, map[string]any{"capability_id": inboxCaptureCapabilityID, "binding_id": strings.TrimSpace(id.BindingID), "title": strings.TrimSpace(req.Title), "body": req.Body, "tags": append([]string(nil), req.Tags...), "slug": strings.TrimSpace(req.Slug)})
+	if err != nil {
+		return operationErrorProjection(inboxCaptureCapabilityID, err)
+	}
+	resOf := func(p domain.Projection) inboxOperationResult {
+		return inboxOperationResult{Path: trimmedOr(p.Facts["path"], p.Facts["planned_path"]), PlannedPath: trimmedOr(p.Facts["planned_path"], p.Facts["path"]), NoteID: p.Facts["note_id"], RecordEventID: p.Facts["record_event_id"], LedgerSeq: p.Facts["ledger_seq"]}
+	}
+	return runRemoteOp(ctx, root, cr, remoteOpHooks{
+		capabilityID: inboxCaptureCapabilityID, preflightMsg: "Inbox capture validation failed", applyMsg: "Inbox capture outcome requires evidence inspection", completeMsg: "Inbox capture completion requires reconciliation",
+		preflight:       func() (domain.Projection, error) { r := req; r.DryRun = true; return s.InboxCapture(ctx, r) },
+		marshalPrepared: func(p domain.Projection) ([]byte, error) { return json.Marshal(resOf(p)) },
+		apply: func(p domain.Projection) (domain.Projection, error) {
+			prep, r := resOf(p), req
+			r.PlannedPath, r.ObjectID, r.RecordIdempotencyKey, r.RecordEvidence = prep.PlannedPath, prep.NoteID, "operation:"+strings.TrimSpace(cr.OperationID), []string{"operation_id=" + cr.OperationID}
+			return s.InboxCapture(ctx, r)
+		},
+		buildOutcome: func(p domain.Projection) (operation.Outcome, bool) {
+			res := resOf(p)
+			rj, _ := json.Marshal(res)
+			rcj, _ := json.Marshal(inboxOperationReceipt{NoteID: res.NoteID, Path: res.Path, RecordEventID: res.RecordEventID, Proof: "record_event"})
+			return operation.Outcome{Result: rj, Receipt: rcj, ReceiptRef: "record:" + res.RecordEventID, ResourceRef: "pinax://note/" + res.NoteID, RevisionAfter: "record:" + res.RecordEventID}, true
+		},
+		fromRow: func(row operation.OperationRow, replay bool) (domain.Projection, error) {
+			var r inboxOperationResult
+			_ = json.Unmarshal(row.ResultJSON, &r)
+			return operationRowProjection(inboxCaptureCapabilityID, "Inbox capture", row, replay, "path", r.Path, "planned_path", r.PlannedPath, "note_id", r.NoteID, "record_event_id", r.RecordEventID, "ledger_seq", r.LedgerSeq)
+		},
 	})
-	projection.Actions = []domain.Action{
-		{Name: "Reconcile original attempt", Command: "pinax inbox judgment --attempt <explicit-new-attempt>"},
-		{Name: "Review inbox notes", Command: "pinax inbox review --json"},
-	}
-	projection.Data = outcome.Evidence
-	return projection, nil
 }
-
-func judgmentDispatchFact(evidence inboxjudgment.InboxJudgmentEvidence) string {
-	switch evidence.SubmissionState {
-	case inboxjudgment.JudgmentSubmissionNotSubmitted:
-		return "not_submitted"
-	case inboxjudgment.JudgmentSubmissionSubmitted:
-		return "submitted"
-	case inboxjudgment.JudgmentSubmissionUnknown:
-		return "unknown"
-	default:
-		return "unknown"
+func (s *Service) RenameFolderRemote(ctx context.Context, req FolderOperationRequest, id RemoteOperationIdentity) (domain.Projection, error) {
+	if req.DryRun {
+		proj, err := s.RenameFolder(ctx, req)
+		setNonEmptyFacts(proj.Facts, "operation_status", "planned", "remote_write", "false", "idempotent_replay", "false")
+		return proj, err
 	}
+	if strings.TrimSpace(id.OperationID) == "" && strings.TrimSpace(id.IdempotencyKey) == "" {
+		return s.RenameFolder(ctx, req)
+	}
+	root, err := cleanVaultPath(req.VaultPath)
+	if err != nil {
+		return errProj(folderRenameCapabilityID, err)
+	}
+	req.VaultPath = root
+	if strings.TrimSpace(req.ExpectedRevision) == "" {
+		return cmdErrProj(folderRenameCapabilityID, "expected_revision_required", "Remote folder rename requires expected_revision", "Run folder rename with --dry-run and reuse revision_before")
+	}
+	src, pErr := validateVaultFolderPath(req.Path)
+	if pErr != nil {
+		return errProj(folderRenameCapabilityID, pErr)
+	}
+	dst, pErr := validateVaultFolderPath(req.TargetPath)
+	if pErr != nil {
+		return errProj(folderRenameCapabilityID, pErr)
+	}
+	req.Path, req.TargetPath = src, dst
+	cr, err := buildRemoteCreateReq(root, folderRenameCapabilityID, req.ExpectedRevision, id, map[string]any{"capability_id": folderRenameCapabilityID, "binding_id": strings.TrimSpace(id.BindingID), "source_path": src, "target_path": dst, "expected_revision": strings.TrimSpace(req.ExpectedRevision)})
+	if err != nil {
+		return operationErrorProjection(folderRenameCapabilityID, err)
+	}
+	fromRow := func(row operation.OperationRow, replay bool) (domain.Projection, error) {
+		var r folderOperationResult
+		_ = json.Unmarshal(row.ResultJSON, &r)
+		return operationRowProjection(folderRenameCapabilityID, "Folder rename", row, replay, "folder_path", r.SourcePath, "target_path", r.TargetPath, "snapshot_id", r.SnapshotID, "revision_before", r.RevisionBefore, "revision_after", r.RevisionAfter, "updated_notes", r.UpdatedNotes)
+	}
+	if existingStore, eErr := operation.OpenExisting(root); eErr == nil {
+		ex, found, fErr := existingStore.FindReplay(ctx, cr)
+		_ = existingStore.Close()
+		if fErr != nil {
+			return operationErrorProjection(folderRenameCapabilityID, fErr)
+		}
+		if found && !operation.RetryableReplay(ex.Operation) && ex.Operation.Status != operation.StatusAccepted {
+			return fromRow(ex.Operation, true)
+		}
+	} else if !operation.IsCode(eErr, operation.CodeNotFound) {
+		return operationErrorProjection(folderRenameCapabilityID, eErr)
+	}
+	snapID := latestVersionSnapshotID(root)
+	if snapID == "" {
+		return folderSnapshotRequiredProjection(folderRenameCapabilityID, root)
+	}
+	if fresh, _, err := pinaxversion.InspectSnapshotFreshness(ctx, root, snapID); err != nil {
+		return errProj(folderRenameCapabilityID, err)
+	} else if !fresh {
+		return cmdErrProj(folderRenameCapabilityID, "snapshot_required", "Remote folder rename requires a fresh version snapshot matching current vault content", fmt.Sprintf("pinax version snapshot --vault %s --message %s", shellQuote(root), shellQuote("fresh snapshot before remote folder rename")))
+	}
+	return runRemoteOp(ctx, root, cr, remoteOpHooks{
+		capabilityID: folderRenameCapabilityID, failMsg: "Folder rename revision changed before apply", preflightMsg: "Folder rename preflight failed", applyMsg: "Folder rename outcome requires evidence inspection", completeMsg: "Folder rename completion requires reconciliation",
+		preflight: func() (domain.Projection, error) {
+			r := req
+			r.DryRun, r.Yes = true, false
+			return s.RenameFolder(ctx, r)
+		},
+		marshalPrepared: func(p domain.Projection) ([]byte, error) { return json.Marshal(folderResultFromProjection(p)) },
+		apply:           func(domain.Projection) (domain.Projection, error) { return s.RenameFolder(ctx, req) },
+		retryableErr:    func(e error) bool { return domain.ErrorCode(e) == "revision_conflict" },
+		buildOutcome: func(p domain.Projection) (operation.Outcome, bool) {
+			res := folderResultFromProjection(p)
+			if res.RevisionAfter == "" {
+				return operation.Outcome{}, false
+			}
+			rj, _ := json.Marshal(res)
+			rcj, _ := json.Marshal(folderOperationReceipt{SourcePath: res.SourcePath, TargetPath: res.TargetPath, SnapshotID: res.SnapshotID, RevisionBefore: res.RevisionBefore, RevisionAfter: res.RevisionAfter, Proof: "filesystem_and_registry"})
+			return operation.Outcome{Result: rj, Receipt: rcj, ReceiptRef: "folder-revision:" + strings.TrimPrefix(strings.TrimSpace(res.RevisionAfter), "sha256:"), ResourceRef: "pinax://folder/" + res.TargetPath, RevisionAfter: res.RevisionAfter}, true
+		},
+		fromRow: fromRow,
+	})
 }
-
-func judgmentWarningCode(evidence inboxjudgment.InboxJudgmentEvidence) string {
-	if evidence.ReasonCode != "" {
-		return evidence.ReasonCode
+func folderRenameRevision(root, sourcePath, targetPath string) (string, string, error) {
+	vh, err := versionVaultHash(root)
+	if err != nil {
+		return "", "", err
 	}
-	return evidence.Status
+	reg, err := loadFolderRegistry(root)
+	if err != nil {
+		return "", "", err
+	}
+	snapID := latestVersionSnapshotID(root)
+	dig, err := operation.CanonicalDigest(map[string]any{"capability_id": folderRenameCapabilityID, "source_path": sourcePath, "target_path": targetPath, "snapshot_id": snapID, "vault_hash": vh, "folder_registry": reg})
+	return dig, snapID, err
+}
+func folderResultFromProjection(p domain.Projection) folderOperationResult {
+	return folderOperationResult{SourcePath: p.Facts["folder_path"], TargetPath: p.Facts["target_path"], SnapshotID: p.Facts["snapshot_id"], RevisionBefore: p.Facts["revision_before"], RevisionAfter: p.Facts["revision_after"], UpdatedNotes: p.Facts["updated_notes"]}
+}
+func operationStoreFailureProjection(command string, existing domain.Projection, opID string) (domain.Projection, error) {
+	e := cmdErr("operation_store_unavailable", "Operation completion could not be persisted", "Run pinax operation reconcile "+opID+" --json; do not repeat the mutation")
+	existing.Command, existing.Status, existing.Error = command, "failed", e
+	setNonEmptyFacts(existing.Facts, "operation_id", opID, "reconcile_required", "true")
+	return existing, e
+}
+func operationRowProjection(capID, label string, row operation.OperationRow, replay bool, factPairs ...string) (domain.Projection, error) {
+	proj, _ := okProj(capID, label+" operation is "+string(row.Status)+".", map[string]any{"operation": operation.ViewFromRow(row)}, factPairs...)
+	addOperationFacts(&proj, row, replay)
+	if row.Status == operation.StatusFailed {
+		e := cmdErr(trimmedOr(row.ErrorCode, "operation_failed"), label+" operation failed", "Inspect the operation before creating a new operation identity")
+		proj.Status, proj.Error = "failed", e
+		return proj, e
+	}
+	return proj, nil
+}
+func addOperationFacts(proj *domain.Projection, row operation.OperationRow, replay bool) {
+	if proj == nil {
+		return
+	}
+	setNonEmptyFacts(proj.Facts, "operation_id", row.OperationID, "operation_status", string(row.Status), "idempotent_replay", boolFact(replay), "reconcile_required", boolFact(row.Status == operation.StatusApplying || row.Status == operation.StatusReconcileRequired), "receipt_ref", row.ReceiptRef, "resource_ref", row.ResourceRef)
+	data, ok := proj.Data.(map[string]any)
+	if !ok || data == nil {
+		data = map[string]any{}
+	}
+	data["operation"] = operation.ViewFromRow(row)
+	proj.Data = data
+}
+func (s *Service) inboxReconcileEvidence(ctx context.Context, root string, row operation.OperationRow) (operation.ReconcileEvidence, error) {
+	var p inboxOperationResult
+	if row.CapabilityID != inboxCaptureCapabilityID || len(row.ResultJSON) == 0 || json.Unmarshal(row.ResultJSON, &p) != nil || p.NoteID == "" || p.PlannedPath == "" {
+		return operation.ReconcileEvidence{}, nil
+	}
+	if ev, found, err := records.NewService(root).FindEventByIdempotency(ctx, "operation:"+strings.TrimSpace(row.OperationID)); err != nil {
+		return operation.ReconcileEvidence{}, err
+	} else if found && ev.NoteID == p.NoteID && filepath.ToSlash(ev.Path) == filepath.ToSlash(p.PlannedPath) {
+		rj, _ := json.Marshal(inboxOperationResult{Path: ev.Path, PlannedPath: ev.Path, NoteID: ev.NoteID, RecordEventID: ev.EventID, LedgerSeq: fmt.Sprint(ev.Seq)})
+		rcj, _ := json.Marshal(inboxOperationReceipt{NoteID: ev.NoteID, Path: ev.Path, RecordEventID: ev.EventID, Proof: "record_event"})
+		return operation.ReconcileEvidence{Applied: true, ProofRef: "record:" + ev.EventID, Result: rj, Receipt: rcj, ReceiptRef: "record:" + ev.EventID, ResourceRef: "pinax://note/" + ev.NoteID, RevisionAfter: "record:" + ev.EventID}, nil
+	}
+	path, err := safeJoin(root, p.PlannedPath)
+	if err != nil {
+		return operation.ReconcileEvidence{}, err
+	}
+	content, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return operation.ReconcileEvidence{}, nil
+	}
+	if err != nil || parseNote(p.PlannedPath, string(content)).ID != p.NoteID {
+		return operation.ReconcileEvidence{}, err
+	}
+	rev := hashString(string(content))
+	rj, _ := json.Marshal(inboxOperationResult{Path: p.PlannedPath, PlannedPath: p.PlannedPath, NoteID: p.NoteID})
+	rcj, _ := json.Marshal(inboxOperationReceipt{NoteID: p.NoteID, Path: p.PlannedPath, Proof: "frontmatter_object_id"})
+	return operation.ReconcileEvidence{Applied: true, ProofRef: rev, Result: rj, Receipt: rcj, ReceiptRef: "content:" + strings.TrimPrefix(rev, "sha256:"), ResourceRef: "pinax://note/" + p.NoteID, RevisionAfter: rev}, nil
+}
+func (s *Service) folderReconcileEvidence(_ context.Context, root string, row operation.OperationRow) (operation.ReconcileEvidence, error) {
+	var p folderOperationResult
+	if row.CapabilityID != folderRenameCapabilityID || len(row.ResultJSON) == 0 || json.Unmarshal(row.ResultJSON, &p) != nil || p.SourcePath == "" || p.TargetPath == "" || p.SnapshotID == "" || p.RevisionBefore == "" {
+		return operation.ReconcileEvidence{}, nil
+	}
+	src, sErr := safeJoin(root, p.SourcePath)
+	dst, dErr := safeJoin(root, p.TargetPath)
+	if err := errors.Join(sErr, dErr); err != nil {
+		return operation.ReconcileEvidence{}, err
+	}
+	_, sStatErr := os.Stat(src)
+	if tInfo, tErr := os.Stat(dst); !errors.Is(sStatErr, os.ErrNotExist) || tErr != nil || !tInfo.IsDir() {
+		return operation.ReconcileEvidence{}, nil
+	}
+	reg, err := loadFolderRegistry(root)
+	if err != nil {
+		return operation.ReconcileEvidence{}, err
+	}
+	tReg, sReg := false, false
+	for _, r := range reg.Folders {
+		tReg = tReg || r.Path == p.TargetPath || strings.HasPrefix(r.Path, p.TargetPath+"/")
+		sReg = sReg || r.Path == p.SourcePath || strings.HasPrefix(r.Path, p.SourcePath+"/")
+	}
+	if !tReg || sReg {
+		return operation.ReconcileEvidence{}, nil
+	}
+	revAfter, _, err := folderRenameRevision(root, p.SourcePath, p.TargetPath)
+	if err != nil {
+		return operation.ReconcileEvidence{}, err
+	}
+	p.RevisionAfter = revAfter
+	rj, _ := json.Marshal(p)
+	rcj, _ := json.Marshal(folderOperationReceipt{SourcePath: p.SourcePath, TargetPath: p.TargetPath, SnapshotID: p.SnapshotID, RevisionBefore: p.RevisionBefore, RevisionAfter: revAfter, Proof: "filesystem_and_registry"})
+	return operation.ReconcileEvidence{Applied: true, ProofRef: revAfter, Result: rj, Receipt: rcj, ReceiptRef: "folder-revision:" + strings.TrimPrefix(strings.TrimSpace(revAfter), "sha256:"), ResourceRef: "pinax://folder/" + p.TargetPath, RevisionAfter: revAfter}, nil
 }

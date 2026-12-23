@@ -193,35 +193,10 @@ func (LocalBackend) DiffSummary(_ context.Context, req DiffSummaryRequest) (Diff
 	return DiffSummary{}, readUnavailableError("local", "diff", req.BaseRevision+".."+req.TargetRevision)
 }
 
-type NoneBackend struct{}
-
-func NewNoneBackend() NoneBackend {
-	return NoneBackend{}
-}
-
-func (NoneBackend) Status(_ context.Context, _ StatusRequest) (Status, error) {
-	return Status{Backend: "none", Capabilities: noneCapabilities(), WorktreeState: "unavailable"}, nil
-}
-
-func (NoneBackend) Snapshot(_ context.Context, _ SnapshotRequest) (Snapshot, error) {
-	return Snapshot{}, &domain.CommandError{Code: domain.ErrorCodeVersionReadUnavailable, Message: "当前 version backend 不支持创建 snapshot", Hint: "切换到 local backend 后重试"}
-}
-
-func (NoneBackend) ChangedSince(_ context.Context, req ChangedSinceRequest) ([]ChangedPath, error) {
-	return nil, changedPathsUnavailableError("none", req.SinceRevision)
-}
-
-func (NoneBackend) ReadFile(_ context.Context, req ReadFileRequest) (VersionedFile, error) {
-	return VersionedFile{}, readUnavailableError("none", req.Path, req.Revision)
-}
-
-func (NoneBackend) DiffSummary(_ context.Context, req DiffSummaryRequest) (DiffSummary, error) {
-	return DiffSummary{}, readUnavailableError("none", "diff", req.BaseRevision+".."+req.TargetRevision)
-}
+func noneCapabilities() Capabilities { return Capabilities{} }
 
 func changedPathsUnavailableError(backend, _ string) error {
-	hint := "backend " + backend + " 不支持 changed-since；可运行 pinax version status 查看能力"
-	return &domain.CommandError{Code: domain.ErrorCodeVersionChangedPathsUnavailable, Message: "当前 version backend 不支持 changed paths 查询", Hint: hint}
+	return &domain.CommandError{Code: domain.ErrorCodeVersionChangedPathsUnavailable, Message: "当前 version backend 不支持 changed paths 查询", Hint: "backend " + backend + " 不支持 changed-since；可运行 pinax version status 查看能力"}
 }
 
 func readUnavailableError(backend, path, _ string) error {
@@ -229,52 +204,7 @@ func readUnavailableError(backend, path, _ string) error {
 	if strings.TrimSpace(path) == "diff" {
 		target = "diff"
 	}
-	hint := "backend " + backend + " 不支持读取历史 " + target + "；可运行 pinax version status 查看能力"
-	return &domain.CommandError{Code: domain.ErrorCodeVersionReadUnavailable, Message: "当前 version backend 不支持历史读取", Hint: hint}
-}
-
-// GitBackend reserves the pure Go adapter boundary. It does not shell out to system git.
-type GitBackend struct{}
-
-func NewGitBackend() GitBackend {
-	return GitBackend{}
-}
-
-func ProbeGitBackend(root string) BackendInfo {
-	info := BackendInfo{Name: "git", Description: "预留的 pure Go Git backend adapter", Capabilities: noneCapabilities()}
-	if stat, err := os.Stat(filepath.Join(root, ".git")); err == nil && (stat.IsDir() || stat.Mode().IsRegular()) {
-		info.Active = true
-	}
-	return info
-}
-
-func (GitBackend) Status(_ context.Context, req StatusRequest) (Status, error) {
-	probe := ProbeGitBackend(req.Root)
-	worktreeState := "unavailable"
-	if probe.Active {
-		worktreeState = "available"
-	}
-	return Status{Backend: "git", Capabilities: probe.Capabilities, WorktreeState: worktreeState}, nil
-}
-
-func (GitBackend) Snapshot(_ context.Context, _ SnapshotRequest) (Snapshot, error) {
-	return Snapshot{}, readUnavailableError("git", "snapshot", "")
-}
-
-func (GitBackend) ChangedSince(_ context.Context, req ChangedSinceRequest) ([]ChangedPath, error) {
-	return nil, changedPathsUnavailableError("git", req.SinceRevision)
-}
-
-func (GitBackend) ReadFile(_ context.Context, req ReadFileRequest) (VersionedFile, error) {
-	return VersionedFile{}, readUnavailableError("git", req.Path, req.Revision)
-}
-
-func (GitBackend) DiffSummary(_ context.Context, req DiffSummaryRequest) (DiffSummary, error) {
-	return DiffSummary{}, readUnavailableError("git", "diff", req.BaseRevision+".."+req.TargetRevision)
-}
-
-func noneCapabilities() Capabilities {
-	return Capabilities{}
+	return &domain.CommandError{Code: domain.ErrorCodeVersionReadUnavailable, Message: "当前 version backend 不支持历史读取", Hint: "backend " + backend + " 不支持读取历史 " + target + "；可运行 pinax version status 查看能力"}
 }
 
 func localCapabilities() Capabilities {

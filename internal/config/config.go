@@ -3,14 +3,23 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/spf13/viper"
-	"gopkg.in/yaml.v3"
+	"github.com/yeisme/cli-kit/cfgkit"
+	"github.com/yeisme/cli-kit/safeio"
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	JudgmentModeOff    = "off"
+	JudgmentModeShadow = "shadow"
+	JudgmentModeAssist = "assist"
 )
 
 type Config struct {
@@ -26,30 +35,14 @@ type Config struct {
 	Markdown MarkdownConfig `mapstructure:"markdown" yaml:"markdown" json:"markdown"`
 	Judgment JudgmentConfig `mapstructure:"judgment" yaml:"judgment" json:"judgment"`
 }
-
-// JudgmentConfig 是实验性（experimental）inbox judgment 开关面。默认零值
-// 即完全休眠：enabled=false 且 mode=off，inbox 流程零 judgment 装配、零
-// transport 调用。mode=shadow/assist 必须显式 enabled=true，非法组合在
-// 配置加载时 fail-fast 拒绝。启用模式所需的 transport、精确模型 pin 与
-// 授权注入不来自配置文件：本节只保存开关，不保存、不发现凭据或 adapter。
 type JudgmentConfig struct {
 	Enabled bool   `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
 	Mode    string `mapstructure:"mode" yaml:"mode" json:"mode"`
 }
-
-// JudgmentModeOff 与 inboxjudgment 包的 off/shadow/assist 模式字面量一致；
-// config 包不依赖实现包，字面量在此按合同钉住。
-const (
-	JudgmentModeOff    = "off"
-	JudgmentModeShadow = "shadow"
-	JudgmentModeAssist = "assist"
-)
-
 type RemoteConfig struct {
 	APIURL string `mapstructure:"api_url" yaml:"api_url" json:"api_url,omitempty"`
 	Mode   string `mapstructure:"mode" yaml:"mode" json:"mode,omitempty"`
 }
-
 type OutputConfig struct {
 	Style    string         `mapstructure:"style" yaml:"style" json:"style"`
 	Color    string         `mapstructure:"color" yaml:"color" json:"color"`
@@ -57,31 +50,25 @@ type OutputConfig struct {
 	Width    int            `mapstructure:"width" yaml:"width" json:"width"`
 	Markdown MarkdownConfig `mapstructure:"markdown" yaml:"markdown" json:"markdown"`
 }
-
 type MarkdownConfig struct {
 	Enabled bool   `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
 	Style   string `mapstructure:"style" yaml:"style" json:"style"`
 	Pager   string `mapstructure:"pager" yaml:"pager" json:"pager,omitempty"`
 }
-
 type ThemeSet struct {
 	Custom map[string]string `mapstructure:"custom" yaml:"custom" json:"custom,omitempty"`
 }
-
 type EditorConfig struct {
 	Command string `mapstructure:"command" yaml:"command" json:"command,omitempty"`
 }
-
 type NoteConfig struct {
 	Status string `mapstructure:"status" yaml:"status" json:"status,omitempty"`
 	Kind   string `mapstructure:"kind" yaml:"kind" json:"kind,omitempty"`
 }
-
 type SearchConfig struct {
 	Limit      int  `mapstructure:"limit" yaml:"limit" json:"limit"`
 	AllowStale bool `mapstructure:"allow_stale" yaml:"allow_stale" json:"allow_stale"`
 }
-
 type StorageConfig struct {
 	Backend  string `mapstructure:"backend" yaml:"backend" json:"backend,omitempty"`
 	Bucket   string `mapstructure:"bucket" yaml:"bucket" json:"bucket,omitempty"`
@@ -91,7 +78,6 @@ type StorageConfig struct {
 	Profile  string `mapstructure:"profile" yaml:"profile" json:"profile,omitempty"`
 	Token    string `mapstructure:"token" yaml:"token" json:"-"`
 }
-
 type SourceSet struct {
 	UserConfig    string   `json:"user_config,omitempty"`
 	ProjectConfig string   `json:"project_config,omitempty"`
@@ -99,21 +85,8 @@ type SourceSet struct {
 	FlagKeys      []string `json:"flag_keys,omitempty"`
 }
 
-func (s SourceSet) Contains(value string) bool {
-	if s.UserConfig == value || s.ProjectConfig == value {
-		return true
-	}
-	for _, key := range s.EnvKeys {
-		if key == value {
-			return true
-		}
-	}
-	for _, key := range s.FlagKeys {
-		if key == value {
-			return true
-		}
-	}
-	return false
+func (s SourceSet) Contains(v string) bool {
+	return s.UserConfig == v || s.ProjectConfig == v || slices.Contains(s.EnvKeys, v) || slices.Contains(s.FlagKeys, v)
 }
 
 type LoadResult struct {
@@ -121,7 +94,6 @@ type LoadResult struct {
 	Sources  SourceSet           `json:"sources"`
 	Settings []SettingProjection `json:"settings,omitempty"`
 }
-
 type SettingProjection struct {
 	Key               string   `json:"key"`
 	Value             string   `json:"value"`
@@ -132,39 +104,19 @@ type SettingProjection struct {
 	NextAction        string   `json:"next_action,omitempty"`
 	SecretRefBoundary string   `json:"secret_ref_boundary,omitempty"`
 }
-
-type fileConfig struct {
-	Config Config
-	Set    map[string]bool
-}
-
-func (f fileConfig) IsSet(key string) bool {
-	return f.Set[key]
-}
-
 type LoadOptions struct {
-	VaultPath         string
-	UserConfigPath    string
-	ProjectConfigPath string
-	ExplicitFlags     map[string]string
-	Env               func(string) (string, bool)
+	VaultPath, UserConfigPath, ProjectConfigPath string
+	ExplicitFlags                                map[string]string
+	Env                                          func(string) (string, bool)
 }
-
-type PathOptions struct {
-	HomeDir       string
-	XDGConfigHome string
-	VaultPath     string
-}
-
+type PathOptions struct{ HomeDir, XDGConfigHome, VaultPath string }
 type Paths struct {
 	User    string `json:"user"`
 	Project string `json:"project"`
 }
-
 type Error struct {
-	Code    string
-	Message string
-	Err     error
+	Code, Message string
+	Err           error
 }
 
 func (e *Error) Error() string {
@@ -176,34 +128,29 @@ func (e *Error) Error() string {
 	}
 	return e.Code
 }
-
 func (e *Error) Unwrap() error {
 	if e == nil {
 		return nil
 	}
 	return e.Err
 }
-
 func ErrorCode(err error) string {
-	var configErr *Error
-	if errors.As(err, &configErr) {
-		return configErr.Code
+	var ce *Error
+	if errors.As(err, &ce) {
+		return ce.Code
 	}
 	return ""
 }
-
 func DefaultConfig() Config {
 	return Config{
 		Output:   OutputConfig{Style: "table", Color: "auto", Theme: "pinax", Width: 100, Markdown: MarkdownConfig{Enabled: true, Style: "auto"}},
-		Editor:   EditorConfig{},
 		Note:     NoteConfig{Status: "active"},
 		Search:   SearchConfig{Limit: 20},
 		Storage:  StorageConfig{Backend: "local"},
 		Themes:   ThemeSet{Custom: map[string]string{}},
-		Judgment: JudgmentConfig{Enabled: false, Mode: JudgmentModeOff},
+		Judgment: JudgmentConfig{Mode: JudgmentModeOff},
 	}
 }
-
 func ResolvePaths(opts PathOptions) Paths {
 	xdg := strings.TrimSpace(opts.XDGConfigHome)
 	if xdg == "" {
@@ -220,549 +167,221 @@ func ResolvePaths(opts PathOptions) Paths {
 	return Paths{User: filepath.Join(xdg, "pinax", "config.yaml"), Project: filepath.Join(vault, ".pinax", "config.yaml")}
 }
 
+var (
+	projectedKeys = []string{
+		"vault", "identity", "remote.api_url", "remote.mode",
+		"output.color", "output.style", "output.theme", "output.width",
+		"output.markdown.enabled", "output.markdown.style", "output.markdown.pager",
+		"editor.command", "note.status", "note.kind", "search.limit", "search.allow_stale",
+		"storage.backend", "storage.bucket", "storage.region", "storage.prefix", "storage.endpoint", "storage.profile",
+		"judgment.enabled", "judgment.mode",
+	}
+	envBindings = [][2]string{
+		{"PINAX_VAULT", "vault"}, {"PINAX_IDENTITY", "identity"}, {"PINAX_API_URL", "remote.api_url"}, {"PINAX_CONNECTION_MODE", "remote.mode"},
+		{"PINAX_OUTPUT_COLOR", "output.color"}, {"PINAX_OUTPUT_STYLE", "output.style"}, {"PINAX_OUTPUT_THEME", "output.theme"},
+		{"PINAX_OUTPUT_WIDTH", "output.width"}, {"PINAX_OUTPUT_MARKDOWN_ENABLED", "output.markdown.enabled"},
+		{"PINAX_OUTPUT_MARKDOWN_STYLE", "output.markdown.style"}, {"PINAX_EDITOR_COMMAND", "editor.command"},
+		{"PINAX_SEARCH_LIMIT", "search.limit"}, {"PINAX_SEARCH_ALLOW_STALE", "search.allow_stale"},
+		{"PINAX_JUDGMENT_ENABLED", "judgment.enabled"}, {"PINAX_JUDGMENT_MODE", "judgment.mode"},
+	}
+)
+
+func cfgBindings(c *Config) (map[string]*string, map[string]*int, map[string]*bool) {
+	return map[string]*string{
+			"vault": &c.Vault, "identity": &c.Identity, "remote.api_url": &c.Remote.APIURL, "remote.mode": &c.Remote.Mode,
+			"output.color": &c.Output.Color, "output.style": &c.Output.Style, "output.theme": &c.Output.Theme,
+			"output.markdown.style": &c.Output.Markdown.Style, "output.markdown.pager": &c.Output.Markdown.Pager,
+			"editor.command": &c.Editor.Command, "note.status": &c.Note.Status, "note.kind": &c.Note.Kind,
+			"storage.backend": &c.Storage.Backend, "storage.bucket": &c.Storage.Bucket, "storage.region": &c.Storage.Region,
+			"storage.prefix": &c.Storage.Prefix, "storage.endpoint": &c.Storage.Endpoint, "storage.profile": &c.Storage.Profile,
+			"storage.token": &c.Storage.Token, "judgment.mode": &c.Judgment.Mode,
+		},
+		map[string]*int{"output.width": &c.Output.Width, "search.limit": &c.Search.Limit},
+		map[string]*bool{"output.markdown.enabled": &c.Output.Markdown.Enabled, "search.allow_stale": &c.Search.AllowStale, "judgment.enabled": &c.Judgment.Enabled}
+}
+func setFieldStr(c *Config, key, val string) {
+	sp, ip, bp := cfgBindings(c)
+	if p, ok := sp[key]; ok {
+		*p = val
+	} else if p, ok := ip[key]; ok {
+		if n, err := strconv.Atoi(val); err == nil {
+			*p = n
+		}
+	} else if p, ok := bp[key]; ok {
+		*p = parseBool(val)
+	}
+}
 func Load(opts LoadOptions) (LoadResult, error) {
 	cfg := DefaultConfig()
 	if opts.VaultPath != "" {
 		cfg.Vault = opts.VaultPath
 	}
-	result := LoadResult{Config: cfg}
-	settingSources := defaultSettingSources()
+	res, sources := LoadResult{Config: cfg}, make(map[string]string, len(projectedKeys))
+	for _, k := range projectedKeys {
+		sources[k] = "default"
+	}
 	if opts.Env == nil {
 		opts.Env = os.LookupEnv
 	}
-	if opts.UserConfigPath != "" {
-		loaded, ok, err := readConfigFile(opts.UserConfigPath)
-		if err != nil {
-			return LoadResult{}, err
+	sp, ip, bp := cfgBindings(&cfg)
+	loadFile := func(path, scope string) error {
+		if path == "" {
+			return nil
 		}
-		if ok {
-			mergeConfig(&cfg, loaded.Config, loaded.IsSet)
-			markFileSettingSources(settingSources, loaded, "user")
-			result.Sources.UserConfig = opts.UserConfigPath
+		if scope == "project" && !projectConfigInsideVault(opts.VaultPath, path) {
+			return &Error{Code: "config_path_outside_vault", Message: "项目配置路径必须位于 vault 的 .pinax/config.yaml 内"}
+		}
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		layer := cfgkit.LayerUser
+		if scope == "project" {
+			layer = cfgkit.LayerProject
+		}
+		doc, err := cfgkit.LoadDocument(path, layer)
+		if err != nil {
+			return err
+		}
+		rawSettings, err := doc.ToMap()
+		if err != nil {
+			return err
+		}
+		if err := rejectSecretLikeSettings(rawSettings, nil); err != nil {
+			return err
+		}
+		for k, p := range sp {
+			if v, ok := doc.GetString(k); ok {
+				if (k != "vault" && k != "identity") || v != "" {
+					*p = v
+				}
+				if k != "storage.token" {
+					sources[k] = scope
+				}
+			}
+		}
+		for k, p := range ip {
+			if v, ok := doc.GetInt(k); ok {
+				*p, sources[k] = v, scope
+			}
+		}
+		for k, p := range bp {
+			if v, ok := doc.GetBool(k); ok {
+				*p, sources[k] = v, scope
+			}
+		}
+		if m, ok := doc.GetStringMap("themes.custom"); ok {
+			if len(m) > 0 {
+				cfg.Themes.Custom = maps.Clone(m)
+			} else {
+				cfg.Themes.Custom = map[string]string{}
+			}
+		}
+		if scope == "user" {
+			res.Sources.UserConfig = path
+		} else {
+			res.Sources.ProjectConfig = path
+		}
+		return nil
+	}
+	if err := loadFile(opts.UserConfigPath, "user"); err != nil {
+		return LoadResult{}, err
+	}
+	if err := loadFile(opts.ProjectConfigPath, "project"); err != nil {
+		return LoadResult{}, err
+	}
+	for _, b := range envBindings {
+		if v, ok := opts.Env(b[0]); ok && strings.TrimSpace(v) != "" {
+			setFieldStr(&cfg, b[1], v)
+			res.Sources.EnvKeys = append(res.Sources.EnvKeys, b[0])
+			sources[b[1]] = "env"
 		}
 	}
-	if opts.ProjectConfigPath != "" {
-		if !projectConfigInsideVault(opts.VaultPath, opts.ProjectConfigPath) {
-			return LoadResult{}, &Error{Code: "config_path_outside_vault", Message: "项目配置路径必须位于 vault 的 .pinax/config.yaml 内"}
-		}
-		loaded, ok, err := readConfigFile(opts.ProjectConfigPath)
-		if err != nil {
-			return LoadResult{}, err
-		}
-		if ok {
-			mergeConfig(&cfg, loaded.Config, loaded.IsSet)
-			markFileSettingSources(settingSources, loaded, "project")
-			result.Sources.ProjectConfig = opts.ProjectConfigPath
+	if v, ok := opts.Env("NO_COLOR"); ok && strings.TrimSpace(v) != "" {
+		cfg.Output.Color, sources["output.color"] = "never", "env"
+		res.Sources.EnvKeys = append(res.Sources.EnvKeys, "NO_COLOR")
+	}
+	if cfg.Editor.Command == "" {
+		if v, ok := opts.Env("EDITOR"); ok && strings.TrimSpace(v) != "" {
+			cfg.Editor.Command, sources["editor.command"] = v, "env"
+			res.Sources.EnvKeys = append(res.Sources.EnvKeys, "EDITOR")
 		}
 	}
-	applyEnv(&cfg, &result.Sources, opts.Env)
-	markEnvSettingSources(settingSources, result.Sources.EnvKeys)
-	applyExplicitFlags(&cfg, &result.Sources, opts.ExplicitFlags)
-	markExplicitSettingSources(settingSources, result.Sources.FlagKeys)
+	for k, v := range opts.ExplicitFlags {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		res.Sources.FlagKeys = append(res.Sources.FlagKeys, k)
+		setFieldStr(&cfg, k, v)
+		if _, ok := sources[k]; ok {
+			sources[k] = "flag"
+		}
+	}
 	if err := cfg.Validate(); err != nil {
 		return LoadResult{}, err
 	}
-	result.Config = cfg
-	result.Settings = buildSettingProjections(cfg, settingSources)
-	return result, nil
+	res.Config = cfg
+	for _, k := range projectedKeys {
+		val, _ := Value(cfg, k)
+		src := sources[k]
+		if src == "" {
+			src = "default"
+		}
+		item := SettingProjection{Key: k, Value: val, Source: src, WriteScope: src, SecretRefBoundary: "no_plaintext_secret_values"}
+		if src != "env" {
+			item.Writable, item.WritableScopes, item.WriteScope = true, []string{"user", "project"}, "user"
+			if src == "project" {
+				item.WriteScope = "project"
+			}
+			item.NextAction = "pinax config set " + k + " <value> --scope " + item.WriteScope
+		}
+		res.Settings = append(res.Settings, item)
+	}
+	return res, nil
 }
-
 func projectConfigInsideVault(vaultPath, configPath string) bool {
 	if strings.TrimSpace(vaultPath) == "" || strings.TrimSpace(configPath) == "" {
 		return true
 	}
-	vaultAbs, err := filepath.Abs(vaultPath)
-	if err != nil {
+	vAbs, e1 := filepath.Abs(vaultPath)
+	cAbs, e2 := filepath.Abs(configPath)
+	if e1 != nil || e2 != nil {
 		return false
 	}
-	configAbs, err := filepath.Abs(configPath)
-	if err != nil {
-		return false
-	}
-	want := filepath.Join(vaultAbs, ".pinax", "config.yaml")
-	if configAbs == want {
-		return true
-	}
-	rel, err := filepath.Rel(vaultAbs, configAbs)
+	rel, err := filepath.Rel(vAbs, cAbs)
 	return err == nil && rel == filepath.Join(".pinax", "config.yaml")
 }
-
-func readConfigFile(path string) (fileConfig, bool, error) {
-	if _, err := os.Stat(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fileConfig{}, false, nil
-		}
-		return fileConfig{}, false, err
-	}
-	v := viper.New()
-	v.SetConfigFile(path)
-	v.SetConfigType("yaml")
-	if err := v.ReadInConfig(); err != nil {
-		return fileConfig{}, false, err
-	}
-	if err := rejectSecretLikeSettings(v.AllSettings(), nil); err != nil {
-		return fileConfig{}, false, err
-	}
-	set := make(map[string]bool)
-	for _, key := range configKeys() {
-		set[key] = v.IsSet(key)
-	}
-	return fileConfig{Config: configFromViper(v, set), Set: set}, true, nil
-}
-
-func configFromViper(v *viper.Viper, set map[string]bool) Config {
-	cfg := Config{}
-	if set["vault"] {
-		cfg.Vault = v.GetString("vault")
-	}
-	if set["identity"] {
-		cfg.Identity = v.GetString("identity")
-	}
-	if set["remote.api_url"] {
-		cfg.Remote.APIURL = v.GetString("remote.api_url")
-	}
-	if set["remote.mode"] {
-		cfg.Remote.Mode = v.GetString("remote.mode")
-	}
-	if set["output.color"] {
-		cfg.Output.Color = v.GetString("output.color")
-	}
-	if set["output.style"] {
-		cfg.Output.Style = v.GetString("output.style")
-	}
-	if set["output.theme"] {
-		cfg.Output.Theme = v.GetString("output.theme")
-	}
-	if set["output.width"] {
-		cfg.Output.Width = v.GetInt("output.width")
-	}
-	if set["output.markdown.enabled"] {
-		cfg.Output.Markdown.Enabled = v.GetBool("output.markdown.enabled")
-	}
-	if set["output.markdown.style"] {
-		cfg.Output.Markdown.Style = v.GetString("output.markdown.style")
-	}
-	if set["output.markdown.pager"] {
-		cfg.Output.Markdown.Pager = v.GetString("output.markdown.pager")
-	}
-	if set["editor.command"] {
-		cfg.Editor.Command = v.GetString("editor.command")
-	}
-	if set["note.status"] {
-		cfg.Note.Status = v.GetString("note.status")
-	}
-	if set["note.kind"] {
-		cfg.Note.Kind = v.GetString("note.kind")
-	}
-	if set["search.limit"] {
-		cfg.Search.Limit = v.GetInt("search.limit")
-	}
-	if set["search.allow_stale"] {
-		cfg.Search.AllowStale = v.GetBool("search.allow_stale")
-	}
-	if set["storage.backend"] {
-		cfg.Storage.Backend = v.GetString("storage.backend")
-	}
-	if set["storage.bucket"] {
-		cfg.Storage.Bucket = v.GetString("storage.bucket")
-	}
-	if set["storage.region"] {
-		cfg.Storage.Region = v.GetString("storage.region")
-	}
-	if set["storage.prefix"] {
-		cfg.Storage.Prefix = v.GetString("storage.prefix")
-	}
-	if set["storage.endpoint"] {
-		cfg.Storage.Endpoint = v.GetString("storage.endpoint")
-	}
-	if set["storage.profile"] {
-		cfg.Storage.Profile = v.GetString("storage.profile")
-	}
-	if set["storage.token"] {
-		cfg.Storage.Token = v.GetString("storage.token")
-	}
-	if set["themes.custom"] {
-		cfg.Themes.Custom = v.GetStringMapString("themes.custom")
-	}
-	if set["judgment.enabled"] {
-		cfg.Judgment.Enabled = v.GetBool("judgment.enabled")
-	}
-	if set["judgment.mode"] {
-		cfg.Judgment.Mode = v.GetString("judgment.mode")
-	}
-	return cfg
-}
-
-func configKeys() []string {
-	return []string{
-		"vault",
-		"identity",
-		"remote.api_url",
-		"remote.mode",
-		"output.color",
-		"output.style",
-		"output.theme",
-		"output.width",
-		"output.markdown.enabled",
-		"output.markdown.style",
-		"output.markdown.pager",
-		"editor.command",
-		"note.status",
-		"note.kind",
-		"search.limit",
-		"search.allow_stale",
-		"storage.backend",
-		"storage.bucket",
-		"storage.region",
-		"storage.prefix",
-		"storage.endpoint",
-		"storage.profile",
-		"storage.token",
-		"themes.custom",
-		"judgment.enabled",
-		"judgment.mode",
-	}
-}
-
-func settingsProjectionKeys() []string {
-	return []string{
-		"vault",
-		"identity",
-		"remote.api_url",
-		"remote.mode",
-		"output.color",
-		"output.style",
-		"output.theme",
-		"output.width",
-		"output.markdown.enabled",
-		"output.markdown.style",
-		"output.markdown.pager",
-		"editor.command",
-		"note.status",
-		"note.kind",
-		"search.limit",
-		"search.allow_stale",
-		"storage.backend",
-		"storage.bucket",
-		"storage.region",
-		"storage.prefix",
-		"storage.endpoint",
-		"storage.profile",
-		"themes.custom",
-		"judgment.enabled",
-		"judgment.mode",
-	}
-}
-
-func defaultSettingSources() map[string]string {
-	sources := map[string]string{}
-	for _, key := range settingsProjectionKeys() {
-		sources[key] = "default"
-	}
-	return sources
-}
-
-func markFileSettingSources(sources map[string]string, loaded fileConfig, source string) {
-	for _, key := range settingsProjectionKeys() {
-		if loaded.IsSet(key) {
-			sources[key] = source
-		}
-	}
-}
-
-func markEnvSettingSources(sources map[string]string, envKeys []string) {
-	for _, envKey := range envKeys {
-		if key := envConfigKey(envKey); key != "" {
-			sources[key] = "env"
-		}
-	}
-}
-
-func markExplicitSettingSources(sources map[string]string, keys []string) {
-	for _, key := range keys {
-		if _, ok := sources[key]; ok {
-			sources[key] = "flag"
-		}
-	}
-}
-
-func envConfigKey(envKey string) string {
-	switch envKey {
-	case "PINAX_VAULT":
-		return "vault"
-	case "PINAX_IDENTITY":
-		return "identity"
-	case "PINAX_API_URL":
-		return "remote.api_url"
-	case "PINAX_CONNECTION_MODE":
-		return "remote.mode"
-	case "PINAX_OUTPUT_COLOR", "NO_COLOR":
-		return "output.color"
-	case "PINAX_OUTPUT_STYLE":
-		return "output.style"
-	case "PINAX_OUTPUT_THEME":
-		return "output.theme"
-	case "PINAX_OUTPUT_WIDTH":
-		return "output.width"
-	case "PINAX_OUTPUT_MARKDOWN_ENABLED":
-		return "output.markdown.enabled"
-	case "PINAX_OUTPUT_MARKDOWN_STYLE":
-		return "output.markdown.style"
-	case "PINAX_EDITOR_COMMAND", "EDITOR":
-		return "editor.command"
-	case "PINAX_SEARCH_LIMIT":
-		return "search.limit"
-	case "PINAX_SEARCH_ALLOW_STALE":
-		return "search.allow_stale"
-	case "PINAX_JUDGMENT_ENABLED":
-		return "judgment.enabled"
-	case "PINAX_JUDGMENT_MODE":
-		return "judgment.mode"
-	default:
-		return ""
-	}
-}
-
-func buildSettingProjections(cfg Config, sources map[string]string) []SettingProjection {
-	items := make([]SettingProjection, 0, len(settingsProjectionKeys()))
-	for _, key := range settingsProjectionKeys() {
-		value, ok := Value(cfg, key)
-		if !ok {
-			continue
-		}
-		source := sources[key]
-		if source == "" {
-			source = "default"
-		}
-		item := SettingProjection{Key: key, Value: value, Source: source, WriteScope: source, SecretRefBoundary: "no_plaintext_secret_values"}
-		if settingWritable(source) {
-			item.Writable = true
-			item.WritableScopes = []string{"user", "project"}
-			item.WriteScope = preferredWriteScope(source)
-			item.NextAction = "pinax config set " + key + " <value> --scope " + item.WriteScope
-		}
-		items = append(items, item)
-	}
-	return items
-}
-
-func settingWritable(source string) bool {
-	return source == "default" || source == "user" || source == "project" || source == "flag"
-}
-
-func preferredWriteScope(source string) string {
-	if source == "project" {
-		return "project"
-	}
-	return "user"
-}
-
-func mergeConfig(dst *Config, src Config, isSet func(string) bool) {
-	if isSet("vault") && src.Vault != "" {
-		dst.Vault = src.Vault
-	}
-	if isSet("identity") && src.Identity != "" {
-		dst.Identity = src.Identity
-	}
-	if isSet("remote.api_url") {
-		dst.Remote.APIURL = src.Remote.APIURL
-	}
-	if isSet("remote.mode") {
-		dst.Remote.Mode = src.Remote.Mode
-	}
-	mergeOutput(&dst.Output, src.Output, isSet)
-	if isSet("editor.command") {
-		dst.Editor.Command = src.Editor.Command
-	}
-	if isSet("note.status") {
-		dst.Note.Status = src.Note.Status
-	}
-	if isSet("note.kind") {
-		dst.Note.Kind = src.Note.Kind
-	}
-	if isSet("search.limit") {
-		dst.Search.Limit = src.Search.Limit
-	}
-	if isSet("search.allow_stale") {
-		dst.Search.AllowStale = src.Search.AllowStale
-	}
-	mergeStorage(&dst.Storage, src.Storage, isSet)
-	if isSet("themes.custom") {
-		dst.Themes.Custom = copyStringMap(src.Themes.Custom)
-	}
-	if isSet("judgment.enabled") {
-		dst.Judgment.Enabled = src.Judgment.Enabled
-	}
-	if isSet("judgment.mode") {
-		dst.Judgment.Mode = src.Judgment.Mode
-	}
-}
-
-func mergeOutput(dst *OutputConfig, src OutputConfig, isSet func(string) bool) {
-	if isSet("output.style") {
-		dst.Style = src.Style
-	}
-	if isSet("output.color") {
-		dst.Color = src.Color
-	}
-	if isSet("output.theme") {
-		dst.Theme = src.Theme
-	}
-	if isSet("output.width") {
-		dst.Width = src.Width
-	}
-	if isSet("output.markdown.style") {
-		dst.Markdown.Style = src.Markdown.Style
-	}
-	if isSet("output.markdown.pager") {
-		dst.Markdown.Pager = src.Markdown.Pager
-	}
-	if isSet("output.markdown.enabled") {
-		dst.Markdown.Enabled = src.Markdown.Enabled
-	}
-}
-
-func mergeStorage(dst *StorageConfig, src StorageConfig, isSet func(string) bool) {
-	if isSet("storage.backend") {
-		dst.Backend = src.Backend
-	}
-	if isSet("storage.bucket") {
-		dst.Bucket = src.Bucket
-	}
-	if isSet("storage.region") {
-		dst.Region = src.Region
-	}
-	if isSet("storage.prefix") {
-		dst.Prefix = src.Prefix
-	}
-	if isSet("storage.endpoint") {
-		dst.Endpoint = src.Endpoint
-	}
-	if isSet("storage.profile") {
-		dst.Profile = src.Profile
-	}
-	if isSet("storage.token") {
-		dst.Token = src.Token
-	}
-}
-
-func applyEnv(cfg *Config, sources *SourceSet, env func(string) (string, bool)) {
-	apply := func(key string, fn func(string)) {
-		if value, ok := env(key); ok && strings.TrimSpace(value) != "" {
-			fn(value)
-			sources.EnvKeys = append(sources.EnvKeys, key)
-		}
-	}
-	apply("PINAX_VAULT", func(v string) { cfg.Vault = v })
-	apply("PINAX_IDENTITY", func(v string) { cfg.Identity = v })
-	apply("PINAX_API_URL", func(v string) { cfg.Remote.APIURL = v })
-	apply("PINAX_CONNECTION_MODE", func(v string) { cfg.Remote.Mode = v })
-	apply("PINAX_OUTPUT_COLOR", func(v string) { cfg.Output.Color = v })
-	apply("PINAX_OUTPUT_STYLE", func(v string) { cfg.Output.Style = v })
-	apply("PINAX_OUTPUT_THEME", func(v string) { cfg.Output.Theme = v })
-	apply("PINAX_OUTPUT_WIDTH", func(v string) {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.Output.Width = n
-		}
-	})
-	apply("PINAX_OUTPUT_MARKDOWN_ENABLED", func(v string) { cfg.Output.Markdown.Enabled = parseBool(v) })
-	apply("PINAX_OUTPUT_MARKDOWN_STYLE", func(v string) { cfg.Output.Markdown.Style = v })
-	apply("PINAX_EDITOR_COMMAND", func(v string) { cfg.Editor.Command = v })
-	apply("PINAX_SEARCH_LIMIT", func(v string) {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.Search.Limit = n
-		}
-	})
-	apply("PINAX_SEARCH_ALLOW_STALE", func(v string) { cfg.Search.AllowStale = parseBool(v) })
-	apply("PINAX_JUDGMENT_ENABLED", func(v string) { cfg.Judgment.Enabled = parseBool(v) })
-	apply("PINAX_JUDGMENT_MODE", func(v string) { cfg.Judgment.Mode = v })
-	apply("NO_COLOR", func(v string) { cfg.Output.Color = "never" })
-	if cfg.Editor.Command == "" {
-		apply("EDITOR", func(v string) { cfg.Editor.Command = v })
-	}
-}
-
-func applyExplicitFlags(cfg *Config, sources *SourceSet, flags map[string]string) {
-	for key, value := range flags {
-		if strings.TrimSpace(value) == "" {
-			continue
-		}
-		sources.FlagKeys = append(sources.FlagKeys, key)
-		switch key {
-		case "vault":
-			cfg.Vault = value
-		case "identity":
-			cfg.Identity = value
-		case "remote.api_url":
-			cfg.Remote.APIURL = value
-		case "remote.mode":
-			cfg.Remote.Mode = value
-		case "output.color":
-			cfg.Output.Color = value
-		case "output.style":
-			cfg.Output.Style = value
-		case "output.theme":
-			cfg.Output.Theme = value
-		case "output.width":
-			if n, err := strconv.Atoi(value); err == nil {
-				cfg.Output.Width = n
-			}
-		case "output.markdown.enabled":
-			cfg.Output.Markdown.Enabled = parseBool(value)
-		case "output.markdown.style":
-			cfg.Output.Markdown.Style = value
-		case "editor.command":
-			cfg.Editor.Command = value
-		case "search.limit":
-			if n, err := strconv.Atoi(value); err == nil {
-				cfg.Search.Limit = n
-			}
-		case "search.allow_stale":
-			cfg.Search.AllowStale = parseBool(value)
-		case "judgment.enabled":
-			cfg.Judgment.Enabled = parseBool(value)
-		case "judgment.mode":
-			cfg.Judgment.Mode = value
-		}
-	}
-}
-
 func (cfg Config) Validate() error {
-	if !oneOf(cfg.Output.Style, "table", "compact") {
-		return configInvalid("output.style", cfg.Output.Style)
-	}
-	if !oneOf(cfg.Output.Color, "auto", "always", "never") {
-		return configInvalid("output.color", cfg.Output.Color)
-	}
-	if !oneOf(cfg.Output.Theme, "pinax", "mono", "high-contrast", "custom") {
-		return configInvalid("output.theme", cfg.Output.Theme)
+	for _, c := range []struct {
+		key, val string
+		allowed  []string
+	}{
+		{"output.style", cfg.Output.Style, []string{"table", "compact"}},
+		{"output.color", cfg.Output.Color, []string{"auto", "always", "never"}},
+		{"output.theme", cfg.Output.Theme, []string{"pinax", "mono", "high-contrast", "custom"}},
+		{"output.markdown.style", cfg.Output.Markdown.Style, []string{"auto", "ascii", "dark", "light", "notty"}},
+		{"output.markdown.pager", cfg.Output.Markdown.Pager, []string{"", "never", "auto", "always"}},
+		{"remote.mode", cfg.Remote.Mode, []string{"", "local-vault", "remote-service", "self-hosted-service"}},
+		{"storage.backend", cfg.Storage.Backend, []string{"", "local", "s3", "rclone"}},
+	} {
+		if !slices.Contains(c.allowed, c.val) {
+			return configInvalid(c.key, c.val)
+		}
 	}
 	if cfg.Output.Width < 20 || cfg.Output.Width > 300 {
 		return configInvalid("output.width", fmt.Sprint(cfg.Output.Width))
 	}
-	if !oneOf(cfg.Output.Markdown.Style, "auto", "ascii", "dark", "light", "notty") {
-		return configInvalid("output.markdown.style", cfg.Output.Markdown.Style)
-	}
-	if !oneOf(cfg.Output.Markdown.Pager, "", "never", "auto", "always") {
-		return configInvalid("output.markdown.pager", cfg.Output.Markdown.Pager)
-	}
 	if cfg.Remote.APIURL != "" {
-		parsed, err := url.Parse(cfg.Remote.APIURL)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" || !oneOf(parsed.Scheme, "http", "https") {
+		if p, err := url.Parse(cfg.Remote.APIURL); err != nil || p.Host == "" || (p.Scheme != "http" && p.Scheme != "https") {
 			return configInvalid("remote.api_url", cfg.Remote.APIURL)
 		}
-	}
-	if !oneOf(cfg.Remote.Mode, "", "local-vault", "remote-service", "self-hosted-service") {
-		return configInvalid("remote.mode", cfg.Remote.Mode)
 	}
 	if cfg.Remote.APIURL == "" && (cfg.Remote.Mode == "remote-service" || cfg.Remote.Mode == "self-hosted-service") {
 		return configInvalid("remote.mode", cfg.Remote.Mode)
 	}
 	if cfg.Search.Limit < 0 {
 		return configInvalid("search.limit", fmt.Sprint(cfg.Search.Limit))
-	}
-	if !oneOf(cfg.Storage.Backend, "", "local", "s3", "rclone") {
-		return configInvalid("storage.backend", cfg.Storage.Backend)
 	}
 	if cfg.Storage.Backend == "s3" {
 		if strings.TrimSpace(cfg.Storage.Bucket) == "" {
@@ -775,65 +394,37 @@ func (cfg Config) Validate() error {
 	if cfg.Storage.Token != "" {
 		return &Error{Code: "config_secret_rejected", Message: "配置包含 secret-like 字段 storage.token"}
 	}
-	for role, color := range cfg.Themes.Custom {
-		if !validThemeRole(role) {
-			return configInvalid("themes.custom."+role, role)
-		}
-		if !validColorValue(color) {
-			return configInvalid("themes.custom."+role, color)
+	for role, col := range cfg.Themes.Custom {
+		if !slices.Contains([]string{"accent", "muted", "rule", "success", "warning", "danger", "key", "value", "path", "link", "code", "heading"}, role) || !validColorValue(col) {
+			return configInvalid("themes.custom."+role, col)
 		}
 	}
-	// 实验性 judgment 开关：mode 域固定，shadow/assist 必须显式 enabled，
-	// 非法组合 fail-fast（含半开配置与未知值）。
-	switch cfg.Judgment.Mode {
-	case "", JudgmentModeOff:
-	case JudgmentModeShadow, JudgmentModeAssist:
-		if !cfg.Judgment.Enabled {
-			return configInvalid("judgment.mode", cfg.Judgment.Mode)
-		}
-	default:
+	if cfg.Judgment.Mode != "" && cfg.Judgment.Mode != JudgmentModeOff && (!(cfg.Judgment.Mode == JudgmentModeShadow || cfg.Judgment.Mode == JudgmentModeAssist) || !cfg.Judgment.Enabled) {
 		return configInvalid("judgment.mode", cfg.Judgment.Mode)
 	}
 	return nil
 }
-
-func configInvalid(key, value string) error {
-	return &Error{Code: "config_invalid", Message: key + " 不合法: " + value}
+func configInvalid(key, val string) error {
+	return &Error{Code: "config_invalid", Message: key + " 不合法: " + val}
 }
-
-// JudgmentEffectiveMode 归一化显示/装配用的 judgment mode：空值按 off。
 func JudgmentEffectiveMode(mode string) string {
 	if strings.TrimSpace(mode) == "" {
 		return JudgmentModeOff
 	}
 	return mode
 }
-func oneOf(value string, allowed ...string) bool {
-	for _, item := range allowed {
-		if value == item {
-			return true
-		}
-	}
-	return false
+func parseBool(v string) bool {
+	return slices.Contains([]string{"1", "true", "yes", "on"}, strings.ToLower(strings.TrimSpace(v)))
 }
-func parseBool(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
-
 func rejectSecretLikeSettings(value any, path []string) error {
 	switch typed := value.(type) {
 	case map[string]any:
-		for key, child := range typed {
-			childPath := append(path, key)
-			if secretLikeKey(key) {
-				return &Error{Code: "config_secret_rejected", Message: "配置包含 secret-like 字段 " + strings.Join(childPath, ".")}
+		for k, child := range typed {
+			cp := append(path, k)
+			if secretLikeKey(k) {
+				return &Error{Code: "config_secret_rejected", Message: "配置包含 secret-like 字段 " + strings.Join(cp, ".")}
 			}
-			if err := rejectSecretLikeSettings(child, childPath); err != nil {
+			if err := rejectSecretLikeSettings(child, cp); err != nil {
 				return err
 			}
 		}
@@ -850,126 +441,77 @@ func rejectSecretLikeSettings(value any, path []string) error {
 	}
 	return nil
 }
-
-func secretLikeKey(key string) bool {
-	key = strings.ToLower(strings.TrimSpace(key))
-	for _, marker := range []string{"token", "secret", "password", "cookie", "authorization", "webhook"} {
-		if strings.Contains(key, marker) {
+func containsAny(s string, needles ...string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	for _, n := range needles {
+		if strings.Contains(s, n) {
 			return true
 		}
 	}
 	return false
 }
-
-func secretLikeValue(value string) bool {
-	value = strings.ToLower(strings.TrimSpace(value))
-	markers := []string{"bearer ", "authorization:", "token=", "secret=", "password=", "cookie=", "/webhook/", "webhook_url"}
-	for _, marker := range markers {
-		if strings.Contains(value, marker) {
-			return true
-		}
-	}
-	return false
+func secretLikeKey(k string) bool {
+	return containsAny(k, "token", "secret", "password", "cookie", "authorization", "webhook")
+}
+func secretLikeValue(v string) bool {
+	return containsAny(v, "bearer ", "authorization:", "token=", "secret=", "password=", "cookie=", "/webhook/", "webhook_url")
 }
 
-func copyStringMap(src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return map[string]string{}
-	}
-	dst := make(map[string]string, len(src))
-	for key, value := range src {
-		dst[key] = value
-	}
-	return dst
-}
-
-func validThemeRole(role string) bool {
-	return oneOf(role, "accent", "muted", "rule", "success", "warning", "danger", "key", "value", "path", "link", "code", "heading")
-}
-
-func validColorValue(value string) bool {
-	value = strings.TrimSpace(strings.ToLower(value))
-	if value == "" {
+func validColorValue(v string) bool {
+	v = strings.TrimSpace(strings.ToLower(v))
+	if v == "" {
 		return false
 	}
-	if len(value) == 4 || len(value) == 7 {
-		if value[0] == '#' {
-			for _, r := range value[1:] {
-				if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
-					return false
-				}
+	if (len(v) == 4 || len(v) == 7) && v[0] == '#' {
+		for _, r := range v[1:] {
+			if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+				return false
 			}
-			return true
 		}
-	}
-	if _, err := strconv.Atoi(value); err == nil {
 		return true
 	}
-	return oneOf(value,
+	if _, err := strconv.Atoi(v); err == nil {
+		return true
+	}
+	return slices.Contains([]string{
 		"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
 		"bright-black", "bright-red", "bright-green", "bright-yellow", "bright-blue", "bright-magenta", "bright-cyan", "bright-white",
-	)
+	}, v)
 }
-
 func Value(cfg Config, key string) (string, bool) {
-	switch key {
-	case "vault":
-		return cfg.Vault, true
-	case "identity":
-		return cfg.Identity, true
-	case "remote.api_url":
-		return cfg.Remote.APIURL, true
-	case "remote.mode":
-		return cfg.Remote.Mode, true
-	case "output.color":
-		return cfg.Output.Color, true
-	case "output.style":
-		return cfg.Output.Style, true
-	case "output.theme":
-		return cfg.Output.Theme, true
-	case "output.width":
-		return strconv.Itoa(cfg.Output.Width), true
-	case "output.markdown.enabled":
-		return strconv.FormatBool(cfg.Output.Markdown.Enabled), true
-	case "output.markdown.style":
-		return cfg.Output.Markdown.Style, true
-	case "output.markdown.pager":
-		return cfg.Output.Markdown.Pager, true
-	case "editor.command":
-		return cfg.Editor.Command, true
-	case "note.status":
-		return cfg.Note.Status, true
-	case "note.kind":
-		return cfg.Note.Kind, true
-	case "search.limit":
-		return strconv.Itoa(cfg.Search.Limit), true
-	case "search.allow_stale":
-		return strconv.FormatBool(cfg.Search.AllowStale), true
-	case "storage.backend":
-		return cfg.Storage.Backend, true
-	case "storage.bucket":
-		return cfg.Storage.Bucket, true
-	case "storage.region":
-		return cfg.Storage.Region, true
-	case "storage.prefix":
-		return cfg.Storage.Prefix, true
-	case "storage.endpoint":
-		return cfg.Storage.Endpoint, true
-	case "storage.profile":
-		return cfg.Storage.Profile, true
-	case "judgment.enabled":
-		return strconv.FormatBool(cfg.Judgment.Enabled), true
-	case "judgment.mode":
-		return JudgmentEffectiveMode(cfg.Judgment.Mode), true
-	default:
-		if role, ok := strings.CutPrefix(key, "themes.custom."); ok {
-			value, exists := cfg.Themes.Custom[role]
-			return value, exists
-		}
+	if key == "storage.token" {
 		return "", false
 	}
+	if key == "judgment.mode" {
+		return JudgmentEffectiveMode(cfg.Judgment.Mode), true
+	}
+	sp, ip, bp := cfgBindings(&cfg)
+	if p, ok := sp[key]; ok {
+		return *p, true
+	}
+	if p, ok := ip[key]; ok {
+		return strconv.Itoa(*p), true
+	}
+	if p, ok := bp[key]; ok {
+		return strconv.FormatBool(*p), true
+	}
+	if role, ok := strings.CutPrefix(key, "themes.custom."); ok {
+		v, exists := cfg.Themes.Custom[role]
+		return v, exists
+	}
+	return "", false
 }
-
+func readYAMLMap(path string) (map[string]any, error) {
+	data := map[string]any{}
+	body, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) || len(strings.TrimSpace(string(body))) == 0 {
+		return data, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return data, yaml.Unmarshal(body, &data)
+}
 func SetValue(path, key, value string) error {
 	if secretLikeKey(key) || secretLikeValue(value) {
 		return &Error{Code: "config_secret_rejected", Message: "配置 key/value 疑似包含 secret"}
@@ -982,97 +524,59 @@ func SetValue(path, key, value string) error {
 	if err != nil {
 		return err
 	}
-	setNestedValue(data, strings.Split(key, "."), parsed)
-	return writeYAMLMap(path, data)
+	cur := data
+	parts := strings.Split(key, ".")
+	for _, p := range parts[:len(parts)-1] {
+		child, _ := cur[p].(map[string]any)
+		if child == nil {
+			child = map[string]any{}
+			cur[p] = child
+		}
+		cur = child
+	}
+	cur[parts[len(parts)-1]] = parsed
+	return safeio.WriteYAMLAtomic(path, data, 0o644)
 }
-
 func UnsetValue(path, key string) error {
 	data, err := readYAMLMap(path)
 	if err != nil {
 		return err
 	}
-	unsetNestedValue(data, strings.Split(key, "."))
-	return writeYAMLMap(path, data)
-}
-
-func readYAMLMap(path string) (map[string]any, error) {
-	data := map[string]any{}
-	body, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return data, nil
+	var del func(map[string]any, []string) bool
+	del = func(m map[string]any, parts []string) bool {
+		if len(parts) == 1 {
+			delete(m, parts[0])
+			return len(m) == 0
 		}
-		return nil, err
+		if child, _ := m[parts[0]].(map[string]any); child != nil && del(child, parts[1:]) {
+			delete(m, parts[0])
+		}
+		return len(m) == 0
 	}
-	if len(strings.TrimSpace(string(body))) == 0 {
-		return data, nil
-	}
-	if err := yaml.Unmarshal(body, &data); err != nil {
-		return nil, err
-	}
-	return data, nil
+	del(data, strings.Split(key, "."))
+	return safeio.WriteYAMLAtomic(path, data, 0o644)
 }
-
-func writeYAMLMap(path string, data map[string]any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	body, err := yaml.Marshal(data)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, body, 0o644)
-}
-
 func parseConfigValue(key, value string) (any, error) {
 	switch key {
 	case "output.width", "search.limit":
-		parsed, err := strconv.Atoi(value)
+		n, err := strconv.Atoi(value)
 		if err != nil {
 			return nil, configInvalid(key, value)
 		}
-		return parsed, nil
+		return n, nil
 	case "output.markdown.enabled", "search.allow_stale", "judgment.enabled":
-		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "1", "true", "yes", "on":
+		low := strings.ToLower(strings.TrimSpace(value))
+		if slices.Contains([]string{"1", "true", "yes", "on"}, low) {
 			return true, nil
-		case "0", "false", "no", "off":
-			return false, nil
-		default:
-			return nil, configInvalid(key, value)
 		}
+		if slices.Contains([]string{"0", "false", "no", "off"}, low) {
+			return false, nil
+		}
+		return nil, configInvalid(key, value)
 	default:
 		if _, ok := Value(DefaultConfig(), key); ok || strings.HasPrefix(key, "themes.custom.") {
 			return value, nil
 		}
 		return nil, configInvalid(key, value)
 	}
-}
-
-func setNestedValue(data map[string]any, parts []string, value any) {
-	if len(parts) == 1 {
-		data[parts[0]] = value
-		return
-	}
-	child, _ := data[parts[0]].(map[string]any)
-	if child == nil {
-		child = map[string]any{}
-		data[parts[0]] = child
-	}
-	setNestedValue(child, parts[1:], value)
-}
-
-func unsetNestedValue(data map[string]any, parts []string) bool {
-	if len(parts) == 1 {
-		delete(data, parts[0])
-		return len(data) == 0
-	}
-	child, _ := data[parts[0]].(map[string]any)
-	if child == nil {
-		return false
-	}
-	if unsetNestedValue(child, parts[1:]) {
-		delete(data, parts[0])
-	}
-	return len(data) == 0
 }

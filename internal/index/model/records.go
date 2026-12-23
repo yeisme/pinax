@@ -1,10 +1,9 @@
 // Package model 定义 internal/index 本地索引投影的全部 GORM 模型。
 //
 // Markdown vault 是真源，SQLite 索引只是可重建投影。这里只放纯数据模型，
-// 不放业务查询逻辑：普通业务读写必须通过 internal/index/query 生成的类型化 DAO，
-// GORM runtime 只保留连接、迁移、事务和少数集中 helper。
+// 不放业务查询逻辑：普通业务读写通过 GORM 模型操作访问，禁止 database/sql 与手写 SQL。
 //
-// 主键约束：gen DAO 的 Save（upsert）以模型 primaryKey 字段作为 SQLite
+// 主键约束：GORM Save（upsert）以模型 primaryKey 字段作为 SQLite
 // ON CONFLICT 冲突目标，因此调整任何模型的 primaryKey 都属于 schema 变更；
 // AutoMigrate 不会重建既有表主键，internal/index migrate 的
 // repairPrimaryKeyDrift 会检测实际表主键与模型不一致的漂移并重建该表。
@@ -89,7 +88,7 @@ type LinkRecord struct {
 type SearchTokenRecord struct {
 	ID       uint   `gorm:"primaryKey"`
 	ObjectID string `gorm:"index"`
-	Token    string `gorm:"index;index:idx_search_token_note,priority:1;index:idx_search_token_field_note,priority:1"`
+	Token    string `gorm:"index:idx_search_token_note,priority:1;index:idx_search_token_field_note,priority:1"`
 	NotePath string `gorm:"index;index:idx_search_token_note,priority:2;index:idx_search_token_field_note,priority:3"`
 	Field    string `gorm:"index:idx_search_token_field_note,priority:2"`
 	Count    int

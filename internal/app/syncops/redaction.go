@@ -20,53 +20,44 @@ func NormalizePathPolicy(policy string) string {
 		return "default"
 	}
 }
-
 func SanitizeOperations(ops []syncplan.Operation, policy string) []syncplan.Operation {
 	if len(ops) == 0 {
 		return nil
 	}
-	policy = NormalizePathPolicy(policy)
-	out := make([]syncplan.Operation, 0, len(ops))
-	for _, op := range ops {
-		op.Path = RedactPath(op.Path, policy)
-		op.FromPath = RedactPath(op.FromPath, policy)
-		op.ToPath = RedactPath(op.ToPath, policy)
+	policy, out := NormalizePathPolicy(policy), make([]syncplan.Operation, len(ops))
+	for i, op := range ops {
+		op.Path, op.FromPath, op.ToPath = RedactPath(op.Path, policy), RedactPath(op.FromPath, policy), RedactPath(op.ToPath, policy)
 		if policy == "hash" && op.PathHash == "" && op.Path != "" {
 			op.PathHash = op.Path
-		}
-		if policy == "omitted" {
+		} else if policy == "omitted" {
 			op.PathHash = ""
 		}
-		out = append(out, op)
+		out[i] = op
 	}
 	return out
 }
-
 func SanitizePlan(plan syncplan.Plan, policy string) syncplan.Plan {
 	plan.Operations = SanitizeOperations(plan.Operations, policy)
 	return plan
 }
-
-func RedactPath(pathValue, policy string) string {
-	pathValue = filepath.ToSlash(strings.TrimSpace(pathValue))
-	if pathValue == "" {
+func RedactPath(p, policy string) string {
+	if p = filepath.ToSlash(strings.TrimSpace(p)); p == "" {
 		return ""
 	}
 	switch NormalizePathPolicy(policy) {
 	case "hash":
-		sum := sha256.Sum256([]byte(pathValue))
+		sum := sha256.Sum256([]byte(p))
 		return "path_sha256:" + hex.EncodeToString(sum[:])
 	case "omitted":
 		return ""
 	default:
-		return SanitizeString(pathValue)
+		return SanitizeString(p)
 	}
 }
-
-func SanitizeString(value string) string {
-	value = redaction.Cloud(value)
-	for _, marker := range []string{"Authorization", "Cookie", "provider payload", "provider stderr", "NOTICE:", "CRITICAL:", "rclone copyto failed"} {
-		value = strings.ReplaceAll(value, marker, "[REDACTED]")
+func SanitizeString(v string) string {
+	v = redaction.Cloud(v)
+	for _, m := range []string{"Authorization", "Cookie", "provider payload", "provider stderr", "NOTICE:", "CRITICAL:", "rclone copyto failed"} {
+		v = strings.ReplaceAll(v, m, "[REDACTED]")
 	}
-	return value
+	return v
 }

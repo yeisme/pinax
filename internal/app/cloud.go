@@ -11,387 +11,248 @@ import (
 	pinaxcloud "github.com/yeisme/pinax/internal/remote"
 )
 
-func (s *Service) CloudBackendSetS3(_ context.Context, req CloudBackendSetRequest) (domain.Projection, error) {
-	root, err := cleanVaultPath(req.VaultPath)
-	if err != nil {
-		return errorProjection("cloud.backend.set", err), err
-	}
-	if err := ensureVaultAssets(root); err != nil {
-		return errorProjection("cloud.backend.set", err), err
-	}
-	bucket := strings.TrimSpace(req.Bucket)
-	region := strings.TrimSpace(req.Region)
-	workspaceID := strings.TrimSpace(req.WorkspaceID)
-	deviceID := strings.TrimSpace(req.DeviceID)
-	if bucket == "" || region == "" || workspaceID == "" || deviceID == "" {
-		commandErr := &domain.CommandError{Code: "invalid_cloud_config", Message: "s3 cloud backend configuration is incomplete", Hint: "Provide --bucket, --region, --workspace, and --device"}
-		return domain.NewErrorProjection("cloud.backend.set", commandErr), commandErr
-	}
-	prefix := strings.Trim(strings.TrimSpace(req.Prefix), "/")
-	addressingStyle := normalizeCloudS3AddressingStyle(req.AddressingStyle)
-	if addressingStyle == "invalid" {
-		commandErr := &domain.CommandError{Code: "invalid_cloud_config", Message: "s3 addressing style is invalid", Hint: "Use --addressing-style auto, path, or virtual-hosted"}
-		return domain.NewErrorProjection("cloud.backend.set", commandErr), commandErr
-	}
-	endpointURL := strings.TrimSpace(req.Endpoint)
-	pathStyle := cloudS3PathStyle(endpointURL, addressingStyle)
-	endpoint := buildS3CloudEndpoint(bucket, prefix, endpointURL, region, strings.TrimSpace(req.Profile), addressingStyle, pathStyle)
-	secretRef := strings.TrimSpace(req.SecretRef)
-	if secretRef == "" && strings.TrimSpace(req.Profile) != "" {
-		secretRef = "profile://" + strings.TrimSpace(req.Profile)
-	}
-	encryptionSecretRef, err := persistentEncryptionSecretRef(root, workspaceID, req.EncryptionSecretRef)
-	if err != nil {
-		return errorProjection("cloud.backend.set", err), err
-	}
-	state, err := pinaxcloud.Login(root, pinaxcloud.LoginRequest{Endpoint: endpoint, WorkspaceID: workspaceID, DeviceID: deviceID, SecretRef: secretRef, EncryptionSecretRef: encryptionSecretRef, BackendKind: "s3-direct", S3: &pinaxcloud.S3Config{Bucket: bucket, Prefix: prefix, Endpoint: endpointURL, Region: region, Profile: strings.TrimSpace(req.Profile), AddressingStyle: addressingStyle, PathStyle: pathStyle}})
-	if err != nil {
-		projection, commandErr := cloudBackendSetErrorProjection(err)
-		return projection, commandErr
-	}
-	projection := domain.NewProjection("cloud.backend.set", "S3 direct cloud backend configured.")
-	addCloudStateFacts(&projection, state)
-	projection.Facts["backend_kind"] = "s3-direct"
-	projection.Facts["bucket"] = bucket
-	projection.Facts["region"] = region
-	if prefix != "" {
-		projection.Facts["prefix"] = prefix
-	}
-	if strings.TrimSpace(req.Profile) != "" {
-		projection.Facts["credential_source"] = "profile"
-	}
-	if addressingStyle != "" {
-		projection.Facts["addressing_style"] = addressingStyle
-	}
-	projection.Facts["path_style"] = fmt.Sprint(pathStyle)
-	projection.Data = pinaxcloud.RedactedData(state)
-	if warning := weakEncryptionKeyWarning(state); warning != nil {
-		projection.Warnings = append(projection.Warnings, *warning)
-	}
-	projection.Actions = []domain.Action{{Name: "doctor", Command: fmt.Sprintf("pinax cloud doctor --vault %s --json", shellQuote(root))}}
-	return projection, nil
-}
+const (
+	syncTargetCapsa      = "capsa"
+	syncTargetCloud      = "cloud"
+	syncTargetPinaxCloud = "pinax-cloud"
+)
 
-func (s *Service) CapsaBackendSetS3(ctx context.Context, req CloudBackendSetRequest) (domain.Projection, error) {
-	projection, err := s.CloudBackendSetS3(ctx, req)
-	return capsaCloudProjection(projection, err)
-}
+type scTryErr struct{ err error }
 
-func cloudBackendSetErrorProjection(err error) (domain.Projection, error) {
-	msg := err.Error()
-	commandErr := &domain.CommandError{Code: "invalid_cloud_config", Message: msg, Hint: "Use a supported cloud backend such as server, s3, or rclone"}
-	return domain.NewErrorProjection("cloud.backend.set", commandErr), commandErr
+func scOK(err error) {
+	if hasErr(err) {
+		panic(scTryErr{err})
+	}
 }
-
-func (s *Service) CloudBackendSetRclone(_ context.Context, req CloudBackendSetRequest) (domain.Projection, error) {
-	root, err := cleanVaultPath(req.VaultPath)
-	if err != nil {
-		return errorProjection("cloud.backend.set", err), err
-	}
-	if err := ensureVaultAssets(root); err != nil {
-		return errorProjection("cloud.backend.set", err), err
-	}
-	remoteName := strings.TrimSpace(req.Remote)
-	workspaceID := strings.TrimSpace(req.WorkspaceID)
-	deviceID := strings.TrimSpace(req.DeviceID)
-	if remoteName == "" || workspaceID == "" || deviceID == "" {
-		commandErr := &domain.CommandError{Code: "invalid_cloud_config", Message: "rclone cloud backend configuration is incomplete", Hint: "Provide --remote, --workspace, and --device"}
-		return domain.NewErrorProjection("cloud.backend.set", commandErr), commandErr
-	}
-	endpoint := rcloneEndpoint(remoteName)
-	secretRef := strings.TrimSpace(req.SecretRef)
-	if secretRef == "" {
-		secretRef = "rclone://" + remoteName
-	}
-	state, err := pinaxcloud.Login(root, pinaxcloud.LoginRequest{Endpoint: endpoint, WorkspaceID: workspaceID, DeviceID: deviceID, SecretRef: secretRef, BackendKind: "rclone-direct"})
-	if err != nil {
-		projection, commandErr := cloudBackendSetErrorProjection(err)
-		return projection, commandErr
-	}
-	projection := domain.NewProjection("cloud.backend.set", "Rclone direct cloud backend configured.")
-	addCloudStateFacts(&projection, state)
-	projection.Facts["backend_kind"] = "rclone-direct"
-	projection.Facts["remote"] = remoteName
-	projection.Facts["credential_source"] = "rclone"
-	projection.Data = pinaxcloud.RedactedData(state)
-	projection.Actions = []domain.Action{{Name: "doctor", Command: fmt.Sprintf("pinax cloud doctor --vault %s --json", shellQuote(root))}}
-	return projection, nil
+func scVal[T any](v T, err error) T {
+	scOK(err)
+	return v
 }
-
-func (s *Service) CapsaBackendSetRclone(ctx context.Context, req CloudBackendSetRequest) (domain.Projection, error) {
-	projection, err := s.CloudBackendSetRclone(ctx, req)
-	return capsaCloudProjection(projection, err)
-}
-
-func rcloneEndpoint(remoteName string) string {
-	remoteName = strings.TrimSpace(remoteName)
-	name, rest, ok := strings.Cut(remoteName, ":")
+func scGuard(ok bool, code, msg, hint string) {
 	if !ok {
-		return "rclone://" + strings.Trim(remoteName, "/")
-	}
-	return "rclone://" + strings.Trim(name, "/") + "/" + strings.Trim(rest, "/")
-}
-
-func buildS3CloudEndpoint(bucket, prefix, endpointURL, region, profile, addressingStyle string, pathStyle bool) string {
-	endpoint := "s3://" + bucket
-	if prefix != "" {
-		endpoint += "/" + prefix
-	}
-	values := url.Values{}
-	if endpointURL != "" {
-		values.Set("endpoint", endpointURL)
-	}
-	if addressingStyle != "" {
-		values.Set("addressing_style", addressingStyle)
-	}
-	if pathStyle {
-		values.Set("path_style", "true")
-	}
-	if region != "" {
-		values.Set("region", region)
-	}
-	if profile != "" {
-		values.Set("profile", profile)
-	}
-	if encoded := values.Encode(); encoded != "" {
-		endpoint += "?" + encoded
-	}
-	return endpoint
-}
-
-func normalizeCloudS3AddressingStyle(style string) string {
-	switch strings.ToLower(strings.TrimSpace(style)) {
-	case "", "auto":
-		return ""
-	case "path", "path-style", "path_style":
-		return "path"
-	case "virtual", "virtual-hosted", "virtual_hosted":
-		return "virtual-hosted"
-	default:
-		return "invalid"
+		panic(scTryErr{cmdErr(code, msg, hint)})
 	}
 }
-
-func cloudS3PathStyle(endpointURL, addressingStyle string) bool {
-	switch addressingStyle {
-	case "path":
-		return true
-	case "virtual-hosted":
-		return false
+func scCatch(errp *error) {
+	if r := recover(); r != nil {
+		if te, ok := r.(scTryErr); ok {
+			*errp = te.err
+			return
+		}
+		panic(r)
 	}
-	return backendS3PathStyle(endpointURL)
+}
+func scPick[T any](cond bool, a, b T) T {
+	if cond {
+		return a
+	}
+	return b
+}
+func withVault(cmd, vaultPath string, ensure bool, fn func(root string) (domain.Projection, error)) (domain.Projection, error) {
+	root, err := cleanVaultPath(vaultPath)
+	if err != nil {
+		return errProj(cmd, err)
+	}
+	if ensure {
+		if err := ensureVaultAssets(root); err != nil {
+			return errProj(cmd, err)
+		}
+	}
+	return fn(root)
+}
+func scVault(cmd, vaultPath string, ensure bool, fn func(root string) (domain.Projection, error)) (domain.Projection, error) {
+	return withVault(cmd, vaultPath, ensure, func(root string) (p domain.Projection, e error) {
+		defer func() {
+			if r := recover(); r != nil {
+				if te, ok := r.(scTryErr); ok {
+					p, e = errProj(cmd, te.err)
+					return
+				}
+				panic(r)
+			}
+		}()
+		return fn(root)
+	})
 }
 
+var SupportedSyncCapabilities = map[string]bool{"repository-encrypted-s3-v1": true, "capsa-remote-commit-v1": true, "pull-only-bootstrap-v1": true}
+
+func syncCapabilityGate(_ string) error {
+	return nil
+}
+func cloudStateProjection(cmd, summary string, state pinaxcloud.State, actionName, actionCmd string, extraFacts ...string) domain.Projection {
+	p := domain.NewProjection(cmd, summary)
+	encRef := strings.TrimSpace(pinaxcloud.EncryptionSecretRef(state.Config))
+	setNonEmptyFacts(p.Facts, "configured", "true", "backend_kind", trimmedOr(state.Config.BackendKind, "server"), "endpoint", state.Config.Endpoint, "workspace_id", state.Config.WorkspaceID, "device_id", state.Config.DeviceID, "session_status", state.Session.Status, "secret_ref_configured", boolFact(strings.TrimSpace(state.Config.SecretRef) != ""), "encryption_secret_ref_configured", boolFact(encRef != ""), "encryption_secret_persistence", scPick(strings.HasPrefix(encRef, "stored://"), "user_config", scPick(encRef != "", "configured_ref", "")))
+	setNonEmptyFacts(p.Facts, extraFacts...)
+	p.Data, p.Actions = pinaxcloud.RedactedData(state), acts(actionName, actionCmd)
+	return p
+}
+func backendS3PathStyle(endpoint string) bool {
+	ep := strings.ToLower(strings.TrimSpace(endpoint))
+	return ep != "" && !strings.Contains(ep, ".myqcloud.com") && !strings.Contains(ep, ".myqcloud.com.cn")
+}
+
+func (s *Service) CloudBackendSetS3(_ context.Context, req CloudBackendSetRequest) (domain.Projection, error) {
+	return scVault("cloud.backend.set", req.VaultPath, true, func(root string) (domain.Projection, error) {
+		bucket, region, wsID, devID := strings.TrimSpace(req.Bucket), strings.TrimSpace(req.Region), strings.TrimSpace(req.WorkspaceID), strings.TrimSpace(req.DeviceID)
+		scGuard(bucket != "" && region != "" && wsID != "" && devID != "", "invalid_cloud_config", "s3 cloud backend configuration is incomplete", "Provide --bucket, --region, --workspace, and --device")
+		prefix, profile, epURL := strings.Trim(strings.TrimSpace(req.Prefix), "/"), strings.TrimSpace(req.Profile), strings.TrimSpace(req.Endpoint)
+		addrStyle, ok := map[string]string{"": "", "auto": "", "path": "path", "path-style": "path", "path_style": "path", "virtual": "virtual-hosted", "virtual-hosted": "virtual-hosted", "virtual_hosted": "virtual-hosted"}[strings.ToLower(strings.TrimSpace(req.AddressingStyle))]
+		scGuard(ok, "invalid_cloud_config", "s3 addressing style is invalid", "Use --addressing-style auto, path, or virtual-hosted")
+		pathStyle, ep, v := addrStyle == "path" || (addrStyle != "virtual-hosted" && backendS3PathStyle(epURL)), "s3://"+bucket+scPick(prefix != "", "/"+prefix, ""), url.Values{}
+		for _, kv := range [][2]string{{"endpoint", epURL}, {"addressing_style", addrStyle}, {"region", region}, {"profile", profile}, {"path_style", scPick(pathStyle, "true", "")}} {
+			if kv[1] != "" {
+				v.Set(kv[0], kv[1])
+			}
+		}
+		if enc := v.Encode(); enc != "" {
+			ep += "?" + enc
+		}
+		secretRef, encRef := trimmedOr(req.SecretRef, scPick(profile != "", "profile://"+profile, "")), scVal(persistentEncryptionSecretRef(root, wsID, req.EncryptionSecretRef))
+		state, err := pinaxcloud.Login(root, pinaxcloud.LoginRequest{Endpoint: ep, WorkspaceID: wsID, DeviceID: devID, SecretRef: secretRef, EncryptionSecretRef: encRef, BackendKind: "s3-direct", S3: &pinaxcloud.S3Config{Bucket: bucket, Prefix: prefix, Endpoint: epURL, Region: region, Profile: profile, AddressingStyle: addrStyle, PathStyle: pathStyle}})
+		if err != nil {
+			return cmdErrProj("cloud.backend.set", "invalid_cloud_config", err.Error(), "Use a supported cloud backend such as server, s3, or rclone")
+		}
+		proj := cloudStateProjection("cloud.backend.set", "S3 direct cloud backend configured.", state, "doctor", fmt.Sprintf("pinax cloud doctor --vault %s --json", shellQuote(root)), "backend_kind", "s3-direct", "bucket", bucket, "region", region, "prefix", prefix, "addressing_style", addrStyle, "path_style", boolFact(pathStyle), "credential_source", scPick(profile != "", "profile", ""))
+		if w := weakEncryptionKeyWarning(state); w != nil {
+			proj.Warnings = append(proj.Warnings, *w)
+		}
+		return proj, nil
+	})
+}
 func persistentEncryptionSecretRef(root, workspaceID, requested string) (string, error) {
 	if ref := strings.TrimSpace(requested); ref != "" {
 		return ref, nil
 	}
 	if existing, err := pinaxcloud.Load(root); err == nil {
-		if ref := strings.TrimSpace(existing.Config.EncryptionSecretRef); ref != "" {
-			return ref, nil
-		}
-		if ref := strings.TrimSpace(existing.Config.SecretRef); ref != "" {
+		if ref := trimmedOr(existing.Config.EncryptionSecretRef, strings.TrimSpace(existing.Config.SecretRef)); ref != "" {
 			return ref, nil
 		}
 	}
-	name := "capsa-sync-" + strings.Trim(strings.TrimSpace(workspaceID), " /\\")
-	if name == "capsa-sync-" {
-		name = "capsa-sync-default"
-	}
-	return pinaxprofile.EnsureStoredSecret(name)
+	return pinaxprofile.EnsureStoredSecret("capsa-sync-" + trimmedOr(strings.Trim(strings.TrimSpace(workspaceID), " /\\"), "default"))
 }
-
 func (s *Service) CloudLogin(_ context.Context, req CloudLoginRequest) (domain.Projection, error) {
-	root, err := cleanVaultPath(req.VaultPath)
-	if err != nil {
-		return errorProjection("cloud.login", err), err
-	}
-	if err := ensureVaultAssets(root); err != nil {
-		return errorProjection("cloud.login", err), err
-	}
-	encryptionSecretRef, err := persistentEncryptionSecretRef(root, req.WorkspaceID, req.EncryptionSecretRef)
-	if err != nil {
-		return errorProjection("cloud.login", err), err
-	}
-	state, err := pinaxcloud.Login(root, pinaxcloud.LoginRequest{Endpoint: req.Endpoint, WorkspaceID: req.WorkspaceID, DeviceID: req.DeviceID, SecretRef: req.SecretRef, EncryptionSecretRef: encryptionSecretRef})
-	if err != nil {
-		msg := err.Error()
-		if strings.Contains(msg, "unsupported remote scheme") || strings.Contains(msg, "invalid endpoint URI") || strings.Contains(msg, "endpoint URI must specify a scheme") {
-			commandErr := &domain.CommandError{Code: "invalid_cloud_config", Message: msg, Hint: "Use a supported scheme, such as s3:// or file://"}
-			return domain.NewErrorProjection("cloud.login", commandErr), commandErr
+	return scVault("cloud.login", req.VaultPath, true, func(root string) (domain.Projection, error) {
+		encRef := scVal(persistentEncryptionSecretRef(root, req.WorkspaceID, req.EncryptionSecretRef))
+		state, err := pinaxcloud.Login(root, pinaxcloud.LoginRequest{Endpoint: req.Endpoint, WorkspaceID: req.WorkspaceID, DeviceID: req.DeviceID, SecretRef: req.SecretRef, EncryptionSecretRef: encRef})
+		if err != nil {
+			if msg := err.Error(); strings.Contains(msg, "unsupported remote scheme") || strings.Contains(msg, "invalid endpoint URI") || strings.Contains(msg, "endpoint URI must specify a scheme") {
+				return cmdErrProj("cloud.login", "invalid_cloud_config", msg, "Use a supported scheme, such as s3:// or file://")
+			}
+			return cmdErrProj("cloud.login", "invalid_cloud_config", "cloud login configuration is incomplete", "Provide --endpoint, --workspace, --device, and --secret-ref")
 		}
-		commandErr := &domain.CommandError{Code: "invalid_cloud_config", Message: "cloud login configuration is incomplete", Hint: "Provide --endpoint, --workspace, --device, and --secret-ref"}
-		return domain.NewErrorProjection("cloud.login", commandErr), commandErr
-	}
-	projection := domain.NewProjection("cloud.login", "Cloud backend configured.")
-	addCloudStateFacts(&projection, state)
-	projection.Data = pinaxcloud.RedactedData(state)
-	projection.Actions = []domain.Action{{Name: "status", Command: fmt.Sprintf("pinax cloud status --vault %s --json", shellQuote(root))}}
-	return projection, nil
+		return cloudStateProjection("cloud.login", "Cloud backend configured.", state, "status", fmt.Sprintf("pinax cloud status --vault %s --json", shellQuote(root))), nil
+	})
 }
-
-func (s *Service) CapsaLogin(ctx context.Context, req CloudLoginRequest) (domain.Projection, error) {
-	projection, err := s.CloudLogin(ctx, req)
-	return capsaCloudProjection(projection, err)
-}
-
 func (s *Service) CloudStatus(_ context.Context, req CloudRequest) (domain.Projection, error) {
-	root, err := cleanVaultPath(req.VaultPath)
-	if err != nil {
-		return errorProjection("cloud.status", err), err
-	}
-	state, err := pinaxcloud.Load(root)
-	if err != nil {
-		return cloudStateErrorProjection("cloud.status", root, err)
-	}
-	projection := domain.NewProjection("cloud.status", "Cloud backend status read.")
-	addCloudStateFacts(&projection, state)
-	projection.Data = pinaxcloud.RedactedData(state)
-	projection.Actions = []domain.Action{{Name: "doctor", Command: fmt.Sprintf("pinax cloud doctor --vault %s --json", shellQuote(root))}}
-	return projection, nil
+	return withVault("cloud.status", req.VaultPath, false, func(root string) (domain.Projection, error) {
+		state, err := pinaxcloud.Load(root)
+		if err != nil {
+			return cloudStateErrorProjection("cloud.status", root, err)
+		}
+		return cloudStateProjection("cloud.status", "Cloud backend status read.", state, "doctor", fmt.Sprintf("pinax cloud doctor --vault %s --json", shellQuote(root))), nil
+	})
 }
-
-func (s *Service) CapsaStatus(ctx context.Context, req CloudRequest) (domain.Projection, error) {
-	projection, err := s.CloudStatus(ctx, req)
-	return capsaCloudProjection(projection, err)
-}
-
 func (s *Service) CloudLogout(_ context.Context, req CloudRequest) (domain.Projection, error) {
-	root, err := cleanVaultPath(req.VaultPath)
-	if err != nil {
-		return errorProjection("cloud.logout", err), err
-	}
-	if err := pinaxcloud.Logout(root); err != nil {
-		return cloudStateErrorProjection("cloud.logout", root, err)
-	}
-	state, err := pinaxcloud.Load(root)
-	if err != nil {
-		return errorProjection("cloud.logout", err), err
-	}
-	projection := domain.NewProjection("cloud.logout", "Cloud device session logged out.")
-	addCloudStateFacts(&projection, state)
-	projection.Data = pinaxcloud.RedactedData(state)
-	projection.Actions = []domain.Action{{Name: "login", Command: fmt.Sprintf("pinax capsa login --vault %s --endpoint <url> --workspace <id> --device <id> --secret-ref <ref>", shellQuote(root))}}
-	return projection, nil
+	return scVault("cloud.logout", req.VaultPath, false, func(root string) (domain.Projection, error) {
+		if err := pinaxcloud.Logout(root); err != nil {
+			return cloudStateErrorProjection("cloud.logout", root, err)
+		}
+		return cloudStateProjection("cloud.logout", "Cloud device session logged out.", scVal(pinaxcloud.Load(root)), "login", fmt.Sprintf("pinax capsa login --vault %s --endpoint <url> --workspace <id> --device <id> --secret-ref <ref>", shellQuote(root))), nil
+	})
 }
-
-func (s *Service) CapsaLogout(ctx context.Context, req CloudRequest) (domain.Projection, error) {
-	projection, err := s.CloudLogout(ctx, req)
-	return capsaCloudProjection(projection, err)
-}
-
 func (s *Service) CloudDoctor(_ context.Context, req CloudRequest) (domain.Projection, error) {
-	root, err := cleanVaultPath(req.VaultPath)
-	if err != nil {
-		return errorProjection("cloud.doctor", err), err
-	}
-	result := pinaxcloud.Doctor(root)
-	if !result.Configured {
-		commandErr := &domain.CommandError{Code: result.Code, Message: result.Message, Hint: fmt.Sprintf("pinax capsa login --vault %s --endpoint <url> --workspace <id> --device <id> --secret-ref <ref>", shellQuote(root))}
-		return domain.NewErrorProjection("cloud.doctor", commandErr), commandErr
-	}
-	projection := domain.NewProjection("cloud.doctor", "Cloud backend diagnostics passed.")
-	projection.Facts["configured"] = "true"
-	projection.Facts["backend_kind"] = result.BackendKind
-	projection.Facts["auth_boundary"] = result.AuthBoundary
-	projection.Facts["server_audit"] = fmt.Sprint(result.ServerAudit)
-	projection.Facts["endpoint"] = result.Endpoint
-	projection.Facts["workspace_id"] = result.Workspace
-	projection.Facts["device_id"] = result.DeviceID
-	projection.Facts["secret_ref_configured"] = "true"
-	projection.Data = result
-	addEncryptionKeyDoctorCheck(&projection, root)
-	projection.Actions = []domain.Action{{Name: "status", Command: fmt.Sprintf("pinax cloud status --vault %s --json", shellQuote(root))}}
-	return projection, nil
+	return scVault("cloud.doctor", req.VaultPath, false, func(root string) (domain.Projection, error) {
+		res := pinaxcloud.Doctor(root)
+		scGuard(res.Configured, res.Code, res.Message, fmt.Sprintf("pinax capsa login --vault %s --endpoint <url> --workspace <id> --device <id> --secret-ref <ref>", shellQuote(root)))
+		proj, _ := projWith("cloud.doctor", "Cloud backend diagnostics passed.", res, nil, acts("status", fmt.Sprintf("pinax cloud status --vault %s --json", shellQuote(root))), "configured", "true", "backend_kind", res.BackendKind, "auth_boundary", res.AuthBoundary, "server_audit", boolFact(res.ServerAudit), "endpoint", res.Endpoint, "workspace_id", res.Workspace, "device_id", res.DeviceID, "secret_ref_configured", "true")
+		if st, err := pinaxcloud.Load(root); err == nil {
+			curID := strings.TrimSpace(pinaxcloud.KeyID(pinaxcloud.EncryptionSecretRef(st.Config)))
+			if stored, err := readCurrentSyncState(root); curID != "" && err == nil && strings.TrimSpace(stored.LastKeyID) != "" && stored.LastKeyID != curID {
+				proj.Warnings = append(proj.Warnings, domain.ProjectionWarning{Code: "encryption_key_mismatch", Message: fmt.Sprintf("Current encryption key id %s does not match the key id %s used during the last sync", curID, stored.LastKeyID), Hint: "Restore the previous encryption secret or run pinax sync push --yes to re-encrypt with the current key"})
+			}
+		}
+		return proj, nil
+	})
 }
-
+func (s *Service) CapsaBackendSetS3(ctx context.Context, req CloudBackendSetRequest) (domain.Projection, error) {
+	return capsaCloudProjection(s.CloudBackendSetS3(ctx, req))
+}
+func (s *Service) CapsaLogin(ctx context.Context, req CloudLoginRequest) (domain.Projection, error) {
+	return capsaCloudProjection(s.CloudLogin(ctx, req))
+}
+func (s *Service) CapsaStatus(ctx context.Context, req CloudRequest) (domain.Projection, error) {
+	return capsaCloudProjection(s.CloudStatus(ctx, req))
+}
+func (s *Service) CapsaLogout(ctx context.Context, req CloudRequest) (domain.Projection, error) {
+	return capsaCloudProjection(s.CloudLogout(ctx, req))
+}
 func (s *Service) CapsaDoctor(ctx context.Context, req CloudRequest) (domain.Projection, error) {
-	projection, err := s.CloudDoctor(ctx, req)
-	return capsaCloudProjection(projection, err)
+	return capsaCloudProjection(s.CloudDoctor(ctx, req))
 }
-
-func capsaCloudProjection(projection domain.Projection, err error) (domain.Projection, error) {
-	rewriteProjectionCommands(&projection, syncTargetCloud, syncTargetCapsa)
-	if projection.Facts == nil {
-		projection.Facts = map[string]string{}
+func capsaCloudProjection(proj domain.Projection, err error) (domain.Projection, error) {
+	rewriteProjectionCommands(&proj, syncTargetCloud, syncTargetCapsa)
+	if proj.Facts == nil {
+		proj.Facts = map[string]string{}
 	}
-	projection.Facts["target"] = syncTargetCapsa
-	addCapsaBridgeFacts(&projection, syncTargetCapsa)
-	return projection, err
+	proj.Facts["target"] = syncTargetCapsa
+	addCapsaBridgeFacts(&proj, syncTargetCapsa)
+	return proj, err
 }
-
-func addCloudStateFacts(projection *domain.Projection, state pinaxcloud.State) {
-	projection.Facts["configured"] = "true"
-	projection.Facts["backend_kind"] = state.Config.BackendKind
-	if projection.Facts["backend_kind"] == "" {
-		projection.Facts["backend_kind"] = "server"
-	}
-	projection.Facts["endpoint"] = state.Config.Endpoint
-	projection.Facts["workspace_id"] = state.Config.WorkspaceID
-	projection.Facts["device_id"] = state.Config.DeviceID
-	projection.Facts["session_status"] = state.Session.Status
-	projection.Facts["secret_ref_configured"] = fmt.Sprint(strings.TrimSpace(state.Config.SecretRef) != "")
-	encryptionSecretRef := strings.TrimSpace(pinaxcloud.EncryptionSecretRef(state.Config))
-	projection.Facts["encryption_secret_ref_configured"] = fmt.Sprint(encryptionSecretRef != "")
-	if strings.HasPrefix(encryptionSecretRef, "stored://") {
-		projection.Facts["encryption_secret_persistence"] = "user_config"
-	} else if encryptionSecretRef != "" {
-		projection.Facts["encryption_secret_persistence"] = "configured_ref"
-	}
-}
-
 func cloudStateErrorProjection(command, root string, err error) (domain.Projection, error) {
 	if pinaxcloud.IsNotConfigured(err) {
-		commandErr := &domain.CommandError{Code: "cloud_not_configured", Message: "Capsa backend is not configured", Hint: fmt.Sprintf("pinax capsa login --vault %s --endpoint <url> --workspace <id> --device <id> --secret-ref <ref>", shellQuote(root))}
-		return domain.NewErrorProjection(command, commandErr), commandErr
+		return cmdErrProj(command, "cloud_not_configured", "Capsa backend is not configured", fmt.Sprintf("pinax capsa login --vault %s --endpoint <url> --workspace <id> --device <id> --secret-ref <ref>", shellQuote(root)))
 	}
-	return errorProjection(command, err), err
+	return errProj(command, err)
 }
-
-// weakEncryptionKeyWarning reports when the sync encryption key is derived from
-// a provider credential reference rather than a dedicated secret. When the
-// config carries no dedicated EncryptionSecretRef and the provider SecretRef is
-// not backed by a strong secret manager (env:// or keychain://), the encryption
-// key is effectively the provider credential. Returns nil when the key is
-// adequately sourced.
 func weakEncryptionKeyWarning(state pinaxcloud.State) *domain.ProjectionWarning {
-	if strings.TrimSpace(state.Config.EncryptionSecretRef) != "" {
+	if ref := strings.TrimSpace(state.Config.SecretRef); strings.TrimSpace(state.Config.EncryptionSecretRef) != "" || ref == "" || strings.HasPrefix(ref, "env://") || strings.HasPrefix(ref, "keychain://") {
 		return nil
 	}
-	secretRef := strings.TrimSpace(state.Config.SecretRef)
-	if secretRef == "" || strings.HasPrefix(secretRef, "env://") || strings.HasPrefix(secretRef, "keychain://") {
-		return nil
+	return &domain.ProjectionWarning{Code: "weak_encryption_key", Message: "Encryption key derived from provider credential reference; set --encryption-secret-ref for a dedicated sync encryption key", Hint: "Set --encryption-secret-ref env://PINAX_SYNC_SECRET"}
+}
+func isCapsaSyncTarget(t string) bool {
+	t = strings.TrimSpace(t)
+	return t == "" || t == syncTargetCapsa || t == syncTargetCloud || t == syncTargetPinaxCloud
+}
+func syncOutputTarget(t string) string {
+	t = strings.TrimSpace(t)
+	return scPick(t == "" || t == syncTargetCapsa || t == syncTargetPinaxCloud, syncTargetCapsa, t)
+}
+func syncConfigCommand(t string) string {
+	return scPick(syncOutputTarget(t) == syncTargetCloud, syncTargetCloud, syncTargetCapsa)
+}
+func addCapsaBridgeFacts(p *domain.Projection, requestedTarget string) {
+	if p.Facts == nil {
+		p.Facts = map[string]string{}
 	}
-	return &domain.ProjectionWarning{
-		Code:    "weak_encryption_key",
-		Message: "Encryption key derived from provider credential reference; set --encryption-secret-ref for a dedicated sync encryption key",
-		Hint:    "Set --encryption-secret-ref env://PINAX_SYNC_SECRET",
+	p.Facts["sync_platform"], p.Facts["state_dir"] = syncTargetCapsa, ".pinax/cloud"
+	if t := strings.TrimSpace(requestedTarget); t == syncTargetCloud || t == syncTargetPinaxCloud {
+		p.Facts["deprecated_alias"], p.Facts["legacy_target"] = "true", t
 	}
 }
 
-// addEncryptionKeyDoctorCheck compares the encryption key id implied by the
-// current config against the key id recorded during the last successful sync.
-// A mismatch means the encryption secret changed since the last sync, so blobs
-// encrypted under the previous key may no longer be decryptable. It only fires
-// when both ids are non-empty and diverge.
-func addEncryptionKeyDoctorCheck(projection *domain.Projection, root string) {
-	state, err := pinaxcloud.Load(root)
-	if err != nil {
+var capsaSummaryPhrases = []string{"S3 direct cloud backend configured.", "Rclone direct cloud backend configured.", "Cloud backend configured.", "Cloud backend status read.", "Cloud device session logged out.", "Cloud backend diagnostics passed.", "s3 cloud backend configuration is incomplete", "rclone cloud backend configuration is incomplete", "cloud login configuration is incomplete"}
+
+func rewriteProjectionCommands(p *domain.Projection, old, next string) {
+	if old == next || old == "" || next == "" {
 		return
 	}
-	currentKeyID := pinaxcloud.KeyID(pinaxcloud.EncryptionSecretRef(state.Config))
-	if strings.TrimSpace(currentKeyID) == "" {
-		return
+	rebrand := func(text string) string {
+		for _, phrase := range capsaSummaryPhrases {
+			text = strings.ReplaceAll(text, phrase, strings.ReplaceAll(strings.ReplaceAll(phrase, "Cloud", "Capsa"), "cloud", "Capsa"))
+		}
+		return text
 	}
-	stored, err := readCurrentSyncState(root)
-	if err != nil || strings.TrimSpace(stored.LastKeyID) == "" {
-		return
+	repl := func(s string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(s, "pinax "+old, "pinax "+next), "--target "+old, "--target "+next)
 	}
-	if stored.LastKeyID != currentKeyID {
-		projection.Warnings = append(projection.Warnings, domain.ProjectionWarning{
-			Code:    "encryption_key_mismatch",
-			Message: fmt.Sprintf("Current encryption key id %s does not match the key id %s used during the last sync", currentKeyID, stored.LastKeyID),
-			Hint:    "Restore the previous encryption secret or run pinax sync push --yes to re-encrypt with the current key",
-		})
+	p.Command, p.Summary = strings.Replace(p.Command, old+".", next+".", 1), rebrand(p.Summary)
+	if p.Error != nil {
+		p.Error.Message, p.Error.Hint = rebrand(p.Error.Message), repl(p.Error.Hint)
+	}
+	for i := range p.Actions {
+		p.Actions[i].Command = repl(p.Actions[i].Command)
 	}
 }

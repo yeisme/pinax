@@ -49,23 +49,6 @@ func TestLocalBackendImplementsVersionBackendContract(t *testing.T) {
 	}
 }
 
-func TestNoneBackendReportsNoHistoryCapabilities(t *testing.T) {
-	var backend VersionBackend = NewNoneBackend()
-	status, err := backend.Status(context.Background(), StatusRequest{Root: t.TempDir()})
-	if err != nil {
-		t.Fatalf("none status: %v", err)
-	}
-	if status.Backend != "none" || status.WorktreeState != "unavailable" {
-		t.Fatalf("none status identity = %#v", status)
-	}
-	if status.Capabilities.SnapshotSupported || status.Capabilities.ChangedPathsSupported || status.Capabilities.ReadAtRevision || status.Capabilities.DiffSupported {
-		t.Fatalf("none capabilities = %#v", status.Capabilities)
-	}
-	if status.CurrentRevision != "" || status.LastSnapshotID != "" || status.LastSnapshotAt != "" {
-		t.Fatalf("none status should not expose revision facts: %#v", status)
-	}
-}
-
 func TestLocalBackendSnapshotRecordsLedgerIndexAndFileFacts(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "notes"), 0o755); err != nil {
@@ -190,56 +173,6 @@ func TestVersionBackendCapabilityGuardsReturnStableErrors(t *testing.T) {
 	diff, err := NewLocalBackend().DiffSummary(ctx, DiffSummaryRequest{Root: root, BaseRevision: "local-0", TargetRevision: "local-1"})
 	if err == nil || commandErrorCode(err) != "version_read_unavailable" {
 		t.Fatalf("local diff error = %v, diff = %#v", err, diff)
-	}
-
-	var backend VersionBackend = NewNoneBackend()
-	if _, err := backend.Snapshot(ctx, SnapshotRequest{Root: root, Message: "checkpoint"}); err == nil || commandErrorCode(err) != "version_read_unavailable" {
-		t.Fatalf("none snapshot error = %v", err)
-	}
-	if _, err := backend.ChangedSince(ctx, ChangedSinceRequest{Root: root, SinceRevision: "local-0"}); err == nil || commandErrorCode(err) != "version_changed_paths_unavailable" {
-		t.Fatalf("none changed-since error = %v", err)
-	}
-	if _, err := backend.ReadFile(ctx, ReadFileRequest{Root: root, Path: "notes/a.md", Revision: "local-0"}); err == nil || commandErrorCode(err) != "version_read_unavailable" {
-		t.Fatalf("none read-file error = %v", err)
-	}
-	if _, err := backend.DiffSummary(ctx, DiffSummaryRequest{Root: root, BaseRevision: "local-0", TargetRevision: "local-1"}); err == nil || commandErrorCode(err) != "version_read_unavailable" {
-		t.Fatalf("none diff error = %v", err)
-	}
-}
-
-func TestGitBackendBoundaryAndCapabilityProbe(t *testing.T) {
-	root := t.TempDir()
-	probe := ProbeGitBackend(root)
-	if probe.Name != "git" || probe.Active || probe.Capabilities.SnapshotSupported || probe.Capabilities.ChangedPathsSupported || probe.Capabilities.ReadAtRevision || probe.Capabilities.DiffSupported {
-		t.Fatalf("git probe without repo = %#v", probe)
-	}
-	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
-		t.Fatalf("mkdir .git: %v", err)
-	}
-	probe = ProbeGitBackend(root)
-	if probe.Name != "git" || !probe.Active || probe.Description == "" {
-		t.Fatalf("git probe with repo = %#v", probe)
-	}
-
-	var backend VersionBackend = NewGitBackend()
-	status, err := backend.Status(context.Background(), StatusRequest{Root: root})
-	if err != nil {
-		t.Fatalf("git status: %v", err)
-	}
-	if status.Backend != "git" || status.WorktreeState != "available" {
-		t.Fatalf("git status = %#v", status)
-	}
-	if _, err := backend.Snapshot(context.Background(), SnapshotRequest{Root: root, Message: "checkpoint"}); err == nil || commandErrorCode(err) != "version_read_unavailable" {
-		t.Fatalf("git snapshot error = %v", err)
-	}
-	if _, err := backend.ChangedSince(context.Background(), ChangedSinceRequest{Root: root, SinceRevision: "rev_0"}); err == nil || commandErrorCode(err) != "version_changed_paths_unavailable" {
-		t.Fatalf("git changed-since error = %v", err)
-	}
-	if _, err := backend.ReadFile(context.Background(), ReadFileRequest{Root: root, Path: "notes/a.md", Revision: "rev_0"}); err == nil || commandErrorCode(err) != "version_read_unavailable" {
-		t.Fatalf("git read error = %v", err)
-	}
-	if _, err := backend.DiffSummary(context.Background(), DiffSummaryRequest{Root: root, BaseRevision: "rev_0", TargetRevision: "rev_1"}); err == nil || commandErrorCode(err) != "version_read_unavailable" {
-		t.Fatalf("git diff error = %v", err)
 	}
 }
 

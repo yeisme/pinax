@@ -1,626 +1,426 @@
 package searchops
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"maps"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/yeisme/pinax/internal/domain"
 	noteindex "github.com/yeisme/pinax/internal/index"
 )
 
-type QueryRequest struct {
-	Limit  int
-	Sort   string
-	Cursor string
-}
+type (
+	QueryRequest struct {
+		Limit        int
+		Sort, Cursor string
+	}
+	Request struct {
+		VaultPath, Query, Group, Folder, Kind, Status               string
+		CreatedAfter, UpdatedAfter, LinkTarget, Sort, Engine        string
+		LazyIndex, At, ChangedSince, Revision, Trust, Stale         string
+		Tags                                                        []string
+		HasAttachment, AllowStale, IncludeDirty, Facets, TrustAware bool
+		Limit                                                       int
+	}
+	Result struct {
+		Engine               string                     `json:"engine"`
+		IndexStatus          string                     `json:"index_status,omitempty"`
+		IndexLoaded          string                     `json:"index_loaded,omitempty"`
+		Total                int                        `json:"total"`
+		Returned             int                        `json:"returned"`
+		Notes                []domain.Note              `json:"notes,omitempty"`
+		Results              []noteindex.ResultItem     `json:"results,omitempty"`
+		AgentContexts        []domain.AgentContext      `json:"agent_contexts,omitempty"`
+		LinkTargetStatus     string                     `json:"link_target_status,omitempty"`
+		LinkTargetMatches    int                        `json:"link_target_matches,omitempty"`
+		LinkTargetCandidates []domain.NoteLinkCandidate `json:"link_target_candidates,omitempty"`
+		LazyIndex            string                     `json:"lazy_index,omitempty"`
+		LazyIndexDeferred    bool                       `json:"lazy_index_deferred,omitempty"`
+		Facets               *SearchFacets              `json:"facets,omitempty"`
+	}
+	LinkGraphBuilder func([]domain.Note) map[string][]domain.NoteLink
+	LinkTargetFilter struct {
+		Active     bool
+		Status     string
+		SourcePath map[string]bool
+		Matches    int
+		Candidates []domain.NoteLinkCandidate
+	}
+	SearchFacet struct {
+		Value string `json:"value"`
+		Count int    `json:"count"`
+	}
+	SearchFacets struct {
+		Tag    []SearchFacet `json:"tag,omitempty"`
+		Kind   []SearchFacet `json:"kind,omitempty"`
+		Status []SearchFacet `json:"status,omitempty"`
+		Folder []SearchFacet `json:"folder,omitempty"`
+		Trust  []SearchFacet `json:"trust,omitempty"`
+		Fresh  []SearchFacet `json:"fresh,omitempty"`
+	}
+	soTryErr struct{ err error }
+)
 
-func ExecuteQuery(notes []domain.Note, ast domain.QueryAST, req QueryRequest) domain.TableResult {
-	rows := queryRowsForSource(notes, ast.Source)
-	filtered := make([]domain.DatabaseRow, 0, len(rows))
-	for _, row := range rows {
-		if queryRowMatches(row, ast.Filters) {
-			filtered = append(filtered, row)
+var (
+	FacetDimensionOrder   = []string{"tag", "kind", "status", "folder", "trust", "fresh"}
+	querySourceExtractors = map[domain.QuerySource]func([]domain.Note) []domain.DatabaseRow{
+		domain.QuerySourceTasks: noteindex.ExtractTaskRows, domain.QuerySourceRelations: noteindex.ExtractRelationRows, domain.QuerySourceLinks: noteindex.ExtractLinkRows, domain.QuerySourceBacklinks: noteindex.ExtractBacklinkRows, domain.QuerySourceAssets: noteindex.ExtractAssetRows,
+	}
+)
+
+func cmdErr(code, msg, hint string) *domain.CommandError {
+	return &domain.CommandError{Code: code, Message: msg, Hint: hint}
+}
+func soPick[T any](cond bool, a, b T) T {
+	if cond {
+		return a
+	}
+	return b
+}
+func soGuard(ok bool, code, msg, hint string) {
+	if !ok {
+		panic(soTryErr{cmdErr(code, msg, hint)})
+	}
+}
+func soCatch(errp *error) {
+	if r := recover(); r != nil {
+		if te, ok := r.(soTryErr); ok {
+			*errp = te.err
+			return
+		}
+		panic(r)
+	}
+}
+func nonEmptyOr(v, fallback string) string { return cmp.Or(strings.TrimSpace(v), fallback) }
+func normChoice(v, fallback string, allowed ...string) string {
+	v = strings.TrimSpace(v)
+	return soPick(slices.Contains(allowed, v), v, fallback)
+}
+func checkForbiddenTokens(upper, fCode, fMsg, fHint, uCode, uPrefix, uHint string, unsupported []string) error {
+	for _, f := range []string{" ENV(", " EXEC(", " READFILE(", " HTTP(", " FETCH("} {
+		if strings.Contains(" "+upper, f) {
+			return cmdErr(fCode, soPick(strings.HasSuffix(fMsg, ": "), fMsg+strings.TrimSpace(f), fMsg), fHint)
 		}
 	}
-	if queryUsesGrouping(ast) {
+	for _, u := range unsupported {
+		if strings.Contains(" "+upper+" ", u) {
+			return cmdErr(uCode, uPrefix+strings.TrimSpace(u), uHint)
+		}
+	}
+	return nil
+}
+func ExecuteQuery(notes []domain.Note, ast domain.QueryAST, req QueryRequest) domain.TableResult {
+	extract := soPick(querySourceExtractors[ast.Source] != nil, querySourceExtractors[ast.Source], noteindex.ExtractPropertyRows)
+	filtered := slices.DeleteFunc(extract(notes), func(r domain.DatabaseRow) bool { return !queryRowMatches(r, ast.Filters) })
+	grouping := len(ast.Groups) > 0 || slices.ContainsFunc(ast.Select, func(s domain.QuerySelect) bool { return s.Aggregate != "" })
+	if grouping {
 		filtered = aggregateQueryRows(filtered, ast)
 	}
-	sorts := ast.Sorts
-	if req.Sort != "" {
-		sorts = []domain.QuerySort{{Property: req.Sort, Direction: domain.SortAsc}}
+	sorts := soPick(req.Sort != "", []domain.QuerySort{{Property: req.Sort, Direction: domain.SortAsc}}, ast.Sorts)
+	if len(sorts) > 0 {
+		slices.SortStableFunc(filtered, func(a, b domain.DatabaseRow) int {
+			for _, s := range sorts {
+				if c := cmp.Compare(a.Values[s.Property].String(), b.Values[s.Property].String()); c != 0 {
+					return soPick(s.Direction == domain.SortDesc, -c, c)
+				}
+			}
+			return cmp.Compare(a.Identity(), b.Identity())
+		})
 	}
-	applyQuerySort(filtered, sorts)
-	limit := ast.Limit
-	if req.Limit > 0 && (limit == 0 || req.Limit < limit) {
-		limit = req.Limit
-	}
-	if limit == 0 {
-		limit = 50
-	}
-	offset := decodeQueryCursor(req.Cursor)
-	if offset > len(filtered) {
-		offset = len(filtered)
-	}
-	pageRows := filtered[offset:]
-	hasMore := false
-	nextCursor := ""
+	limit := cmp.Or(ast.Limit, 50)
+	limit = soPick(req.Limit > 0 && (ast.Limit == 0 || req.Limit < limit), req.Limit, limit)
+	offset, _ := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(req.Cursor), "offset:"))
+	offset = min(max(offset, 0), len(filtered))
+	pageRows, hasMore, nextCursor := filtered[offset:], false, ""
 	if len(pageRows) > limit {
-		hasMore = true
-		pageRows = pageRows[:limit]
-		nextCursor = encodeQueryCursor(offset + limit)
+		hasMore, pageRows, nextCursor = true, pageRows[:limit], fmt.Sprintf("offset:%d", offset+limit)
 	}
 	for i := range pageRows {
 		pageRows[i].Note.Body = ""
-		if !queryUsesGrouping(ast) {
-			pageRows[i].Values = projectQueryValues(pageRows[i].Values, ast.Select)
+		if !grouping && len(ast.Select) > 0 {
+			proj := make(map[string]domain.PropertyValue, len(ast.Select))
+			for _, sel := range ast.Select {
+				if v, ok := pageRows[i].Values[sel.Property]; ok {
+					v.Name = querySelectOutputName(sel)
+					proj[v.Name] = v
+				}
+			}
+			pageRows[i].Values = proj
 		}
 	}
 	return domain.TableResult{Columns: QueryColumns(ast.Select), Rows: pageRows, Page: domain.QueryPage{Limit: limit, Cursor: req.Cursor, NextCursor: nextCursor, HasMore: hasMore}}
 }
-
-func queryRowsForSource(notes []domain.Note, source domain.QuerySource) []domain.DatabaseRow {
-	switch source {
-	case domain.QuerySourceTasks:
-		return noteindex.ExtractTaskRows(notes)
-	case domain.QuerySourceRelations:
-		return noteindex.ExtractRelationRows(notes)
-	case domain.QuerySourceLinks:
-		return noteindex.ExtractLinkRows(notes)
-	case domain.QuerySourceBacklinks:
-		return noteindex.ExtractBacklinkRows(notes)
-	case domain.QuerySourceAssets:
-		return noteindex.ExtractAssetRows(notes)
-	default:
-		return noteindex.ExtractPropertyRows(notes)
-	}
-}
-
-func queryUsesGrouping(ast domain.QueryAST) bool {
-	if len(ast.Groups) > 0 {
-		return true
-	}
-	for _, selected := range ast.Select {
-		if selected.Aggregate != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func QueryColumns(selects []domain.QuerySelect) []string {
-	cols := make([]string, 0, len(selects))
-	for _, item := range selects {
-		cols = append(cols, querySelectOutputName(item))
+	cols := make([]string, len(selects))
+	for i, s := range selects {
+		cols[i] = querySelectOutputName(s)
 	}
 	return cols
 }
-
-func querySelectOutputName(item domain.QuerySelect) string {
-	if item.Alias != "" {
-		return item.Alias
-	}
-	if item.Aggregate != "" {
-		return strings.ToLower(string(item.Aggregate)) + "_" + strings.ReplaceAll(item.Property, "*", "all")
-	}
-	return item.Property
+func querySelectOutputName(s domain.QuerySelect) string {
+	return soPick(s.Alias != "", s.Alias, soPick(s.Aggregate != "", strings.ToLower(string(s.Aggregate))+"_"+strings.ReplaceAll(s.Property, "*", "all"), s.Property))
 }
-
 func QuerySelectColumns(selects []domain.QuerySelect) string {
 	return strings.Join(QueryColumns(selects), ",")
 }
-
-func querySourceSupported(source domain.QuerySource) bool {
-	switch source {
-	case domain.QuerySourceNotes, domain.QuerySourceTasks, domain.QuerySourceRelations, domain.QuerySourceLinks, domain.QuerySourceBacklinks, domain.QuerySourceAssets:
-		return true
+func ParseSQL(sql string) (ast domain.QueryAST, err error) {
+	defer soCatch(&err)
+	text, upper := strings.TrimSpace(sql), strings.ToUpper(strings.TrimSpace(sql))
+	if err = checkForbiddenTokens(upper, "sql_forbidden_function", "Pinax SQL does not allow function calls: ", "Use only the safe SELECT/FROM/WHERE/ORDER BY/LIMIT subset", "sql_unsupported_clause", "Pinax SQL does not yet support clause: ", "Use SELECT ... FROM notes WHERE ... ORDER BY ... LIMIT ...", []string{" JOIN ", " UNION ", " INSERT ", " UPDATE ", " DELETE ", " DROP ", " ALTER ", " TABLE "}); err != nil {
+		return
+	}
+	fromIdx := strings.Index(upper, " FROM ")
+	soGuard(strings.HasPrefix(upper, "SELECT ") && fromIdx >= 0, "sql_parse_failed", "Pinax SQL must start with SELECT and include FROM", "For example, SELECT title FROM notes LIMIT 20")
+	source, tail := splitFirst(strings.TrimSpace(text[fromIdx+6:]))
+	ast = domain.QueryAST{Select: parseSelectList(strings.TrimSpace(text[7:fromIdx])), Source: domain.QuerySource(strings.ToLower(source))}
+	soGuard(ast.Source == domain.QuerySourceNotes || querySourceExtractors[ast.Source] != nil, "sql_unsupported_source", "Pinax SQL does not yet support source: "+source, "Currently supported: FROM notes or FROM tasks")
+	soGuard(len(ast.Select) > 0, "sql_parse_failed", "SELECT fields cannot be empty", "For example, SELECT title,status FROM notes")
+	return ast, parseTailClauses(tail, &ast, false)
+}
+func ParseDataview(query string) (ast domain.QueryAST, err error) {
+	defer soCatch(&err)
+	text, upper := strings.TrimSpace(query), strings.ToUpper(strings.TrimSpace(query))
+	soGuard(!strings.HasPrefix(upper, "DATAVIEWJS") && !strings.HasPrefix(upper, "```DATAVIEWJS"), "dataview_unsupported_clause", "DataviewJS is not supported", "Use TABLE, LIST, or TASK Dataview queries")
+	if err = checkForbiddenTokens(upper, "dataview_forbidden_function", "Dataview query contains a forbidden function", "Use only the safe TABLE/LIST/TASK subset", "dataview_unsupported_clause", "Dataview query contains unsupported syntax: ", "Use TABLE, LIST, or TASK with FROM, WHERE, SORT, GROUP BY, and LIMIT", []string{" FLATTEN ", " JOIN ", " UNION ", " MAP(", " REDUCE("}); err != nil {
+		return
+	}
+	mode, body := "", ""
+	for _, m := range []string{"TABLE", "LIST", "TASK"} {
+		if start, ok := clauseContentStart(text, m); ok {
+			mode, body = m, strings.TrimSpace(text[start:])
+			break
+		}
+	}
+	soGuard(mode != "", "dataview_parse_failed", "Dataview query must start with TABLE, LIST, or TASK", "For example, TABLE title FROM #pinax LIMIT 5")
+	fromIdx, fromBodyStart := indexClauseKeyword(body, "FROM"), -1
+	if start, ok := clauseContentStart(body[max(fromIdx, 0):], "FROM"); fromIdx >= 0 && ok {
+		fromBodyStart = fromIdx + start
+	}
+	soGuard(fromBodyStart >= 0, "dataview_parse_failed", "Dataview query is missing FROM", "Use FROM #tag or FROM \"folder\"")
+	fromPart, tail := splitFirst(strings.TrimSpace(body[fromBodyStart:]))
+	ast = domain.QueryAST{Source: domain.QuerySourceNotes, Select: []domain.QuerySelect{{Property: "title"}}}
+	if mode == "TABLE" {
+		ast.Select = parseSelectList(strings.TrimSpace(body[:fromIdx]))
+	} else if mode == "TASK" {
+		ast.Source, ast.Select = domain.QuerySourceTasks, []domain.QuerySelect{{Property: "text"}, {Property: "completed"}, {Property: "due"}}
+	}
+	switch fromPart = strings.TrimSpace(fromPart); {
+	case fromPart == "":
+		soGuard(false, "dataview_parse_failed", "FROM source cannot be empty", "Use FROM #tag or FROM \"folder\"")
+	case strings.HasPrefix(fromPart, "#"):
+		ast.Filters = append(ast.Filters, domain.QueryFilter{Property: "tags", Operator: domain.QueryOperatorContains, Value: strings.TrimPrefix(fromPart, "#")})
+	case strings.HasPrefix(fromPart, "\"") && strings.HasSuffix(fromPart, "\""):
+		ast.Filters = append(ast.Filters, domain.QueryFilter{Property: "folder", Operator: domain.QueryOperatorEquals, Value: unquote(fromPart)})
 	default:
-		return false
+		soGuard(false, "dataview_unsupported_clause", "Unsupported Dataview FROM source: "+fromPart, "Pinax supports FROM #tag or FROM \"folder\"")
 	}
+	return ast, parseTailClauses(tail, &ast, true)
 }
-
-func ParseSQL(sql string) (domain.QueryAST, error) {
-	text := strings.TrimSpace(sql)
-	upper := strings.ToUpper(text)
-	for _, forbidden := range []string{" ENV(", " EXEC(", " READFILE(", " HTTP(", " FETCH("} {
-		if strings.Contains(" "+upper, forbidden) {
-			return domain.QueryAST{}, &domain.CommandError{Code: "sql_forbidden_function", Message: "Pinax SQL does not allow function calls: " + strings.TrimSpace(forbidden), Hint: "Use only the safe SELECT/FROM/WHERE/ORDER BY/LIMIT subset"}
-		}
-	}
-	for _, unsupported := range []string{" JOIN ", " UNION ", " INSERT ", " UPDATE ", " DELETE ", " DROP ", " ALTER ", " TABLE "} {
-		if strings.Contains(" "+upper+" ", unsupported) {
-			return domain.QueryAST{}, &domain.CommandError{Code: "sql_unsupported_clause", Message: "Pinax SQL does not yet support clause: " + strings.TrimSpace(unsupported), Hint: "Use SELECT ... FROM notes WHERE ... ORDER BY ... LIMIT ..."}
-		}
-	}
-	if !strings.HasPrefix(upper, "SELECT ") {
-		return domain.QueryAST{}, &domain.CommandError{Code: "sql_parse_failed", Message: "Pinax SQL must start with SELECT", Hint: "For example, SELECT title FROM notes LIMIT 20"}
-	}
-	fromIdx := indexKeyword(upper, " FROM ")
-	if fromIdx < 0 {
-		return domain.QueryAST{}, &domain.CommandError{Code: "sql_parse_failed", Message: "Pinax SQL is missing FROM", Hint: "For example, SELECT title FROM notes LIMIT 20"}
-	}
-	selectPart := strings.TrimSpace(text[len("SELECT "):fromIdx])
-	rest := strings.TrimSpace(text[fromIdx+len(" FROM "):])
-	source, tail := splitFirst(rest)
-	ast := domain.QueryAST{Select: parseSelectList(selectPart), Source: domain.QuerySource(strings.ToLower(source))}
-	if !querySourceSupported(ast.Source) {
-		return domain.QueryAST{}, &domain.CommandError{Code: "sql_unsupported_source", Message: "Pinax SQL does not yet support source: " + source, Hint: "Currently supported: FROM notes or FROM tasks"}
-	}
-	if len(ast.Select) == 0 {
-		return domain.QueryAST{}, &domain.CommandError{Code: "sql_parse_failed", Message: "SELECT fields cannot be empty", Hint: "For example, SELECT title,status FROM notes"}
-	}
-	if err := parseQueryTail(tail, &ast); err != nil {
-		return domain.QueryAST{}, err
-	}
-	return ast, nil
-}
-
-func encodeQueryCursor(offset int) string {
-	if offset <= 0 {
-		return ""
-	}
-	return fmt.Sprintf("offset:%d", offset)
-}
-
-func decodeQueryCursor(cursor string) int {
-	cursor = strings.TrimSpace(cursor)
-	if cursor == "" {
-		return 0
-	}
-	value := strings.TrimPrefix(cursor, "offset:")
-	offset, err := strconv.Atoi(value)
-	if err != nil || offset < 0 {
-		return 0
-	}
-	return offset
-}
-
 func queryRowMatches(row domain.DatabaseRow, filters []domain.QueryFilter) bool {
-	for _, filter := range filters {
-		value, ok := row.Values[filter.Property]
-		if !ok && filter.Operator != domain.QueryOperatorIsEmpty {
+	for _, f := range filters {
+		val, ok := row.Values[f.Property]
+		got, want := val.String(), fmt.Sprint(f.Value)
+		if !ok && f.Operator != domain.QueryOperatorIsEmpty {
 			return false
 		}
-		want := fmt.Sprint(filter.Value)
-		got := ""
-		if ok {
-			got = value.String()
-		}
-		switch filter.Operator {
-		case domain.QueryOperatorEquals:
-			if got != want {
-				return false
-			}
+		var hit bool
+		switch f.Operator {
 		case domain.QueryOperatorNotEqual:
-			if got == want {
-				return false
-			}
+			hit = got != want
 		case domain.QueryOperatorContains:
-			if !strings.Contains(got, want) {
-				return false
-			}
+			hit = strings.Contains(got, want)
 		case domain.QueryOperatorLike:
-			if !strings.Contains(strings.ToLower(got), strings.ToLower(strings.Trim(want, "%"))) {
-				return false
-			}
+			hit = strings.Contains(strings.ToLower(got), strings.ToLower(strings.Trim(want, "%")))
 		case domain.QueryOperatorIn:
-			values, _ := filter.Value.([]string)
-			if !stringInSlice(got, values) {
-				return false
-			}
+			vals, _ := f.Value.([]string)
+			hit = slices.Contains(vals, got)
 		case domain.QueryOperatorGT, domain.QueryOperatorGTE, domain.QueryOperatorLT, domain.QueryOperatorLTE:
-			if !compareQueryValues(got, want, filter.Operator) {
-				return false
-			}
+			hit = compareQueryValues(got, want, f.Operator)
 		case domain.QueryOperatorExists, domain.QueryOperatorIsNotEmpty:
-			if strings.TrimSpace(got) == "" {
-				return false
-			}
+			hit = strings.TrimSpace(got) != ""
 		case domain.QueryOperatorIsEmpty:
-			if strings.TrimSpace(got) != "" {
-				return false
-			}
+			hit = strings.TrimSpace(got) == ""
 		default:
-			if got != want {
-				return false
-			}
+			hit = got == want
+		}
+		if !hit {
+			return false
 		}
 	}
 	return true
 }
-
-func compareQueryValues(got, want string, operator domain.QueryOperator) bool {
-	left, leftErr := strconv.ParseFloat(got, 64)
-	right, rightErr := strconv.ParseFloat(want, 64)
-	if leftErr != nil || rightErr != nil {
-		return compareStrings(got, want, operator)
-	}
-	switch operator {
-	case domain.QueryOperatorGT:
-		return left > right
-	case domain.QueryOperatorGTE:
-		return left >= right
-	case domain.QueryOperatorLT:
-		return left < right
-	case domain.QueryOperatorLTE:
-		return left <= right
-	default:
-		return false
-	}
-}
-
-func compareStrings(got, want string, operator domain.QueryOperator) bool {
-	switch operator {
-	case domain.QueryOperatorGT:
-		return got > want
-	case domain.QueryOperatorGTE:
-		return got >= want
-	case domain.QueryOperatorLT:
-		return got < want
-	case domain.QueryOperatorLTE:
-		return got <= want
-	default:
-		return false
-	}
-}
-
-func stringInSlice(value string, values []string) bool {
-	for _, item := range values {
-		if value == item {
-			return true
+func compareQueryValues(got, want string, op domain.QueryOperator) bool {
+	c := cmp.Compare(got, want)
+	if l, e1 := strconv.ParseFloat(got, 64); e1 == nil {
+		if r, e2 := strconv.ParseFloat(want, 64); e2 == nil {
+			c = cmp.Compare(l, r)
 		}
 	}
-	return false
+	return (op == domain.QueryOperatorGT && c > 0) || (op == domain.QueryOperatorGTE && c >= 0) || (op == domain.QueryOperatorLT && c < 0) || (op == domain.QueryOperatorLTE && c <= 0)
 }
-
-func applyQuerySort(rows []domain.DatabaseRow, sorts []domain.QuerySort) {
-	if len(sorts) == 0 {
-		return
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		for _, s := range sorts {
-			left := rows[i].Values[s.Property].String()
-			right := rows[j].Values[s.Property].String()
-			if left == right {
-				continue
-			}
-			if s.Direction == domain.SortDesc {
-				return left > right
-			}
-			return left < right
-		}
-		return rows[i].Identity() < rows[j].Identity()
-	})
-}
-
 func aggregateQueryRows(rows []domain.DatabaseRow, ast domain.QueryAST) []domain.DatabaseRow {
-	groups := map[string]*domain.DatabaseRow{}
-	order := []string{}
+	groups, order := map[string]*domain.DatabaseRow{}, []string{}
 	for _, row := range rows {
-		key := queryGroupKey(row, ast.Groups)
-		group, ok := groups[key]
-		if !ok {
-			group = &domain.DatabaseRow{Source: "group:" + key, Values: map[string]domain.PropertyValue{}}
+		parts := make([]string, len(ast.Groups))
+		for i, name := range ast.Groups {
+			parts[i] = row.Values[name].String()
+		}
+		key := cmp.Or(strings.Join(parts, "\x00"), "all")
+		g := groups[key]
+		if g == nil {
+			g = &domain.DatabaseRow{Source: "group:" + key, Values: map[string]domain.PropertyValue{}}
 			for _, name := range ast.Groups {
-				if value, exists := row.Values[name]; exists {
-					group.Values[name] = value
+				if v, ok := row.Values[name]; ok {
+					g.Values[name] = v
 				}
 			}
-			for _, selected := range ast.Select {
-				if selected.Aggregate == "" {
-					if value, exists := row.Values[selected.Property]; exists {
-						group.Values[querySelectOutputName(selected)] = renameQueryValue(value, querySelectOutputName(selected))
+			for _, sel := range ast.Select {
+				if v, ok := row.Values[sel.Property]; sel.Aggregate == "" && ok {
+					v.Name = querySelectOutputName(sel)
+					g.Values[v.Name] = v
+				}
+			}
+			groups[key], order = g, append(order, key)
+		}
+		for _, sel := range ast.Select {
+			if sel.Aggregate == "" {
+				continue
+			}
+			name := querySelectOutputName(sel)
+			if sel.Aggregate == domain.QueryAggregateCount {
+				n, _ := g.Values[name].Value.(int)
+				g.Values[name] = domain.PropertyValue{Name: name, Type: domain.PropertyTypeNumber, Raw: strconv.Itoa(n + 1), Value: n + 1, Source: "aggregate"}
+			} else if v, ok := row.Values[sel.Property]; !ok || v.String() == "" {
+				continue
+			} else if sel.Aggregate == domain.QueryAggregateStatusSummary {
+				counts := map[string]int{}
+				for part := range strings.SplitSeq(g.Values[name].String(), ",") {
+					if k, val, cut := strings.Cut(strings.TrimSpace(part), ":"); cut && strings.TrimSpace(k) != "" {
+						counts[strings.TrimSpace(k)], _ = strconv.Atoi(strings.TrimSpace(val))
 					}
 				}
+				counts[v.String()]++
+				var sp []string
+				for _, k := range slices.Sorted(maps.Keys(counts)) {
+					sp = append(sp, k+":"+strconv.Itoa(counts[k]))
+				}
+				s := strings.Join(sp, ",")
+				g.Values[name] = domain.PropertyValue{Name: name, Type: domain.PropertyTypeString, Raw: s, Value: s, Source: "aggregate"}
+			} else if cur, has := g.Values[name]; !has || compareQueryValues(v.String(), cur.String(), soPick(sel.Aggregate == domain.QueryAggregateMin, domain.QueryOperatorLT, domain.QueryOperatorGT)) {
+				g.Values[name] = domain.PropertyValue{Name: name, Type: v.Type, Raw: v.String(), Value: v.Value, Source: "aggregate"}
 			}
-			groups[key] = group
-			order = append(order, key)
 		}
-		applyAggregateSelects(group.Values, row.Values, ast.Select)
 	}
-	out := make([]domain.DatabaseRow, 0, len(order))
-	for _, key := range order {
-		out = append(out, *groups[key])
+	out := make([]domain.DatabaseRow, len(order))
+	for i, key := range order {
+		out[i] = *groups[key]
 	}
 	return out
 }
-
-func queryGroupKey(row domain.DatabaseRow, groups []string) string {
-	if len(groups) == 0 {
-		return "all"
-	}
-	parts := make([]string, 0, len(groups))
-	for _, name := range groups {
-		parts = append(parts, row.Values[name].String())
-	}
-	return strings.Join(parts, "\x00")
-}
-
-func applyAggregateSelects(groupValues, rowValues map[string]domain.PropertyValue, selects []domain.QuerySelect) {
-	for _, selected := range selects {
-		if selected.Aggregate == "" {
-			continue
-		}
-		name := querySelectOutputName(selected)
-		switch selected.Aggregate {
-		case domain.QueryAggregateCount:
-			current := queryIntValue(groupValues[name])
-			groupValues[name] = domain.PropertyValue{Name: name, Type: domain.PropertyTypeNumber, Raw: strconv.Itoa(current + 1), Value: current + 1, Source: "aggregate"}
-		case domain.QueryAggregateMin, domain.QueryAggregateMax, domain.QueryAggregateLatest:
-			value, ok := rowValues[selected.Property]
-			if !ok || value.String() == "" {
-				continue
-			}
-			current, exists := groupValues[name]
-			if !exists || aggregateValueWins(value, current, selected.Aggregate) {
-				groupValues[name] = renameQueryValue(value, name)
-				groupValues[name] = domain.PropertyValue{Name: name, Type: value.Type, Raw: value.String(), Value: value.Value, Source: "aggregate"}
-			}
-		case domain.QueryAggregateStatusSummary:
-			value, ok := rowValues[selected.Property]
-			if !ok || value.String() == "" {
-				continue
-			}
-			counts := parseStatusSummary(groupValues[name].String())
-			counts[value.String()]++
-			summary := formatStatusSummary(counts)
-			groupValues[name] = domain.PropertyValue{Name: name, Type: domain.PropertyTypeString, Raw: summary, Value: summary, Source: "aggregate"}
-		}
-	}
-}
-
-func aggregateValueWins(candidate, current domain.PropertyValue, aggregate domain.QueryAggregate) bool {
-	operator := domain.QueryOperatorLT
-	if aggregate == domain.QueryAggregateMax || aggregate == domain.QueryAggregateLatest {
-		operator = domain.QueryOperatorGT
-	}
-	return compareQueryValues(candidate.String(), current.String(), operator)
-}
-
-func parseStatusSummary(raw string) map[string]int {
-	counts := map[string]int{}
-	for _, part := range strings.Split(raw, ",") {
-		key, value, ok := strings.Cut(strings.TrimSpace(part), ":")
-		if !ok || strings.TrimSpace(key) == "" {
-			continue
-		}
-		n, _ := strconv.Atoi(strings.TrimSpace(value))
-		counts[strings.TrimSpace(key)] = n
-	}
-	return counts
-}
-
-func formatStatusSummary(counts map[string]int) string {
-	keys := make([]string, 0, len(counts))
-	for key := range counts {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
-	for _, key := range keys {
-		parts = append(parts, key+":"+strconv.Itoa(counts[key]))
-	}
-	return strings.Join(parts, ",")
-}
-
-func queryIntValue(value domain.PropertyValue) int {
-	if value.Value == nil && value.Raw == "" {
-		return 0
-	}
-	if n, ok := value.Value.(int); ok {
-		return n
-	}
-	n, _ := strconv.Atoi(value.String())
-	return n
-}
-
-func renameQueryValue(value domain.PropertyValue, name string) domain.PropertyValue {
-	value.Name = name
-	return value
-}
-
-func parseSelectList(part string) []domain.QuerySelect {
-	items := splitCSVRespectQuotes(part)
-	selects := make([]domain.QuerySelect, 0, len(items))
-	for _, item := range items {
+func parseSelectList(part string) (selects []domain.QuerySelect) {
+	for _, item := range splitRespectQuotes(part, ",", false) {
 		fields := strings.Fields(item)
 		if len(fields) == 0 {
 			continue
 		}
-		selectItem := parseSelectItem(fields[0])
-		if len(fields) >= 3 && strings.EqualFold(fields[1], "AS") {
-			selectItem.Alias = fields[2]
-		}
-		selects = append(selects, selectItem)
-	}
-	return selects
-}
-
-func parseSelectItem(raw string) domain.QuerySelect {
-	raw = strings.TrimSpace(raw)
-	upper := strings.ToUpper(raw)
-	for _, aggregate := range []domain.QueryAggregate{domain.QueryAggregateStatusSummary, domain.QueryAggregateCount, domain.QueryAggregateLatest, domain.QueryAggregateMin, domain.QueryAggregateMax} {
-		prefix := string(aggregate) + "("
-		if strings.HasPrefix(upper, prefix) && strings.HasSuffix(raw, ")") {
-			property := strings.TrimSpace(raw[len(prefix) : len(raw)-1])
-			if property == "" {
-				property = "*"
+		raw, upper := strings.TrimSpace(fields[0]), strings.ToUpper(strings.TrimSpace(fields[0]))
+		sel := domain.QuerySelect{Property: raw}
+		for _, agg := range []domain.QueryAggregate{domain.QueryAggregateStatusSummary, domain.QueryAggregateCount, domain.QueryAggregateLatest, domain.QueryAggregateMin, domain.QueryAggregateMax} {
+			if pfx := string(agg) + "("; strings.HasPrefix(upper, pfx) && strings.HasSuffix(raw, ")") {
+				sel = domain.QuerySelect{Property: nonEmptyOr(raw[len(pfx):len(raw)-1], "*"), Aggregate: agg}
+				break
 			}
-			return domain.QuerySelect{Property: property, Aggregate: aggregate}
 		}
+		if len(fields) >= 3 && strings.EqualFold(fields[1], "AS") {
+			sel.Alias = fields[2]
+		}
+		selects = append(selects, sel)
 	}
-	return domain.QuerySelect{Property: raw}
+	return
 }
-
-func parseQueryTail(tail string, ast *domain.QueryAST) error {
-	remaining := strings.TrimSpace(tail)
-	if remaining == "" {
-		return nil
-	}
-	upper := strings.ToUpper(remaining)
-	wherePart, afterWhere := cutClause(remaining, upper, "WHERE", []string{"GROUP BY", "ORDER BY", "LIMIT"})
-	if wherePart != "" {
-		filters, err := parseWhereFilters(wherePart)
-		if err != nil {
-			return err
+func parseTailClauses(tail string, ast *domain.QueryAST, dataview bool) (err error) {
+	defer soCatch(&err)
+	rem, clauses := strings.TrimSpace(tail), soPick(dataview, []string{"WHERE", "SORT", "GROUP BY", "LIMIT"}, []string{"WHERE", "GROUP BY", "ORDER BY", "LIMIT"})
+	for i, kw := range clauses {
+		p, rest := cutClause(rem, kw, clauses[i+1:])
+		if p == "" {
+			continue
 		}
-		ast.Filters = filters
-		remaining = strings.TrimSpace(afterWhere)
-		upper = strings.ToUpper(remaining)
-	}
-	groupPart, afterGroup := cutClause(remaining, upper, "GROUP BY", []string{"ORDER BY", "LIMIT"})
-	if groupPart != "" {
-		ast.Groups = parseGroups(groupPart)
-		remaining = strings.TrimSpace(afterGroup)
-		upper = strings.ToUpper(remaining)
-	}
-	orderPart, afterOrder := cutClause(remaining, upper, "ORDER BY", []string{"LIMIT"})
-	if orderPart != "" {
-		ast.Sorts = parseSorts(orderPart)
-		remaining = strings.TrimSpace(afterOrder)
-		upper = strings.ToUpper(remaining)
-	}
-	limitPart, afterLimit := cutClause(remaining, upper, "LIMIT", nil)
-	if limitPart != "" {
-		limit, err := strconv.Atoi(strings.Fields(limitPart)[0])
-		if err != nil || limit < 0 {
-			return &domain.CommandError{Code: "sql_parse_failed", Message: "LIMIT must be a non-negative integer", Hint: "For example, LIMIT 20"}
+		rem = rest
+		switch kw {
+		case "WHERE":
+			for _, item := range splitRespectQuotes(p, " AND ", true) {
+				f, fErr := parseWhereFilter(item, dataview)
+				if fErr != nil {
+					return fErr
+				}
+				ast.Filters = append(ast.Filters, f)
+			}
+		case "GROUP BY":
+			ast.Groups = append(ast.Groups, slices.DeleteFunc(splitRespectQuotes(p, ",", false), func(s string) bool { return strings.TrimSpace(s) == "" })...)
+		case "ORDER BY", "SORT":
+			for _, item := range splitRespectQuotes(p, ",", false) {
+				if f := strings.Fields(item); len(f) > 0 {
+					ast.Sorts = append(ast.Sorts, domain.QuerySort{Property: f[0], Direction: soPick(len(f) > 1 && strings.EqualFold(f[1], "DESC"), domain.SortDesc, domain.SortAsc)})
+				}
+			}
+		case "LIMIT":
+			limit, lErr := strconv.Atoi(strings.Fields(p)[0])
+			soGuard(lErr == nil && limit >= 0, "sql_parse_failed", "LIMIT must be a non-negative integer", "For example, LIMIT 20")
+			ast.Limit = limit
 		}
-		ast.Limit = limit
-		remaining = strings.TrimSpace(afterLimit)
 	}
-	if strings.TrimSpace(remaining) != "" {
-		return &domain.CommandError{Code: "sql_unsupported_clause", Message: "Pinax SQL has unsupported trailing syntax: " + remaining, Hint: "Use SELECT ... FROM notes WHERE ... ORDER BY ... LIMIT ..."}
-	}
+	soGuard(strings.TrimSpace(rem) == "", soPick(dataview, "dataview_unsupported_clause", "sql_unsupported_clause"), soPick(dataview, "Dataview query has unsupported trailing syntax: ", "Pinax SQL has unsupported trailing syntax: ")+rem, soPick(dataview, "Use WHERE, SORT, GROUP BY, and LIMIT", "Use SELECT ... FROM notes WHERE ... ORDER BY ... LIMIT ..."))
 	return nil
 }
-
-func parseWhereFilters(part string) ([]domain.QueryFilter, error) {
-	parts := splitByAND(part)
-	filters := make([]domain.QueryFilter, 0, len(parts))
-	for _, item := range parts {
-		filter, err := parseWhereFilter(item)
-		if err != nil {
-			return nil, err
-		}
-		filters = append(filters, filter)
-	}
-	return filters, nil
-}
-
-func parseWhereFilter(item string) (domain.QueryFilter, error) {
+func parseWhereFilter(item string, dataview bool) (f domain.QueryFilter, err error) {
+	defer soCatch(&err)
 	item = strings.TrimSpace(item)
-	fields := strings.Fields(item)
-	if len(fields) < 2 {
-		return domain.QueryFilter{}, &domain.CommandError{Code: "sql_parse_failed", Message: "WHERE condition is incomplete: " + item, Hint: "For example, status = \"active\""}
+	if dataview && strings.HasPrefix(strings.ToLower(item), "contains(") && strings.HasSuffix(item, ")") {
+		args := splitRespectQuotes(item[9:len(item)-1], ",", false)
+		soGuard(len(args) == 2, "dataview_parse_failed", "contains() expects property and value", "For example, WHERE contains(tags, \"pinax\")")
+		return domain.QueryFilter{Property: strings.TrimSpace(args[0]), Operator: domain.QueryOperatorContains, Value: unquote(args[1])}, nil
 	}
-	if strings.EqualFold(fields[0], "EXISTS") {
-		if len(fields) != 2 {
-			return domain.QueryFilter{}, &domain.CommandError{Code: "sql_parse_failed", Message: "EXISTS condition accepts exactly one property", Hint: "For example, EXISTS due"}
+	fs := strings.Fields(item)
+	if len(fs) >= 2 && strings.EqualFold(fs[0], "EXISTS") {
+		soGuard(len(fs) == 2, "sql_parse_failed", "EXISTS condition accepts exactly one property", "For example, EXISTS due")
+		return domain.QueryFilter{Property: fs[1], Operator: domain.QueryOperatorExists}, nil
+	}
+	soGuard(len(fs) >= 3, "sql_parse_failed", "WHERE condition is incomplete: "+item, "For example, status = \"active\"")
+	if strings.EqualFold(fs[1], "IS") {
+		if len(fs) == 3 && strings.EqualFold(fs[2], "EMPTY") {
+			return domain.QueryFilter{Property: fs[0], Operator: domain.QueryOperatorIsEmpty}, nil
 		}
-		return domain.QueryFilter{Property: fields[1], Operator: domain.QueryOperatorExists}, nil
+		soGuard(len(fs) == 4 && strings.EqualFold(fs[2], "NOT") && strings.EqualFold(fs[3], "EMPTY"), "sql_parse_failed", "IS condition is unsupported: "+item, "Use IS EMPTY or IS NOT EMPTY")
+		return domain.QueryFilter{Property: fs[0], Operator: domain.QueryOperatorIsNotEmpty}, nil
 	}
-	if len(fields) >= 3 && strings.EqualFold(fields[1], "IS") {
-		if len(fields) == 3 && strings.EqualFold(fields[2], "EMPTY") {
-			return domain.QueryFilter{Property: fields[0], Operator: domain.QueryOperatorIsEmpty}, nil
+	op, valStr := domain.QueryOperator(strings.ToUpper(fs[1])), strings.Join(fs[2:], " ")
+	if op == domain.QueryOperatorIn {
+		raw := strings.TrimSpace(valStr)
+		soGuard(strings.HasPrefix(raw, "(") && strings.HasSuffix(raw, ")"), "sql_parse_failed", "IN values must be enclosed in parentheses", "For example, status IN (\"active\", \"done\")")
+		vals := slices.DeleteFunc(splitRespectQuotes(strings.TrimSpace(raw[1:len(raw)-1]), ",", false), func(s string) bool { return unquote(s) == "" })
+		for i, v := range vals {
+			vals[i] = unquote(v)
 		}
-		if len(fields) == 4 && strings.EqualFold(fields[2], "NOT") && strings.EqualFold(fields[3], "EMPTY") {
-			return domain.QueryFilter{Property: fields[0], Operator: domain.QueryOperatorIsNotEmpty}, nil
-		}
-		return domain.QueryFilter{}, &domain.CommandError{Code: "sql_parse_failed", Message: "IS condition is unsupported: " + item, Hint: "Use IS EMPTY or IS NOT EMPTY"}
+		soGuard(len(vals) > 0, "sql_parse_failed", "IN values cannot be empty", "For example, status IN (\"active\", \"done\")")
+		return domain.QueryFilter{Property: fs[0], Operator: op, Value: vals}, nil
 	}
-	if len(fields) < 3 {
-		return domain.QueryFilter{}, &domain.CommandError{Code: "sql_parse_failed", Message: "WHERE condition is incomplete: " + item, Hint: "For example, status = \"active\""}
-	}
-	operator := domain.QueryOperator(strings.ToUpper(fields[1]))
-	switch fields[1] {
-	case "=", "!=", ">", ">=", "<", "<=":
-		operator = domain.QueryOperator(fields[1])
-	}
-	if operator == domain.QueryOperatorIn {
-		values, err := parseInValues(strings.Join(fields[2:], " "))
-		if err != nil {
-			return domain.QueryFilter{}, err
-		}
-		return domain.QueryFilter{Property: fields[0], Operator: operator, Value: values}, nil
-	}
-	if operator != domain.QueryOperatorEquals && operator != domain.QueryOperatorNotEqual && operator != domain.QueryOperatorContains && operator != domain.QueryOperatorLike && operator != domain.QueryOperatorGT && operator != domain.QueryOperatorGTE && operator != domain.QueryOperatorLT && operator != domain.QueryOperatorLTE {
-		return domain.QueryFilter{}, &domain.CommandError{Code: "sql_unsupported_operator", Message: "WHERE operator is not supported: " + fields[1], Hint: "Use =, !=, >, >=, <, <=, IN, EXISTS, IS EMPTY, CONTAINS, or LIKE"}
-	}
-	return domain.QueryFilter{Property: fields[0], Operator: operator, Value: unquote(strings.Join(fields[2:], " "))}, nil
+	soGuard(slices.Contains([]domain.QueryOperator{domain.QueryOperatorEquals, domain.QueryOperatorNotEqual, domain.QueryOperatorContains, domain.QueryOperatorLike, domain.QueryOperatorGT, domain.QueryOperatorGTE, domain.QueryOperatorLT, domain.QueryOperatorLTE}, op), "sql_unsupported_operator", "WHERE operator is not supported: "+fs[1], "Use =, !=, >, >=, <, <=, IN, EXISTS, IS EMPTY, CONTAINS, or LIKE")
+	return domain.QueryFilter{Property: fs[0], Operator: op, Value: unquote(valStr)}, nil
 }
-
-func parseInValues(raw string) ([]string, error) {
-	raw = strings.TrimSpace(raw)
-	if !strings.HasPrefix(raw, "(") || !strings.HasSuffix(raw, ")") {
-		return nil, &domain.CommandError{Code: "sql_parse_failed", Message: "IN values must be enclosed in parentheses", Hint: "For example, status IN (\"active\", \"done\")"}
-	}
-	items := splitCSVRespectQuotes(strings.TrimSpace(raw[1 : len(raw)-1]))
-	values := make([]string, 0, len(items))
-	for _, item := range items {
-		item = unquote(item)
-		if item != "" {
-			values = append(values, item)
-		}
-	}
-	if len(values) == 0 {
-		return nil, &domain.CommandError{Code: "sql_parse_failed", Message: "IN values cannot be empty", Hint: "For example, status IN (\"active\", \"done\")"}
-	}
-	return values, nil
-}
-
-func projectQueryValues(values map[string]domain.PropertyValue, selects []domain.QuerySelect) map[string]domain.PropertyValue {
-	if len(selects) == 0 {
-		return values
-	}
-	projected := make(map[string]domain.PropertyValue, len(selects))
-	for _, selected := range selects {
-		name := querySelectOutputName(selected)
-		if value, ok := values[selected.Property]; ok {
-			projected[name] = renameQueryValue(value, name)
-		}
-	}
-	return projected
-}
-
-func parseSorts(part string) []domain.QuerySort {
-	items := splitCSVRespectQuotes(part)
-	out := make([]domain.QuerySort, 0, len(items))
-	for _, item := range items {
-		fields := strings.Fields(item)
-		if len(fields) == 0 {
-			continue
-		}
-		direction := domain.SortAsc
-		if len(fields) > 1 && strings.EqualFold(fields[1], "DESC") {
-			direction = domain.SortDesc
-		}
-		out = append(out, domain.QuerySort{Property: fields[0], Direction: direction})
-	}
-	return out
-}
-
-func parseGroups(part string) []string {
-	items := splitCSVRespectQuotes(part)
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		if item = strings.TrimSpace(item); item != "" {
-			out = append(out, item)
-		}
-	}
-	return out
-}
-
-func cutClause(text, upper, clause string, next []string) (string, string) {
-	_ = upper
+func cutClause(text, clause string, next []string) (string, string) {
 	trimmed := strings.TrimSpace(text)
 	start, ok := clauseContentStart(trimmed, clause)
 	if !ok {
-		return "", text
+		return "", trimmed
 	}
-	body := trimmed[start:]
-	end := len(body)
+	body, end := trimmed[start:], len(trimmed)-start
 	for _, n := range next {
 		if idx := indexClauseKeyword(body, n); idx >= 0 && idx < end {
 			end = idx
@@ -628,113 +428,310 @@ func cutClause(text, upper, clause string, next []string) (string, string) {
 	}
 	return strings.TrimSpace(body[:end]), strings.TrimSpace(body[end:])
 }
-
 func clauseContentStart(text, clause string) (int, bool) {
-	i := 0
-	parts := strings.Fields(clause)
-	for partIndex, part := range parts {
-		if partIndex > 0 {
-			if i >= len(text) || !isQueryWhitespace(text[i]) {
+	rem := text
+	for idx, part := range strings.Fields(clause) {
+		if idx > 0 {
+			trimmed := strings.TrimLeft(rem, " \n\r\t")
+			if len(trimmed) == len(rem) {
 				return 0, false
 			}
-			for i < len(text) && isQueryWhitespace(text[i]) {
-				i++
-			}
+			rem = trimmed
 		}
-		if len(text[i:]) < len(part) || !strings.EqualFold(text[i:i+len(part)], part) {
+		if len(rem) < len(part) || !strings.EqualFold(rem[:len(part)], part) {
 			return 0, false
 		}
-		i += len(part)
+		rem = rem[len(part):]
 	}
-	if i >= len(text) || !isQueryWhitespace(text[i]) {
-		return 0, false
-	}
-	for i < len(text) && isQueryWhitespace(text[i]) {
-		i++
-	}
-	return i, true
+	after := strings.TrimLeft(rem, " \n\r\t")
+	return len(text) - len(after), len(after) < len(rem)
 }
-
 func indexClauseKeyword(text, clause string) int {
 	inQuote := false
 	for i := 0; i < len(text); i++ {
 		if text[i] == '"' {
 			inQuote = !inQuote
-		}
-		if inQuote {
-			continue
-		}
-		if i > 0 && !isQueryWhitespace(text[i-1]) {
-			continue
-		}
-		if _, ok := clauseContentStart(text[i:], clause); ok {
-			return i
+		} else if !inQuote && (i == 0 || strings.ContainsRune(" \n\r\t", rune(text[i-1]))) {
+			if _, ok := clauseContentStart(text[i:], clause); ok {
+				return i
+			}
 		}
 	}
 	return -1
 }
-
-func isQueryWhitespace(value byte) bool {
-	switch value {
-	case ' ', '\n', '\r', '\t':
-		return true
-	default:
-		return false
-	}
-}
-
-func splitByAND(part string) []string {
-	return splitKeywordRespectQuotes(part, " AND ")
-}
-
-func splitKeywordRespectQuotes(value, keyword string) []string {
-	out := []string{}
-	start := 0
-	inQuote := false
-	upper := strings.ToUpper(value)
-	for i := 0; i < len(value); i++ {
+func splitRespectQuotes(value, sep string, caseInsensitive bool) (out []string) {
+	start, inQuote, hay := 0, false, soPick(caseInsensitive, strings.ToUpper(value), value)
+	for i := range len(value) {
 		if value[i] == '"' {
 			inQuote = !inQuote
-		}
-		if !inQuote && strings.HasPrefix(upper[i:], keyword) {
-			out = append(out, strings.TrimSpace(value[start:i]))
-			start = i + len(keyword)
+		} else if !inQuote && strings.HasPrefix(hay[i:], sep) {
+			out, start = append(out, strings.TrimSpace(value[start:i])), i+len(sep)
 		}
 	}
-	out = append(out, strings.TrimSpace(value[start:]))
-	return out
+	return append(out, strings.TrimSpace(value[start:]))
 }
-
-func splitCSVRespectQuotes(value string) []string {
-	out := []string{}
-	start := 0
-	inQuote := false
-	for i := 0; i < len(value); i++ {
-		if value[i] == '"' {
-			inQuote = !inQuote
-		}
-		if !inQuote && value[i] == ',' {
-			out = append(out, strings.TrimSpace(value[start:i]))
-			start = i + 1
-		}
-	}
-	out = append(out, strings.TrimSpace(value[start:]))
-	return out
-}
-
-func indexKeyword(upper, keyword string) int {
-	return strings.Index(upper, keyword)
-}
-
 func splitFirst(value string) (string, string) {
-	fields := strings.Fields(value)
-	if len(fields) == 0 {
-		return "", ""
+	if f := strings.Fields(value); len(f) > 0 {
+		return f[0], strings.TrimSpace(strings.TrimPrefix(value, f[0]))
 	}
-	return fields[0], strings.TrimSpace(strings.TrimPrefix(value, fields[0]))
+	return "", ""
 }
+func unquote(v string) string { return strings.Trim(strings.TrimSpace(v), "\"") }
 
-func unquote(value string) string {
-	value = strings.TrimSpace(value)
-	return strings.Trim(value, "\"")
+func ComputeFacets(items []noteindex.ResultItem) *SearchFacets {
+	counts := [6]map[string]int{{}, {}, {}, {}, {}, {}}
+	for _, item := range items {
+		for _, tag := range CleanTags(item.Note.Tags) {
+			counts[0][tag]++
+		}
+		counts[1][nonEmptyOr(item.Note.Kind, "-")]++
+		counts[2][nonEmptyOr(item.Note.Status, "-")]++
+		counts[3][nonEmptyOr(item.Note.Folder, "-")]++
+		counts[4][nonEmptyOr(item.Trust, domain.TrustTierOf(nil))]++
+		counts[5][nonEmptyOr(item.Fresh, domain.FreshnessFresh)]++
+	}
+	sorted := func(m map[string]int) []SearchFacet {
+		out := make([]SearchFacet, 0, len(m))
+		for v, c := range m {
+			out = append(out, SearchFacet{v, c})
+		}
+		slices.SortStableFunc(out, func(a, b SearchFacet) int {
+			return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Value, b.Value))
+		})
+		return out
+	}
+	return &SearchFacets{sorted(counts[0]), sorted(counts[1]), sorted(counts[2]), sorted(counts[3]), sorted(counts[4]), sorted(counts[5])}
+}
+func ValidateVersionAware(req Request) (err error) {
+	defer soCatch(&err)
+	soGuard(strings.TrimSpace(req.At) == "" || strings.TrimSpace(req.At) == "HEAD", "version_query_unsupported", "search --at currently only supports HEAD", "Use pinax search <query> --at HEAD or remove --at")
+	soGuard(strings.TrimSpace(req.Revision) == "", domain.ErrorCodeVersionReadUnavailable, "Current version backend does not support reading historical projections by revision", "Use pinax version snapshot first or remove --revision")
+	soGuard(strings.TrimSpace(req.ChangedSince) == "", "changed_since_unavailable", "Current index has not cached changed-since historical projections", "Run pinax index sync first or remove --changed-since")
+	return nil
+}
+func ValidateDateFilters(req Request) error {
+	for _, v := range []string{req.CreatedAfter, req.UpdatedAfter} {
+		if _, err := ParseUserDate(v); strings.TrimSpace(v) != "" && err != nil {
+			return cmdErr("invalid_date_filter", "Date filter is invalid", "Use YYYY-MM-DD or an RFC3339 timestamp, for example 2026-01-01")
+		}
+	}
+	return nil
+}
+func ValidateTrustFilters(req Request) (err error) {
+	defer soCatch(&err)
+	v, s := strings.TrimSpace(req.Trust), strings.TrimSpace(req.Stale)
+	soGuard(v == "" || slices.Contains([]string{domain.TrustTierUnverified, domain.TrustTierMachine, domain.TrustTierHuman}, v), "invalid_trust_filter", "trust filter is invalid", "Use --trust unverified, --trust machine, or --trust human")
+	soGuard(s == "" || slices.Contains([]string{"include", "only", "exclude"}, s), "invalid_stale_filter", "stale filter is invalid", "Use --stale include, --stale only, or --stale exclude")
+	return nil
+}
+func LazyIndexAllowed(req Request, status noteindex.Status, notes []domain.Note) bool {
+	return NormalizedLazyIndex(req.LazyIndex) != "off" && !req.AllowStale && (status.Status == "missing" || status.Status == "stale") && len(notes) <= 10000
+}
+func NormalizedEngine(v string) string    { return normChoice(v, "auto", "index", "native") }
+func NormalizedLazyIndex(v string) string { return normChoice(v, "auto", "off", "sync") }
+func NormalizedSort(v string) string {
+	return normChoice(v, "relevance", "updated", "created", "title", "path")
+}
+func NormalizedTrustFilter(v string) string { return strings.TrimSpace(v) }
+func NormalizedStaleFilter(v string) string { return normChoice(v, "include", "only", "exclude") }
+func searchTrustAware(req Request) bool {
+	return req.TrustAware || req.Facets || NormalizedTrustFilter(req.Trust) != "" || NormalizedStaleFilter(req.Stale) != "include"
+}
+func BuildIndexRequest(req Request, lf LinkTargetFilter) noteindex.SearchRequest {
+	return noteindex.SearchRequest{Query: req.Query, Tags: CleanTags(req.Tags), Group: req.Group, Folder: req.Folder, Kind: req.Kind, Status: req.Status, CreatedAfter: req.CreatedAfter, UpdatedAfter: req.UpdatedAfter, HasAttachment: req.HasAttachment, Limit: soPick(lf.Active || req.Facets, 0, req.Limit), Sort: NormalizedSort(req.Sort), IncludeTrustSignals: searchTrustAware(req)}
+}
+func finalizeResult(req Request, engine, indexStatus, indexLoaded string, items []noteindex.ResultItem, lf LinkTargetFilter) Result {
+	var facets *SearchFacets
+	if req.Facets {
+		facets = ComputeFacets(items)
+	}
+	if searchTrustAware(req) {
+		wantTrust, wantStale := NormalizedTrustFilter(req.Trust), NormalizedStaleFilter(req.Stale)
+		items = slices.DeleteFunc(slices.Clone(items), func(it noteindex.ResultItem) bool {
+			isStale := strings.TrimSpace(it.Fresh) == domain.FreshnessStale
+			return (wantTrust != "" && nonEmptyOr(it.Trust, domain.TrustTierOf(nil)) != wantTrust) || (wantStale == "only" && !isStale) || (wantStale == "exclude" && isStale)
+		})
+	}
+	total := len(items)
+	if req.Limit > 0 && len(items) > req.Limit {
+		items = items[:req.Limit]
+	}
+	notes := make([]domain.Note, len(items))
+	for i, item := range items {
+		notes[i] = item.Note
+	}
+	return Result{engine, indexStatus, indexLoaded, total, len(items), notes, items, nil, lf.Status, lf.Matches, lf.Candidates, NormalizedLazyIndex(req.LazyIndex), false, facets}
+}
+func ResultFromIndex(req Request, indexLoaded string, result noteindex.SearchResult, lf LinkTargetFilter) Result {
+	if lf.Active {
+		result.Results = slices.DeleteFunc(slices.Clone(result.Results), func(it noteindex.ResultItem) bool { return !lf.SourcePath[it.Note.Path] })
+		if req.Limit > 0 && len(result.Results) > req.Limit {
+			result.Results = result.Results[:req.Limit]
+		}
+	}
+	return finalizeResult(req, result.Engine, result.IndexStatus, indexLoaded, result.Results, lf)
+}
+func ResultFromFallback(req Request, engine string, notes []domain.Note, indexStatus string, lf LinkTargetFilter) Result {
+	filtered := FilterNotes(notes, req)
+	if lf.Active {
+		filtered = slices.DeleteFunc(filtered, func(n domain.Note) bool { return !lf.SourcePath[n.Path] })
+	}
+	sortMode := NormalizedSort(req.Sort)
+	slices.SortFunc(filtered, func(a, b domain.Note) int {
+		switch sortMode {
+		case "title":
+			return cmp.Or(cmp.Compare(a.Title, b.Title), cmp.Compare(a.Path, b.Path))
+		case "created":
+			return noteTimeCmp(a.CreatedAt, b.CreatedAt, a.Path, b.Path)
+		case "updated":
+			return noteTimeCmp(a.UpdatedAt, b.UpdatedAt, a.Path, b.Path)
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	items, now, trust := make([]noteindex.ResultItem, len(filtered)), time.Now().UTC(), searchTrustAware(req)
+	for i, n := range filtered {
+		items[i] = noteindex.ResultItem{Note: n, Score: 1, MatchedFields: []string{engine}, Snippet: FirstSnippet(n.Body, req.Query)}
+		if trust {
+			items[i].Trust, items[i].Fresh = domain.TrustTierOf(n.Trust), domain.FreshnessOf(n.Trust, now)
+		}
+	}
+	return finalizeResult(req, engine, indexStatus, "", items, lf)
+}
+func Projection(req Request, result Result, shellQuote func(string) string) domain.Projection {
+	p := domain.NewProjection("note.search", "Search completed.")
+	p.Facts["matches"], p.Facts["total"], p.Facts["returned"], p.Facts["engine"], p.Facts["engine_requested"], p.Facts["lazy_index"], p.Facts["sort"] = fmt.Sprint(result.Returned), fmt.Sprint(result.Total), fmt.Sprint(result.Returned), result.Engine, NormalizedEngine(req.Engine), NormalizedLazyIndex(req.LazyIndex), NormalizedSort(req.Sort)
+	for i, pairs := 0, []string{"index_status", result.IndexStatus, "index_loaded", result.IndexLoaded, "filter.tag", strings.Join(CleanTags(req.Tags), ","), "filter.group", req.Group, "filter.folder", req.Folder, "filter.kind", req.Kind, "filter.status", req.Status, "filter.created_after", req.CreatedAfter, "filter.updated_after", req.UpdatedAfter, "filter.link_target", req.LinkTarget, "filter.trust", NormalizedTrustFilter(req.Trust), "lazy_index.deferred", soPick(result.LazyIndexDeferred, "true", ""), "filter.has_attachment", soPick(req.HasAttachment, "true", ""), "filter.stale", soPick(NormalizedStaleFilter(req.Stale) != "include", NormalizedStaleFilter(req.Stale), "")}; i+1 < len(pairs); i += 2 {
+		if pairs[i+1] != "" {
+			p.Facts[pairs[i]] = pairs[i+1]
+		}
+	}
+	if result.LinkTargetStatus != "" {
+		p.Facts["link_target.status"], p.Facts["link_target.matches"] = result.LinkTargetStatus, fmt.Sprint(result.LinkTargetMatches)
+		if len(result.LinkTargetCandidates) > 0 {
+			p.Facts["link_target.candidates"] = fmt.Sprint(len(result.LinkTargetCandidates))
+		}
+	}
+	if result.Engine == "index" && result.IndexStatus == "stale" {
+		p.Status, p.Actions = "partial", []domain.Action{{Name: "index_rebuild", Command: fmt.Sprintf("pinax index rebuild --vault %s", shellQuote(req.VaultPath))}}
+	}
+	contexts := make([]domain.AgentContext, 0, len(result.Results))
+	for _, item := range result.Results {
+		n, ev := item.Note, []string{}
+		title, cid := nonEmptyOr(n.Title, n.Path), nonEmptyOr(n.ID, n.Path)
+		snippets := soPick(strings.TrimSpace(item.Snippet) != "", []domain.AgentContextSnippet{{Kind: "match", Text: item.Snippet, Source: n.Path}}, nil)
+		if n.ID != "" {
+			ev = append(ev, "note_id:"+n.ID)
+		}
+		if n.Path != "" {
+			ev = append(ev, n.Path)
+		}
+		contexts = append(contexts, domain.AgentContext{SchemaVersion: domain.AgentContextSchemaVersion, ContextID: "search_result:" + cid, SourceKind: "search_result", DisplayTitle: title, Refs: []domain.AgentContextRef{{Kind: "note", ID: n.ID, Path: n.Path, Title: title}}, Snippets: snippets, Evidence: append(ev, item.MatchedFields...), BodyExposure: "snippet", Actions: []domain.Action{{Name: "read", Command: fmt.Sprintf("pinax note read %s --display card --vault %s --json", shellQuote(title), shellQuote(req.VaultPath))}}})
+	}
+	result.AgentContexts = contexts
+	p.Data = result
+	return p
+}
+func BuildLinkTargetFilter(notes []domain.Note, target string, buildGraph LinkGraphBuilder) (lf LinkTargetFilter, err error) {
+	if target == "" {
+		return
+	} else if target = strings.TrimSpace(target); target == "" {
+		return lf, cmdErr("invalid_link_filter", "link target filter cannot be empty", "Provide a note_id, path, title, or unresolved raw target")
+	}
+	matched, cands, ambiguous := resolveLinkTargetNote(notes, target)
+	if ambiguous {
+		paths := make([]string, len(cands))
+		for i, c := range cands {
+			paths[i] = c.Path
+		}
+		return lf, cmdErr("link_target_ambiguous", "link target matched multiple candidate notes", "Retry with a note_id or full path; candidates: "+strings.Join(paths, ","))
+	}
+	lf = LinkTargetFilter{true, "raw", map[string]bool{}, 0, cands}
+	for sourcePath, links := range buildGraph(notes) {
+		for _, l := range links {
+			hit := soPick(matched.Path != "", l.Status == string(domain.LinkStatusResolved) && (l.TargetNoteID == matched.ID || l.TargetPath == matched.Path || strings.EqualFold(l.TargetTitle, matched.Title)), strings.EqualFold(l.Target, target) || strings.EqualFold(l.TargetRaw, target))
+			if hit {
+				lf.SourcePath[sourcePath], lf.Matches = true, lf.Matches+1
+				if l.Status == string(domain.LinkStatusResolved) {
+					lf.Status = "resolved"
+				} else if lf.Status == "raw" && (l.Status == string(domain.LinkStatusBroken) || l.Status == string(domain.LinkStatusAmbiguous)) {
+					lf.Status = l.Status
+				}
+			}
+		}
+	}
+	return lf, nil
+}
+func FilterNotes(notes []domain.Note, req Request) []domain.Note {
+	wantTags := CleanTags(req.Tags)
+	return slices.DeleteFunc(slices.Clone(notes), func(n domain.Note) bool {
+		if (req.Status != "discarded" && n.Status == "discarded") || (req.Group != "" && n.Project != req.Group) || (req.Folder != "" && n.Folder != req.Folder) || (req.Kind != "" && n.Kind != req.Kind) || (req.Status != "" && n.Status != req.Status) || (req.CreatedAfter != "" && !noteTimestampAfterOrEqual(n.CreatedAt, req.CreatedAfter)) || (req.UpdatedAfter != "" && !noteTimestampAfterOrEqual(n.UpdatedAt, req.UpdatedAfter)) {
+			return true
+		}
+		noteTags := CleanTags(n.Tags)
+		return slices.ContainsFunc(wantTags, func(t string) bool { return !slices.Contains(noteTags, t) })
+	})
+}
+func CleanTags(tags []string) []string {
+	seen, cleaned := map[string]bool{}, make([]string, 0, len(tags))
+	for _, tag := range tags {
+		for _, p := range strings.Split(tag, ",") {
+			if p = strings.TrimPrefix(strings.TrimSpace(p), "#"); p != "" && !seen[p] {
+				seen[p], cleaned = true, append(cleaned, p)
+			}
+		}
+	}
+	return cleaned
+}
+func FirstSnippet(body, query string) string {
+	if body = strings.TrimSpace(body); body == "" {
+		return ""
+	}
+	runes := []rune(body)
+	if q := strings.ToLower(strings.TrimSpace(query)); q != "" {
+		if idx := strings.Index(strings.ToLower(body), q); idx >= 0 {
+			m := utf8.RuneCountInString(strings.ToLower(body)[:idx])
+			return strings.TrimSpace(string(runes[max(0, m-30):min(len(runes), m+utf8.RuneCountInString(q)+60)]))
+		}
+	}
+	return string(runes[:min(len(runes), 120)])
+}
+func ParseUserDate(value string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(value)); err == nil {
+		return t, nil
+	}
+	return time.Parse("2006-01-02", strings.TrimSpace(value))
+}
+func noteTimeCmp(a, b, pathA, pathB string) int {
+	at, aErr := ParseUserDate(a)
+	bt, bErr := ParseUserDate(b)
+	return soPick(aErr != nil || bErr != nil || at.Equal(bt), cmp.Compare(pathA, pathB), cmp.Compare(bt.UnixNano(), at.UnixNano()))
+}
+func resolveLinkTargetNote(notes []domain.Note, target string) (domain.Note, []domain.NoteLinkCandidate, bool) {
+	clean := filepath.ToSlash(filepath.Clean(target))
+	clean = soPick(clean == ".", target, clean)
+	var pathNote, titleNote domain.Note
+	var titleCands []domain.NoteLinkCandidate
+	for _, n := range notes {
+		if n.ID != "" && strings.EqualFold(n.ID, target) {
+			return n, []domain.NoteLinkCandidate{{Path: n.Path, Title: n.Title, NoteID: n.ID}}, false
+		}
+		if pathNote.Path == "" && (n.Path == clean || strings.TrimPrefix(n.Path, "notes/") == clean) {
+			pathNote = n
+		}
+		if strings.EqualFold(n.Title, target) {
+			titleNote, titleCands = n, append(titleCands, domain.NoteLinkCandidate{Path: n.Path, Title: n.Title, NoteID: n.ID})
+		}
+	}
+	if pathNote.Path != "" {
+		return pathNote, []domain.NoteLinkCandidate{{Path: pathNote.Path, Title: pathNote.Title, NoteID: pathNote.ID}}, false
+	}
+	if len(titleCands) != 1 {
+		return domain.Note{}, titleCands, len(titleCands) > 1
+	}
+	return titleNote, titleCands, false
+}
+func noteTimestampAfterOrEqual(value, boundary string) bool {
+	vt, vErr := ParseUserDate(value)
+	bt, bErr := ParseUserDate(boundary)
+	return vErr == nil && bErr == nil && (vt.Equal(bt) || vt.After(bt))
 }

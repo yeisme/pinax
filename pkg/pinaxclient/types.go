@@ -1,6 +1,9 @@
 package pinaxclient
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 const (
 	ProjectionSpecVersion       = "1.0"
@@ -14,21 +17,61 @@ const (
 	ReadinessLayerOwner            = "owner"
 	ReadinessLayerMutationRecovery = "mutation_recovery"
 	ReadinessLayerProduction       = "production"
+
+	CodeInvalidConfig           = "invalid_config"
+	CodeRequestInvalid          = "request_invalid"
+	CodeRequestFailed           = "request_failed"
+	CodeRedirectRejected        = "redirect_rejected"
+	CodeResponseTooLarge        = "response_too_large"
+	CodeTokenFileInvalid        = "token_file_invalid"
+	CodeTokenFileTooLarge       = "token_file_too_large"
+	CodeTokenFileUnsafe         = "token_file_unsafe"
+	CodeTokenFileUnreadable     = "token_file_unreadable"
+	CodeUpstreamInvalidResponse = "upstream_invalid_response"
+	CodeMutationOutcomeUnknown  = "mutation_outcome_unknown"
+	CodeReconcileRequired       = "reconcile_required"
 )
 
 var requiredReadinessLayers = []string{
-	ReadinessLayerContract,
-	ReadinessLayerTransport,
-	ReadinessLayerAuth,
-	ReadinessLayerOwner,
-	ReadinessLayerMutationRecovery,
-	ReadinessLayerProduction,
+	ReadinessLayerContract, ReadinessLayerTransport, ReadinessLayerAuth,
+	ReadinessLayerOwner, ReadinessLayerMutationRecovery, ReadinessLayerProduction,
 }
 
-// ReadinessLayerNames returns the required v1 layer names without exposing
-// mutable package state.
-func ReadinessLayerNames() []string {
-	return append([]string(nil), requiredReadinessLayers...)
+func ReadinessLayerNames() []string { return append([]string(nil), requiredReadinessLayers...) }
+
+type Error struct {
+	Code              string            `json:"code"`
+	Message           string            `json:"message"`
+	HTTPStatus        int               `json:"http_status,omitempty"`
+	Retryable         bool              `json:"retryable"`
+	RequiredAction    string            `json:"required_action,omitempty"`
+	RequestID         string            `json:"request_id,omitempty"`
+	OperationRef      string            `json:"operation_ref,omitempty"`
+	ReconcileRequired bool              `json:"reconcile_required"`
+	Facts             map[string]string `json:"facts,omitempty"`
+	Actions           []Action          `json:"actions,omitempty"`
+	cause             error
+}
+
+func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.HTTPStatus > 0 {
+		return fmt.Sprintf("%s: %s (HTTP %d)", e.Code, e.Message, e.HTTPStatus)
+	}
+	return e.Code + ": " + e.Message
+}
+
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func newError(code, message string, cause error) *Error {
+	return &Error{Code: code, Message: message, cause: cause}
 }
 
 type Action struct {
@@ -133,19 +176,14 @@ type Readiness struct {
 	EvidenceRefs []string `json:"evidence_refs,omitempty"`
 }
 
-// IsReady returns true only for the stable ready status. Unknown future status
-// values remain available in Status but are deliberately treated as non-ready.
-func (r Readiness) IsReady() bool {
-	return r.Status == "ready"
-}
+func (r Readiness) IsReady() bool { return r.Status == "ready" }
 
 func (r Readiness) StatusKnown() bool {
 	switch r.Status {
 	case "ready", "degraded", "blocked", "not_configured", "not_applicable":
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
 type ConnectionReadiness struct {

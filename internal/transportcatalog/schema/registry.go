@@ -3,8 +3,9 @@ package schema
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -28,130 +29,90 @@ type Definition struct {
 	ID     string
 	Schema map[string]any
 }
-
-type Registry struct {
-	schemas map[string]map[string]any
-}
-
+type Registry struct{ schemas map[string]map[string]any }
 type Snapshot struct {
 	SchemaVersion string                    `json:"schema_version"`
 	Schemas       map[string]map[string]any `json:"schemas"`
 }
 
-func Ref(id string) string {
-	return "pinax://schema/" + id
-}
+func Ref(id string) string { return "pinax://schema/" + id }
+func Default() *Registry   { return getDefaultRegistry().clone() }
 
 func New(definitions ...Definition) (*Registry, error) {
-	registry := &Registry{schemas: make(map[string]map[string]any, len(definitions))}
-	for _, definition := range definitions {
-		id := strings.TrimSpace(definition.ID)
+	r := &Registry{schemas: make(map[string]map[string]any, len(definitions))}
+	for _, d := range definitions {
+		id := strings.TrimSpace(d.ID)
 		if !schemaIDPattern.MatchString(id) {
-			return nil, fmt.Errorf("invalid schema id %q", definition.ID)
+			return nil, fmt.Errorf("invalid schema id %q", d.ID)
 		}
-		if _, exists := registry.schemas[id]; exists {
+		if _, dup := r.schemas[id]; dup {
 			return nil, fmt.Errorf("duplicate schema %q", id)
 		}
-		document, ok := cloneValue(definition.Schema).(map[string]any)
-		if !ok || document == nil {
+		doc, ok := cloneValue(d.Schema).(map[string]any)
+		if !ok || doc == nil {
 			return nil, fmt.Errorf("schema %q document is required", id)
 		}
-		if declared, _ := document["$schema"].(string); declared != "" && declared != Draft202012 {
-			return nil, fmt.Errorf("schema %q declares unsupported dialect %q", id, declared)
+		if dec, _ := doc["$schema"].(string); dec != "" && dec != Draft202012 {
+			return nil, fmt.Errorf("schema %q declares unsupported dialect %q", id, dec)
 		}
-		if declared, _ := document["$id"].(string); declared != "" && declared != Ref(id) {
-			return nil, fmt.Errorf("schema %q declares mismatched $id %q", id, declared)
+		if dec, _ := doc["$id"].(string); dec != "" && dec != Ref(id) {
+			return nil, fmt.Errorf("schema %q declares mismatched $id %q", id, dec)
 		}
-		document["$schema"] = Draft202012
-		document["$id"] = Ref(id)
-		registry.schemas[id] = document
+		doc["$schema"], doc["$id"] = Draft202012, Ref(id)
+		r.schemas[id] = doc
 	}
-	if err := registry.Validate(); err != nil {
-		return nil, err
-	}
-	return registry, nil
-}
-
-func Default() *Registry {
-	return getDefaultRegistry().clone()
+	return r, r.Validate()
 }
 
 func (r *Registry) Lookup(id string) (map[string]any, bool) {
-	if r == nil {
-		return nil, false
+	if r != nil {
+		if doc, ok := r.schemas[id]; ok {
+			return cloneValue(doc).(map[string]any), true
+		}
 	}
-	document, ok := r.schemas[id]
-	if !ok {
-		return nil, false
-	}
-	return cloneValue(document).(map[string]any), true
+	return nil, false
 }
-
-func (r *Registry) Has(id string) bool {
-	if r == nil {
-		return false
-	}
-	_, ok := r.schemas[id]
-	return ok
-}
-
+func (r *Registry) Has(id string) bool { _, ok := r.Lookup(id); return ok }
 func (r *Registry) With(definitions ...Definition) (*Registry, error) {
 	if r == nil {
 		return nil, fmt.Errorf("schema registry is nil")
 	}
 	combined := make([]Definition, 0, len(r.schemas)+len(definitions))
 	for _, id := range r.IDs() {
-		combined = append(combined, Definition{ID: id, Schema: cloneValue(r.schemas[id]).(map[string]any)})
+		combined = append(combined, Definition{id, cloneValue(r.schemas[id]).(map[string]any)})
 	}
-	combined = append(combined, definitions...)
-	return New(combined...)
+	return New(append(combined, definitions...)...)
 }
-
 func (r *Registry) Require(id string) (map[string]any, error) {
-	document, ok := r.Lookup(id)
-	if !ok {
-		return nil, fmt.Errorf("schema %q is not registered", id)
+	if doc, ok := r.Lookup(id); ok {
+		return doc, nil
 	}
-	return document, nil
+	return nil, fmt.Errorf("schema %q is not registered", id)
 }
-
 func (r *Registry) IDs() []string {
 	if r == nil {
 		return nil
 	}
-	ids := make([]string, 0, len(r.schemas))
-	for id := range r.schemas {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return ids
+	return slices.Sorted(maps.Keys(r.schemas))
 }
-
 func (r *Registry) Snapshot() Snapshot {
 	schemas := make(map[string]map[string]any, len(r.schemas))
 	for _, id := range r.IDs() {
 		schemas[id] = cloneValue(r.schemas[id]).(map[string]any)
 	}
-	return Snapshot{SchemaVersion: RegistrySchemaV1, Schemas: schemas}
+	return Snapshot{RegistrySchemaV1, schemas}
 }
-
-func (r *Registry) MarshalJSON() ([]byte, error) {
-	return json.Marshal(r.Snapshot())
-}
-
+func (r *Registry) MarshalJSON() ([]byte, error) { return json.Marshal(r.Snapshot()) }
 func (r *Registry) Validate() error {
 	if r == nil {
 		return fmt.Errorf("schema registry is nil")
 	}
 	for _, id := range r.IDs() {
-		document := r.schemas[id]
-		if document["$schema"] != Draft202012 {
-			return fmt.Errorf("schema %q does not declare draft 2020-12", id)
+		doc := r.schemas[id]
+		if doc["$schema"] != Draft202012 || doc["$id"] != Ref(id) {
+			return fmt.Errorf("schema %q has invalid $schema or $id", id)
 		}
-		if document["$id"] != Ref(id) {
-			return fmt.Errorf("schema %q has mismatched $id", id)
-		}
-		if err := validateNodePolicy(id, "$", document, r.schemas); err != nil {
+		if err := validateNodePolicy(id, "$", doc, r.schemas); err != nil {
 			return err
 		}
 	}
@@ -165,36 +126,29 @@ func validateNodePolicy(schemaID, path string, value any, known map[string]map[s
 			if !strings.HasPrefix(ref, "pinax://schema/") {
 				return fmt.Errorf("schema %q has unsupported reference %q at %s", schemaID, ref, path)
 			}
-			target := strings.TrimPrefix(ref, "pinax://schema/")
-			if _, exists := known[target]; !exists {
+			if _, ok := known[strings.TrimPrefix(ref, "pinax://schema/")]; !ok {
 				return fmt.Errorf("schema %q has dangling reference %q at %s", schemaID, ref, path)
 			}
 		}
-		_, hasProperties := node["properties"]
-		if node["type"] == "object" || hasProperties {
+		if _, hasProps := node["properties"]; node["type"] == "object" || hasProps {
 			if _, explicit := node["additionalProperties"]; !explicit {
 				return fmt.Errorf("schema %q object at %s must declare additionalProperties", schemaID, path)
 			}
 		}
-		keys := make([]string, 0, len(node))
-		for key := range node {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			if err := validateNodePolicy(schemaID, path+"/"+key, node[key], known); err != nil {
+		for _, k := range slices.Sorted(maps.Keys(node)) {
+			if err := validateNodePolicy(schemaID, path+"/"+k, node[k], known); err != nil {
 				return err
 			}
 		}
 	case []any:
-		for index, item := range node {
-			if err := validateNodePolicy(schemaID, fmt.Sprintf("%s/%d", path, index), item, known); err != nil {
+		for i, item := range node {
+			if err := validateNodePolicy(schemaID, fmt.Sprintf("%s/%d", path, i), item, known); err != nil {
 				return err
 			}
 		}
 	case []map[string]any:
-		for index, item := range node {
-			if err := validateNodePolicy(schemaID, fmt.Sprintf("%s/%d", path, index), item, known); err != nil {
+		for i, item := range node {
+			if err := validateNodePolicy(schemaID, fmt.Sprintf("%s/%d", path, i), item, known); err != nil {
 				return err
 			}
 		}
@@ -206,36 +160,35 @@ func (r *Registry) clone() *Registry {
 	if r == nil {
 		return nil
 	}
-	copy := &Registry{schemas: make(map[string]map[string]any, len(r.schemas))}
-	for id, document := range r.schemas {
-		copy.schemas[id] = cloneValue(document).(map[string]any)
+	cp := &Registry{schemas: make(map[string]map[string]any, len(r.schemas))}
+	for id, doc := range r.schemas {
+		cp.schemas[id] = cloneValue(doc).(map[string]any)
 	}
-	return copy
+	return cp
 }
 
-func cloneValue(value any) any {
-	switch typed := value.(type) {
+func cloneValue(v any) any {
+	switch t := v.(type) {
 	case map[string]any:
-		copy := make(map[string]any, len(typed))
-		for key, item := range typed {
-			copy[key] = cloneValue(item)
+		cp := make(map[string]any, len(t))
+		for k, item := range t {
+			cp[k] = cloneValue(item)
 		}
-		return copy
+		return cp
 	case []any:
-		copy := make([]any, len(typed))
-		for index, item := range typed {
-			copy[index] = cloneValue(item)
+		cp := make([]any, len(t))
+		for i, item := range t {
+			cp[i] = cloneValue(item)
 		}
-		return copy
+		return cp
 	case []string:
-		return append([]string(nil), typed...)
+		return append([]string(nil), t...)
 	case []map[string]any:
-		copy := make([]map[string]any, len(typed))
-		for index, item := range typed {
-			copy[index] = cloneValue(item).(map[string]any)
+		cp := make([]map[string]any, len(t))
+		for i, item := range t {
+			cp[i] = cloneValue(item).(map[string]any)
 		}
-		return copy
-	default:
-		return typed
+		return cp
 	}
+	return v
 }

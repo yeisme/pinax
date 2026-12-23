@@ -7,8 +7,7 @@ import (
 )
 
 const (
-	ConnectionReadinessSchemaV1 = "pinax.connection_readiness.v1"
-
+	ConnectionReadinessSchemaV1    = "pinax.connection_readiness.v1"
 	ReadinessLayerContract         = "contract"
 	ReadinessLayerTransport        = "transport"
 	ReadinessLayerAuth             = "auth"
@@ -17,14 +16,11 @@ const (
 	ReadinessLayerProduction       = "production"
 )
 
-var requiredReadinessLayers = []string{
-	ReadinessLayerContract,
-	ReadinessLayerTransport,
-	ReadinessLayerAuth,
-	ReadinessLayerOwner,
-	ReadinessLayerMutationRecovery,
-	ReadinessLayerProduction,
-}
+var (
+	requiredReadinessLayers    = []string{ReadinessLayerContract, ReadinessLayerTransport, ReadinessLayerAuth, ReadinessLayerOwner, ReadinessLayerMutationRecovery, ReadinessLayerProduction}
+	WorkbenchProjectionActions = []string{"resume_card.read", "binding.status.read", "checkpoint.propose"}
+	WorkbenchProjectionErrors  = []string{"binding_not_found", "binding_disabled", "binding_invalid", "validation_failed"}
+)
 
 type Readiness struct {
 	Status       string   `json:"status"`
@@ -33,199 +29,125 @@ type Readiness struct {
 	NextActions  []string `json:"next_actions"`
 	EvidenceRefs []string `json:"evidence_refs"`
 }
-
 type ConnectionReadiness struct {
 	SchemaVersion string               `json:"schema_version"`
 	Overall       Readiness            `json:"overall"`
 	Layers        map[string]Readiness `json:"layers"`
 }
-
 type ConnectionReadinessOptions struct {
-	Mode                  string
-	Transport             string
-	AuthMode              string
-	OwnerAvailable        bool
-	MutationRecoveryReady bool
-	ProductionStatus      string
+	Mode, Transport, AuthMode, ProductionStatus string
+	OwnerAvailable, MutationRecoveryReady       bool
 }
 
-func BuildConnectionReadiness(options ConnectionReadinessOptions) ConnectionReadiness {
+func BuildConnectionReadiness(o ConnectionReadinessOptions) ConnectionReadiness {
+	trEv := map[string]struct{ mat, ev string }{
+		"embedded": {"mature", "application_service_embedded"}, "stdio": {"first-support", "mcp_stdio_lifecycle"},
+		"loopback-http": {"first-support", "loopback_listener"}, "https": {"first-support", "https_owner_endpoint"},
+	}
+	tr := layer("blocked", "exploratory", []string{"transport_unknown"}, []string{"Select embedded, stdio, loopback-http, or https transport"}, nil)
+	if info, ok := trEv[o.Transport]; ok {
+		tr = layer("ready", info.mat, nil, nil, []string{info.ev})
+	}
+	local := o.Transport == "embedded" || o.Transport == "stdio"
+	var auth, mut, owner, prod Readiness
+	switch {
+	case local:
+		auth = layer("not_applicable", "mature", nil, nil, []string{"local_process_boundary"})
+	case o.AuthMode == "none" || o.AuthMode == "temp" || o.AuthMode == "temp-token" || o.AuthMode == "token-store":
+		auth = layer("ready", "first-support", nil, nil, []string{"auth_middleware"})
+	case o.AuthMode == "" || o.AuthMode == "unset":
+		auth = layer("not_configured", "exploratory", []string{"auth_not_configured"}, []string{"Configure the owner authentication mode"}, nil)
+	default:
+		auth = layer("blocked", "exploratory", []string{"auth_mode_unknown"}, []string{"Use temp, token-store, or explicit loopback no-auth mode"}, nil)
+	}
+	if o.OwnerAvailable {
+		owner = layer("ready", "first-support", nil, nil, []string{"application_service_backing"})
+	} else {
+		owner = layer("blocked", "exploratory", []string{"owner_unavailable"}, []string{"Start or configure the Pinax owner application service"}, nil)
+	}
+	switch {
+	case local:
+		mut = layer("not_applicable", "exploratory", nil, nil, []string{"no_remote_mutation_transport"})
+	case o.MutationRecoveryReady:
+		mut = layer("ready", "first-support", nil, nil, []string{"operation_ledger", "idempotency_binding", "reconcile"})
+	default:
+		mut = layer("blocked", "exploratory", []string{"operation_ledger_not_configured"}, []string{"Use only readonly remote calls until operation recovery is available"}, []string{"remote_write_routes_registered"})
+	}
+	switch o.ProductionStatus {
+	case "ready", "degraded", "blocked", "not_configured", "not_applicable":
+		prod = layer(o.ProductionStatus, "exploratory", nil, nil, []string{"owner_reported_production_status"})
+	case "":
+		if o.Mode == "local-vault" || o.Mode == "" {
+			prod = layer("not_applicable", "exploratory", nil, nil, []string{"local_owner_only"})
+		} else {
+			prod = layer("not_configured", "exploratory", []string{"production_evidence_not_configured"}, []string{"Require owner-provided deployment, backup, monitoring and operations evidence"}, nil)
+		}
+	default:
+		prod = layer("blocked", "exploratory", []string{"production_status_unknown"}, []string{"Use a stable production readiness status"}, nil)
+	}
 	layers := map[string]Readiness{
-		ReadinessLayerContract: layer(
-			"ready", "first-support", nil, nil,
-			[]string{"transport_manifest", "openapi_3_1", "projection_v1"},
-		),
-		ReadinessLayerTransport: transportReadiness(options.Transport),
-		ReadinessLayerAuth:      authReadiness(options.Transport, options.AuthMode),
-		ReadinessLayerOwner:     ownerReadiness(options.OwnerAvailable),
-		ReadinessLayerMutationRecovery: mutationRecoveryReadiness(
-			options.Transport,
-			options.MutationRecoveryReady,
-		),
-		ReadinessLayerProduction: productionReadiness(options.Mode, options.ProductionStatus),
+		ReadinessLayerContract:  layer("ready", "first-support", nil, nil, []string{"transport_manifest", "openapi_3_1", "projection_v1"}),
+		ReadinessLayerTransport: tr, ReadinessLayerAuth: auth, ReadinessLayerOwner: owner, ReadinessLayerMutationRecovery: mut, ReadinessLayerProduction: prod,
 	}
-	readiness := ConnectionReadiness{SchemaVersion: ConnectionReadinessSchemaV1, Layers: layers}
-	readiness.Overall = SummarizeConnectionReadiness(layers)
-	return readiness
+	return ConnectionReadiness{SchemaVersion: ConnectionReadinessSchemaV1, Overall: SummarizeConnectionReadiness(layers), Layers: layers}
 }
-
-func ConnectionReadinessProjection(options ConnectionReadinessOptions) domain.Projection {
-	return ConnectionReadinessValueProjection(BuildConnectionReadiness(options))
+func ConnectionReadinessProjection(o ConnectionReadinessOptions) domain.Projection {
+	return ConnectionReadinessValueProjection(BuildConnectionReadiness(o))
 }
-
-func ConnectionReadinessValueProjection(readiness ConnectionReadiness) domain.Projection {
-	projection := domain.NewProjection("connection.readiness", "Pinax connection readiness is reported by independent layers.")
-	projection.Facts["schema_version"] = readiness.SchemaVersion
-	projection.Facts["overall_status"] = readiness.Overall.Status
-	projection.Facts["overall_maturity"] = readiness.Overall.Maturity
+func ConnectionReadinessValueProjection(r ConnectionReadiness) domain.Projection {
+	p, _ := okProj("connection.readiness", "Pinax connection readiness is reported by independent layers.", map[string]any{"readiness": r},
+		"schema_version", r.SchemaVersion, "overall_status", r.Overall.Status, "overall_maturity", r.Overall.Maturity,
+		"lifecycle_exit", "stdin_eof_drain_exit", "lifecycle_restart_projection", "vault_state_consistent", "lifecycle_remote_writes", "gateway_approval_only")
 	for _, name := range requiredReadinessLayers {
-		projection.Facts[name+"_status"] = readiness.Layers[name].Status
-		projection.Facts[name+"_maturity"] = readiness.Layers[name].Maturity
+		p.Facts[name+"_status"], p.Facts[name+"_maturity"] = r.Layers[name].Status, r.Layers[name].Maturity
 	}
-	// lifecycle 事实（pinax-local-async-substrate-v1 §3.2）：gateway supervise
-	// 语义要求的退出/重启行为与远程写边界。放在 app 层使 CLI（connection
-	// readiness）与 MCP（pinax://readiness）投影同源。
-	projection.Facts["lifecycle_exit"] = "stdin_eof_drain_exit"
-	projection.Facts["lifecycle_restart_projection"] = "vault_state_consistent"
-	projection.Facts["lifecycle_remote_writes"] = "gateway_approval_only"
-	projection.Data = map[string]any{"readiness": readiness}
-	return projection
+	return p
 }
-
 func SummarizeConnectionReadiness(layers map[string]Readiness) Readiness {
 	overall := layer("ready", "mature", nil, nil, nil)
-	critical := map[string]bool{
-		ReadinessLayerContract:  true,
-		ReadinessLayerTransport: true,
-		ReadinessLayerAuth:      true,
-		ReadinessLayerOwner:     true,
-	}
+	critical := map[string]bool{ReadinessLayerContract: true, ReadinessLayerTransport: true, ReadinessLayerAuth: true, ReadinessLayerOwner: true}
 	for _, name := range requiredReadinessLayers {
-		value, ok := layers[name]
+		v, ok := layers[name]
 		if !ok {
-			overall.Status = "blocked"
-			overall.Blockers = append(overall.Blockers, "missing_layer:"+name)
+			overall.Status, overall.Blockers = "blocked", append(overall.Blockers, "missing_layer:"+name)
 			continue
 		}
-		if value.Maturity == "exploratory" {
-			overall.Maturity = "exploratory"
-		} else if value.Maturity == "first-support" && overall.Maturity == "mature" {
-			overall.Maturity = "first-support"
+		if v.Maturity == "exploratory" || (v.Maturity == "first-support" && overall.Maturity == "mature") {
+			overall.Maturity = v.Maturity
 		}
-		switch value.Status {
-		case "blocked":
-			if critical[name] {
-				overall.Status = "blocked"
-			} else if overall.Status == "ready" {
-				overall.Status = "degraded"
-			}
+		switch v.Status {
+		case "ready", "not_applicable":
 		case "degraded":
 			if overall.Status == "ready" {
 				overall.Status = "degraded"
 			}
-		case "ready", "not_applicable":
 		case "not_configured":
 			if name != ReadinessLayerProduction && overall.Status == "ready" {
 				overall.Status = "degraded"
 			}
 		default:
-			// Unknown extensions are preserved in the layer but can never make
-			// the summary ready.
+			if v.Status != "blocked" {
+				overall.Blockers = append(overall.Blockers, "unknown_status:"+name+":"+v.Status)
+			}
 			if critical[name] {
 				overall.Status = "blocked"
 			} else if overall.Status == "ready" {
 				overall.Status = "degraded"
 			}
-			overall.Blockers = append(overall.Blockers, "unknown_status:"+name+":"+value.Status)
 		}
-		overall.Blockers = append(overall.Blockers, value.Blockers...)
-		overall.NextActions = append(overall.NextActions, value.NextActions...)
-		overall.EvidenceRefs = append(overall.EvidenceRefs, value.EvidenceRefs...)
+		overall.Blockers, overall.NextActions, overall.EvidenceRefs = append(overall.Blockers, v.Blockers...), append(overall.NextActions, v.NextActions...), append(overall.EvidenceRefs, v.EvidenceRefs...)
 	}
-	overall.Blockers = sortedUniqueReadiness(overall.Blockers)
-	overall.NextActions = sortedUniqueReadiness(overall.NextActions)
-	overall.EvidenceRefs = sortedUniqueReadiness(overall.EvidenceRefs)
+	overall.Blockers, overall.NextActions, overall.EvidenceRefs = sortedUniqueReadiness(overall.Blockers), sortedUniqueReadiness(overall.NextActions), sortedUniqueReadiness(overall.EvidenceRefs)
 	return overall
 }
-
-func transportReadiness(transport string) Readiness {
-	switch transport {
-	case "embedded":
-		return layer("ready", "mature", nil, nil, []string{"application_service_embedded"})
-	case "stdio":
-		return layer("ready", "first-support", nil, nil, []string{"mcp_stdio_lifecycle"})
-	case "loopback-http":
-		return layer("ready", "first-support", nil, nil, []string{"loopback_listener"})
-	case "https":
-		return layer("ready", "first-support", nil, nil, []string{"https_owner_endpoint"})
-	default:
-		return layer("blocked", "exploratory", []string{"transport_unknown"}, []string{"Select embedded, stdio, loopback-http, or https transport"}, nil)
-	}
-}
-
-func authReadiness(transport, authMode string) Readiness {
-	if transport == "embedded" || transport == "stdio" {
-		return layer("not_applicable", "mature", nil, nil, []string{"local_process_boundary"})
-	}
-	switch authMode {
-	case "none", "temp", "temp-token", "token-store":
-		return layer("ready", "first-support", nil, nil, []string{"auth_middleware"})
-	case "", "unset":
-		return layer("not_configured", "exploratory", []string{"auth_not_configured"}, []string{"Configure the owner authentication mode"}, nil)
-	default:
-		return layer("blocked", "exploratory", []string{"auth_mode_unknown"}, []string{"Use temp, token-store, or explicit loopback no-auth mode"}, nil)
-	}
-}
-
-func ownerReadiness(available bool) Readiness {
-	if available {
-		return layer("ready", "first-support", nil, nil, []string{"application_service_backing"})
-	}
-	return layer("blocked", "exploratory", []string{"owner_unavailable"}, []string{"Start or configure the Pinax owner application service"}, nil)
-}
-
-func mutationRecoveryReadiness(transport string, ready bool) Readiness {
-	if transport == "embedded" || transport == "stdio" {
-		return layer("not_applicable", "exploratory", nil, nil, []string{"no_remote_mutation_transport"})
-	}
-	if ready {
-		return layer("ready", "first-support", nil, nil, []string{"operation_ledger", "idempotency_binding", "reconcile"})
-	}
-	return layer("blocked", "exploratory", []string{"operation_ledger_not_configured"}, []string{"Use only readonly remote calls until operation recovery is available"}, []string{"remote_write_routes_registered"})
-}
-
-func productionReadiness(mode, explicitStatus string) Readiness {
-	if explicitStatus != "" {
-		switch explicitStatus {
-		case "ready", "degraded", "blocked", "not_configured", "not_applicable":
-			return layer(explicitStatus, "exploratory", nil, nil, []string{"owner_reported_production_status"})
-		default:
-			return layer("blocked", "exploratory", []string{"production_status_unknown"}, []string{"Use a stable production readiness status"}, nil)
-		}
-	}
-	if mode == "local-vault" || mode == "" {
-		return layer("not_applicable", "exploratory", nil, nil, []string{"local_owner_only"})
-	}
-	return layer("not_configured", "exploratory", []string{"production_evidence_not_configured"}, []string{"Require owner-provided deployment, backup, monitoring and operations evidence"}, nil)
-}
-
 func layer(status, maturity string, blockers, actions, evidence []string) Readiness {
-	return Readiness{
-		Status:       status,
-		Maturity:     maturity,
-		Blockers:     append([]string{}, blockers...),
-		NextActions:  append([]string{}, actions...),
-		EvidenceRefs: append([]string{}, evidence...),
-	}
+	return Readiness{Status: status, Maturity: maturity, Blockers: append([]string{}, blockers...), NextActions: append([]string{}, actions...), EvidenceRefs: append([]string{}, evidence...)}
 }
-
 func sortedUniqueReadiness(values []string) []string {
-	seen := make(map[string]bool, len(values))
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		if value != "" && !seen[value] {
-			seen[value] = true
-			out = append(out, value)
+	seen, out := make(map[string]bool, len(values)), make([]string, 0, len(values))
+	for _, v := range values {
+		if v != "" && !seen[v] {
+			seen[v], out = true, append(out, v)
 		}
 	}
 	sort.Strings(out)

@@ -2,8 +2,9 @@ package redaction
 
 import (
 	"regexp"
-	"strings"
 	"sync"
+
+	"github.com/yeisme/cli-kit/redact"
 )
 
 type cloudRegexes struct {
@@ -42,11 +43,11 @@ func Cloud(input string) string {
 // never as a substitute for keeping secrets out of those surfaces entirely.
 func Credentials(input string, secrets ...string) string {
 	out := Cloud(input)
-	for _, secret := range secrets {
-		if secret == "" {
-			continue
-		}
-		out = strings.ReplaceAll(out, secret, "[REDACTED]")
+	if len(secrets) == 0 {
+		return redact.Default().Text(out)
 	}
-	return out
+	return redact.New(redact.Config{
+		RedactDeliveryCapability: true,
+		ExtraLiterals:            secrets,
+	}).Text(out)
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/yeisme/cli-kit/uxkit"
 	"github.com/yeisme/pinax/internal/app"
 	"github.com/yeisme/pinax/internal/cli"
 	"github.com/yeisme/pinax/internal/domain"
@@ -18,18 +19,19 @@ import (
 )
 
 var (
-	version = "dev"
+	version = uxkit.CanonicalVersion
 	commit  = "unknown"
 	builtAt = "unknown"
 )
 
 func main() {
-	root := newRootCommand()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	args := os.Args[1:]
+	root := newRootCommandForArgs(args)
+	root.SetArgs(args)
 	err := root.ExecuteContext(ctx)
-	// 进程退出前关闭全部 SQLite 连接：checkpoint WAL 回主库并移除 -wal/-shm
-	// sidecar，vault 树不在命令间残留运行时产物。
 	sqlitedsn.CloseAll()
 	if err != nil {
 		var commandErr *domain.CommandError
@@ -40,19 +42,15 @@ func main() {
 	}
 }
 
-func newRootCommand() *cobra.Command {
+func newRootCommandForArgs(args []string) *cobra.Command {
 	return cli.NewRootCommandForArgs(cli.Deps{
 		Version:        version,
 		Commit:         commit,
 		BuiltAt:        builtAt,
 		ServiceFactory: newRootService,
-	}, os.Args[1:])
+	}, args)
 }
 
-// newRootService applies a deterministic frozen clock only inside the test
-// binary: tests set PINAX_TEST_MODE=1 together with PINAX_TEST_NOW, and the
-// shipped binary ignores both. The domain clock itself has no environment
-// override (app.Service.WithNowFunc is the only injection path).
 func newRootService() *app.Service {
 	svc := app.NewService()
 	if os.Getenv("PINAX_TEST_MODE") != "1" {

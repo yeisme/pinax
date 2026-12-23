@@ -217,32 +217,6 @@ func splitLines(body string) []string {
 	return strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
 }
 
-// EnvSecretGitignoreBlock is the managed .gitignore block that protects plaintext
-// env files and runtime materializations while keeping the encrypted asset and
-// non-sensitive .env.example templates committable. It is updated by marker so
-// unrelated user-authored rules are preserved.
-func EnvSecretGitignoreBlock() string {
-	return strings.Join([]string{
-		beginEnvBlock,
-		"# Pinax runtime env secrets (managed) — plaintext env is never committed.",
-		".env",
-		".env.*",
-		"*.env",
-		".pinax/runtime/",
-		"!.env.example",
-		"!**/.env.example",
-		"!.pinax/pinax-sync.env.age",
-		endEnvBlock,
-		"",
-	}, "\n")
-}
-
-// ApplyEnvSecretGitignore inserts or refreshes the managed env-secrets block in
-// a .gitignore body. User rules outside the block are preserved untouched.
-func ApplyEnvSecretGitignore(existing string) string {
-	return applyManagedBlock(existing, beginEnvBlock, endEnvBlock, EnvSecretGitignoreBlock())
-}
-
 // applyManagedBlock inserts or refreshes a marker-delimited managed block in an
 // existing gitignore body, preserving all content outside the markers.
 func applyManagedBlock(existing, begin, end, block string) string {

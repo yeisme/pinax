@@ -1,4 +1,3 @@
-// Package render builds deterministic, bounded, renderer-independent note trees.
 package render
 
 import (
@@ -117,14 +116,11 @@ func Build(in Inputs) View {
 	}
 	v.Ref.Title = clean(v.Ref.Title)
 	if v.Ref.ObjectID != "" && !SafeID(v.Ref.ObjectID) {
-		v.Ref.ObjectID = ""
-		v.Ref.URI = ""
-		v.Ref.Status = "unresolved"
+		v.Ref.ObjectID, v.Ref.URI, v.Ref.Status = "", "", "unresolved"
 		v.DroppedUnsafe++
 	}
 	if !SafeText(v.Ref.URI) || unsafeID.MatchString(v.Ref.URI) {
-		v.Ref.URI = ""
-		v.Ref.Status = "unresolved"
+		v.Ref.URI, v.Ref.Status = "", "unresolved"
 		v.DroppedUnsafe++
 	}
 	v.Ref.Revision = clean(v.Ref.Revision)
@@ -132,13 +128,11 @@ func Build(in Inputs) View {
 		v.Badge.ObjectID = ""
 		v.DroppedUnsafe++
 	}
-	v.Badge.Revision = clean(v.Badge.Revision)
-	v.Badge.RenderedAt = clean(v.Badge.RenderedAt)
+	v.Badge.Revision, v.Badge.RenderedAt = clean(v.Badge.Revision), clean(v.Badge.RenderedAt)
 	if v.Ref.Unsafe {
 		v.DroppedUnsafe++
 	}
 	panel := Panel{Entities: []Reference{}}
-	// Scan unsafe entries before truncation so the evidence describes the full input.
 	for _, ref := range in.Backlinks {
 		if ref.Unsafe || !SafeID(ref.ObjectID) || !SafeText(ref.Title) {
 			panel.DroppedUnsafe++
@@ -178,13 +172,12 @@ func Build(in Inputs) View {
 			switch t := n.(type) {
 			case *ast.Heading:
 				node.Type, node.Text = "heading", clean(nodeText(t, source))
-				slug := strings.Map(func(r rune) rune {
+				slug := strings.Trim(strings.Map(func(r rune) rune {
 					if unicode.IsLetter(r) || unicode.IsNumber(r) || r == '-' {
 						return unicode.ToLower(r)
 					}
 					return '-'
-				}, node.Text)
-				slug = strings.Trim(slug, "-")
+				}, node.Text), "-")
 				if slug == "" {
 					slug = "heading"
 				}
@@ -194,7 +187,7 @@ func Build(in Inputs) View {
 					v.DroppedUnsafe++
 				}
 				headings[slug]++
-				node.Anchor = fmt.Sprintf("heading-%s-%d", truncate(slug, 80), headings[slug])
+				node.Anchor = fmt.Sprintf("heading-%s-%d", slug, headings[slug])
 			case *ast.FencedCodeBlock:
 				fences++
 				node.Type, node.Anchor = "code", fmt.Sprintf("fence-%d", fences)
@@ -202,11 +195,9 @@ func Build(in Inputs) View {
 				if t.Info != nil {
 					info = string(t.Info.Value(source))
 				}
-				parts := strings.Fields(info)
 				name, arg := "", ""
-				if len(parts) > 0 {
-					name = parts[0]
-					arg = strings.TrimSpace(strings.TrimPrefix(info, name))
+				if parts := strings.Fields(info); len(parts) > 0 {
+					name, arg = parts[0], strings.TrimSpace(strings.TrimPrefix(info, parts[0]))
 				}
 				body := string(t.Lines().Value(source))
 				if run, ok := in.Fences[name]; ok {
@@ -232,33 +223,26 @@ func Build(in Inputs) View {
 					node.Text = clean(string(t.Lines().Value(source)))
 				}
 			case *ast.List:
-				node.Type = "list"
-				node.Children = blocks(n)
+				node.Type, node.Children = "list", blocks(n)
 			case *ast.ListItem, *ast.Blockquote:
-				node.Type = "group"
-				node.Children = blocks(n)
+				node.Type, node.Children = "group", blocks(n)
 			default:
 				node.Type = "paragraph"
-				content := nodeText(n, source)
 				if v.Display != "card" {
-					node.Text = clean(content)
+					node.Text = clean(nodeText(n, source))
 				}
 			}
 			if v.Display == "context" && node.Type != "heading" && node.Text != "" {
 				r := []rune(node.Text)
 				if len(r) > budget {
-					node.Text = string(r[:budget])
-					node.Truncated = true
+					node.Text, node.Truncated = string(r[:budget]), true
 				}
 				budget -= len([]rune(node.Text))
 			}
-			// Inline references are resolved only for text blocks, never fenced code.
 			if node.Type == "paragraph" || node.Type == "heading" {
-				content := nodeText(n, source)
 				addRef := func(target, label string) {
 					if nodes >= 512 {
-						v.Truncated = true
-						node.Truncated = true
+						v.Truncated, node.Truncated = true, true
 						return
 					}
 					if in.Resolve == nil {
@@ -272,14 +256,13 @@ func Build(in Inputs) View {
 					typ := "link"
 					if strings.HasPrefix(ref.URI, "pinax-asset://") {
 						typ = "asset"
-					}
-					if strings.HasPrefix(ref.URI, "drivebridge://") {
+					} else if strings.HasPrefix(ref.URI, "drivebridge://") {
 						typ = "external_ref"
 					}
 					node.Children = append(node.Children, Node{Type: typ, Anchor: fmt.Sprintf("%s-link-%d", node.Anchor, len(node.Children)+1), Ref: &ref})
 					nodes++
 				}
-				for _, match := range wiki.FindAllStringSubmatch(content, -1) {
+				for _, match := range wiki.FindAllStringSubmatch(nodeText(n, source), -1) {
 					target, label, _ := strings.Cut(match[1], "|")
 					addRef(target, label)
 				}
@@ -307,8 +290,7 @@ func Build(in Inputs) View {
 }
 
 func truncate(s string, count int) string {
-	r := []rune(s)
-	if len(r) > count {
+	if r := []rune(s); len(r) > count {
 		return string(r[:count])
 	}
 	return s
@@ -333,7 +315,6 @@ func nodeText(node ast.Node, source []byte) string {
 	return b.String()
 }
 
-// BoundPayload strips transport-private fields and bounds every nested collection.
 func BoundPayload(payload any, dropped *int, truncated *bool) any {
 	if payload == nil {
 		return nil
@@ -424,7 +405,7 @@ func Text(v View) string {
 		}
 	}
 	walk(v.Tree, "")
-	keys := []string{}
+	keys := make([]string, 0, len(v.Panels))
 	for k := range v.Panels {
 		keys = append(keys, k)
 	}
@@ -447,14 +428,14 @@ func fenceSummary(payload any) any {
 		return map[string]any{"count": len(p)}
 	case map[string]any:
 		out := map[string]any{}
-		for _, key := range []string{"display", "row_count", "hops"} {
-			if value, ok := p[key]; ok {
-				out[key] = value
+		for _, k := range []string{"display", "row_count", "hops"} {
+			if v, ok := p[k]; ok {
+				out[k] = v
 			}
 		}
-		for _, key := range []string{"nodes", "edges"} {
-			if value, ok := p[key].([]any); ok {
-				out[key+"_count"] = len(value)
+		for _, k := range []string{"nodes", "edges"} {
+			if v, ok := p[k].([]any); ok {
+				out[k+"_count"] = len(v)
 			}
 		}
 		if len(out) == 0 {

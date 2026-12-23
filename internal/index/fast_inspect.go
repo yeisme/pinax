@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yeisme/pinax/internal/index/query"
+	"github.com/yeisme/pinax/internal/index/model"
 	"gorm.io/gorm"
 )
 
@@ -130,9 +130,8 @@ func openAndInspectFast(root string) (Status, *gorm.DB, error) {
 
 func inspectFastWithDB(db *gorm.DB, root string) Status {
 	ctx := context.Background()
-	q := query.Use(db)
-	metaRows, err := q.IndexMetaRecord.WithContext(ctx).Find()
-	if err != nil {
+	var metaRows []model.IndexMetaRecord
+	if err := db.WithContext(ctx).Find(&metaRows).Error; err != nil {
 		return Status{Status: "unreadable", Path: indexRelPath(), Evidence: []string{err.Error()}}
 	}
 	meta := make(map[string]string, len(metaRows))
@@ -160,15 +159,15 @@ func inspectFastWithDB(db *gorm.DB, root string) Status {
 	if err != nil || currentFP != savedFP {
 		return Status{Status: "unknown", Path: indexRelPath(), SchemaVersion: schema}
 	}
-	noteCount, err := q.NoteRecord.WithContext(ctx).Count()
-	if err != nil {
+	var noteCount int64
+	if err := db.WithContext(ctx).Model(&model.NoteRecord{}).Count(&noteCount).Error; err != nil {
 		return Status{Status: "unknown", Path: indexRelPath(), SchemaVersion: schema}
 	}
 	if noteCount > 0 && mdCount == 0 {
 		return Status{Status: "unknown", Path: indexRelPath(), SchemaVersion: schema}
 	}
-	textCount, err := q.NoteTextRecord.WithContext(ctx).Count()
-	if err != nil || textCount != noteCount {
+	var textCount int64
+	if err := db.WithContext(ctx).Model(&model.NoteTextRecord{}).Count(&textCount).Error; err != nil || textCount != noteCount {
 		return Status{Status: "unknown", Path: indexRelPath(), SchemaVersion: schema}
 	}
 	return Status{Status: "fresh", Path: indexRelPath(), SchemaVersion: schema, Notes: int(noteCount)}

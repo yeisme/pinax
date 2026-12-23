@@ -30,10 +30,10 @@ func pragmaString(t *testing.T, db *gorm.DB, name string) string {
 func TestUnifiedDSNShape(t *testing.T) {
 	t.Parallel()
 	got := DSN(filepath.Join("vault", ".pinax", "api", "operations.sqlite"))
-	want := filepath.Join("vault", ".pinax", "api", "operations.sqlite") +
-		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
-	if got != want {
-		t.Fatalf("DSN() = %q, want %q", got, want)
+	for _, want := range []string{"_pragma=busy_timeout(5000)", "_pragma=journal_mode(WAL)", "_pragma=synchronous(NORMAL)", "_pragma=foreign_keys(1)", "_pragma=cache_size(-32000)", "_pragma=temp_store(MEMORY)", "_pragma=mmap_size(134217728)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("DSN() = %q, missing %q", got, want)
+		}
 	}
 	ro := ReadOnlyDSN(filepath.Join("vault", ".pinax", "index.sqlite"))
 	if !strings.Contains(ro, "mode=ro") || !strings.Contains(ro, "_pragma=busy_timeout(5000)") ||
@@ -183,4 +183,11 @@ func TestCloseAllCheckpointsAndRemovesSidecars(t *testing.T) {
 		t.Fatalf("row count after reopen = %d, want 5 (WAL content must be checkpointed into the main file)", count)
 	}
 	CloseAll()
+}
+
+func closeDB(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
 }

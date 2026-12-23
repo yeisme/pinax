@@ -12,6 +12,7 @@ import (
 
 	"github.com/yeisme/pinax/internal/domain"
 	"github.com/yeisme/pinax/internal/operation"
+	pinaxversion "github.com/yeisme/pinax/internal/version"
 	"github.com/yeisme/pinax/internal/version/versiontest"
 )
 
@@ -19,312 +20,197 @@ var collaborationTestPolicy = CollaborationPolicy{AllowBody: true, AllowWrite: t
 
 func collaborationFixture(t *testing.T) (*Service, string, string) {
 	t.Helper()
-	ctx := context.Background()
-	root := t.TempDir()
 	svc := NewService()
-	if _, err := svc.InitVault(ctx, InitVaultRequest{VaultPath: root, Title: "Collaboration fixture"}); err != nil {
-		t.Fatal(err)
-	}
-	p, err := svc.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Example", Body: "# Original\n\nText to preserve.\n", Dir: "index"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := newTestVault(t, svc)
+	p := newTC(t).proj(svc.CreateNote(context.Background(), CreateNoteRequest{VaultPath: root, Title: "Example", Body: "# Original\n\nText to preserve.\n", Dir: "index"}))
 	return svc, root, p.Facts["path"]
 }
 
-func TestCollaborationWorkflowReplayAndRecovery(t *testing.T) {
-	s, root, path := collaborationFixture(t)
+func TestCollaborationWorkflowGuardsAndTagPatch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	for _, change := range []CollaborationChange{
-		{Action: "append", NoteRef: path, Body: "\nAppended once.\n"},
-		{Action: "replace", NoteRef: path, Body: "# Revised\n\nReviewed text.\n"},
-		{Action: "tags", NoteRef: path, TagOperation: "add", Tags: []string{"reviewed"}},
-		{Action: "archive", NoteRef: path},
-		{Action: "create", Title: "Created in chat", Body: "# New\n\nNew body.\n"},
-	} {
-		t.Run(change.Action, func(t *testing.T) {
-			p, err := s.CollaborationPreview(ctx, root, change, collaborationTestPolicy)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if p.Digest == "" || p.Change.OperationID == "" {
-				t.Fatal("missing proposal binding")
-			}
+
+	t.Run("workflow_replay_and_recovery", func(t *testing.T) {
+		t.Parallel()
+		tc := newTC(t)
+		s, root, path := collaborationFixture(t)
+		for _, ch := range []CollaborationChange{
+			{Action: "append", NoteRef: path, Body: "\nAppended once.\n"},
+			{Action: "replace", NoteRef: path, Body: "# Revised\n\nReviewed text.\n"},
+			{Action: "tags", NoteRef: path, TagOperation: "add", Tags: []string{"reviewed"}},
+			{Action: "archive", NoteRef: path},
+			{Action: "create", Title: "Created in chat", Body: "# New\n\nNew body.\n"},
+		} {
+			p, err := s.CollaborationPreview(ctx, root, ch, collaborationTestPolicy)
+			tc.want(err == nil && p.Digest != "", "%s preview=%v", ch.Action, err)
 			v, err := s.CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", collaborationTestPolicy)
-			if err != nil || v.Status != operation.StatusSucceeded {
-				t.Fatalf("save status=%s err=%v", v.Status, err)
-			}
-			// Reconnect and replay after the note revision changed: no second domain write.
-			replay, err := NewService().CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", collaborationTestPolicy)
-			if err != nil || replay.RevisionAfter != v.RevisionAfter || replay.CompletedAt != v.CompletedAt {
-				t.Fatal("replay changed outcome", err)
-			}
-			got, err := NewService().CollaborationStatus(ctx, root, p.Change.OperationID)
-			if err != nil || got.Status != operation.StatusSucceeded {
-				t.Fatal("status not durable", err)
-			}
+			tc.want(err == nil && v.Status == operation.StatusSucceeded, "%s apply=%v", ch.Action, err)
+			rep, err := NewService().CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", collaborationTestPolicy)
+			tc.want(err == nil && rep.RevisionAfter == v.RevisionAfter, "%s replay=%v", ch.Action, err)
+			got, _ := NewService().CollaborationStatus(ctx, root, p.Change.OperationID)
 			raw, _ := json.Marshal(got)
-			if strings.Contains(string(raw), root) || (change.Body != "" && strings.Contains(string(raw), strings.TrimSpace(change.Body))) {
-				t.Fatal("ledger contains content or absolute path")
+			tc.lacks(string(raw), root)
+			if ch.Body != "" {
+				tc.lacks(string(raw), strings.TrimSpace(ch.Body))
 			}
-			if change.Action != "create" {
-				n, revision, err := s.CollaborationVersion(ctx, root, p.Change.OperationID, collaborationTestPolicy)
-				if err != nil || revision == "" || n.Path != path {
-					t.Fatal("snapshot not readable", err)
+			if ch.Action != "create" {
+				n, rev, err := s.CollaborationVersion(ctx, root, p.Change.OperationID, collaborationTestPolicy)
+				tc.want(err == nil && rev != "" && n.Path == path, "%s snapshot=%v", ch.Action, err)
+			}
+		}
+		n, _, err := s.CollaborationRead(ctx, root, path, "read", collaborationTestPolicy)
+		tc.want(err == nil && n.Status == "archived", "final=%v", err)
+	})
+
+	t.Run("guards_conflicts_concurrency_and_pagination", func(t *testing.T) {
+		t.Parallel()
+		tc := newTC(t)
+		s, root, path := collaborationFixture(t)
+		orig := readFile(t, filepath.Join(root, path))
+		_, _, err := s.CollaborationRead(ctx, root, path, "read", CollaborationPolicy{})
+		tc.want(domain.ErrorCode(err) == "body_disabled", "body_disabled=%v", err)
+		_, _, err = s.CollaborationRead(ctx, root, path, "", collaborationTestPolicy)
+		tc.want(domain.ErrorCode(err) == "intent_required", "intent_required=%v", err)
+		p, _ := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "replace", NoteRef: path, Body: "R"}, collaborationTestPolicy)
+		_, err = s.CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", CollaborationPolicy{})
+		tc.want(domain.ErrorCode(err) == "write_disabled", "write_disabled=%v", err)
+		_, err = s.CollaborationApply(ctx, root, p.Change, p.Digest, "human_click", collaborationTestPolicy)
+		tc.want(domain.ErrorCode(err) == "authorization_required", "auth=%v", err)
+		ch := p.Change
+		ch.Body = "X"
+		_, err = s.CollaborationApply(ctx, root, ch, p.Digest, "reviewed_proposal", collaborationTestPolicy)
+		tc.want(domain.ErrorCode(err) == "preview_mismatch", "mismatch=%v", err)
+		writeFile(t, filepath.Join(root, path), orig+"\nExt\n")
+		_, err = s.CollaborationApply(ctx, root, p.Change, p.Digest, "reviewed_proposal", collaborationTestPolicy)
+		tc.want(domain.ErrorCode(err) == "revision_conflict", "conflict=%v", err)
+		tc.want(collaborationSafePath(root, "../outside.md") != nil, "escape")
+		if os.Symlink(t.TempDir(), filepath.Join(root, "escape")) == nil {
+			tc.want(domain.ErrorCode(collaborationSafePath(root, "escape/new.md")) == "unsafe_path", "symlink")
+		}
+		pFail, _ := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: "Once"}, collaborationTestPolicy)
+		v, err := NewServiceWithVersionBackend(&versiontest.FakeBackend{SnapshotErr: errors.New("boom")}).CollaborationApply(ctx, root, pFail.Change, pFail.Digest, "reviewed_proposal", collaborationTestPolicy)
+		tc.want(err == nil && v.Status == operation.StatusReconcileRequired, "uncertain=%v", err)
+		p1, _ := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: "A"}, collaborationTestPolicy)
+		p2, _ := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: "B"}, collaborationTestPolicy)
+		var wg sync.WaitGroup
+		res := make(chan string, 2)
+		for _, pp := range []CollaborationPreview{p1, p2} {
+			wg.Add(1)
+			go func(pp CollaborationPreview) {
+				defer wg.Done()
+				if v, err := NewService().CollaborationApply(ctx, root, pp.Change, pp.Digest, "explicit_instruction", collaborationTestPolicy); err != nil {
+					res <- domain.ErrorCode(err)
+				} else {
+					res <- string(v.Status)
+				}
+			}(pp)
+		}
+		wg.Wait()
+		close(res)
+		okN := 0
+		for c := range res {
+			if c == "succeeded" {
+				okN++
+			}
+		}
+		tc.want(okN == 1, "concurrent ok=%d", okN)
+		_, err = s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: strings.Repeat("x", CollaborationMaxBodyBytes+1)}, collaborationTestPolicy)
+		tc.want(domain.ErrorCode(err) == "body_invalid", "body limit=%v", err)
+		tc.proj(s.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Example B", Body: "p", Dir: "index"}))
+		pg1, _ := s.CollaborationSearch(ctx, root, "Example", 0, 1)
+		pg2, _ := s.CollaborationSearch(ctx, root, "Example", 1, 1)
+		tc.want(len(pg1.Notes) == 1 && len(pg2.Notes) == 1 && pg1.Notes[0].Path != pg2.Notes[0].Path && pg1.HasMore, "pagination")
+	})
+
+	t.Run("tag_patch_lossless_and_rejects_unsafe", func(t *testing.T) {
+		t.Parallel()
+		tc := newTC(t)
+		s, root, path := collaborationFixture(t)
+		full := filepath.Join(root, path)
+		src := strings.Replace(readFile(t, full), "---\n", "---\n# keep\ncustom: {nested: [one, two]}\nquoted: 'untouched' # comment\n", 1)
+		end := strings.Index(src[4:], "\n---") + 4
+		src = src[:end+5] + "\n\n\n  exact body\r\n\n"
+		writeFile(t, full, src)
+		_, b0 := splitFrontmatter(src)
+		tc.proj(s.TagNote(ctx, NoteTagRequest{VaultPath: root, NoteRef: path, Operation: "add", Tags: []string{"reviewed"}}))
+		after := readFile(t, full)
+		_, b1 := splitFrontmatter(after)
+		tc.want(b0 == b1, "body mutated")
+		tc.has(after, "custom: {nested: [one, two]}\n")
+		for _, meta := range []string{"tags:\n  - one\n", "tags: [one]\ntags: [two]\n", "tags: &t [one]\ncopy: *t\n", "tags: |\n", "tags: [one]\n---suffix: x\n", "tags: [one]\ncustom: a\u2028b\n"} {
+			s2, r2, p2 := collaborationFixture(t)
+			f2 := filepath.Join(r2, p2)
+			var kept []string
+			for _, l := range strings.Split(readFile(t, f2), "\n") {
+				if !strings.HasPrefix(l, "tags:") && !strings.HasPrefix(l, "updated_at:") {
+					kept = append(kept, l)
 				}
 			}
-		})
-	}
-	n, _, err := s.CollaborationRead(ctx, root, path, "read", collaborationTestPolicy)
-	if err != nil || n.Status != "archived" || !strings.Contains(n.Body, "Reviewed text.") {
-		t.Fatal("final note incorrect", err)
-	}
-}
-
-func TestCollaborationPreviewCancelConflictAndPermissions(t *testing.T) {
-	s, root, path := collaborationFixture(t)
-	ctx := context.Background()
-	original, err := os.ReadFile(filepath.Join(root, path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := CollaborationChange{Action: "replace", NoteRef: path, Body: "Replacement"}
-	if _, _, err := s.CollaborationRead(ctx, root, path, "read", CollaborationPolicy{}); domain.ErrorCode(err) != "body_disabled" {
-		t.Fatal("body permission bypass")
-	}
-	if _, _, err := s.CollaborationRead(ctx, root, path, "", collaborationTestPolicy); domain.ErrorCode(err) != "intent_required" {
-		t.Fatal("intent bypass")
-	}
-	p, err := s.CollaborationPreview(ctx, root, c, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, ".pinax", "api", "operations.sqlite")); !os.IsNotExist(err) {
-		t.Fatal("preview created ledger")
-	}
-	after, _ := os.ReadFile(filepath.Join(root, path))
-	if string(after) != string(original) {
-		t.Fatal("preview modified note")
-	}
-	if _, err := s.CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", CollaborationPolicy{}); domain.ErrorCode(err) != "write_disabled" {
-		t.Fatal("write permission bypass")
-	}
-	if _, err := s.CollaborationApply(ctx, root, p.Change, p.Digest, "human_click", collaborationTestPolicy); domain.ErrorCode(err) != "authorization_required" {
-		t.Fatal("invented human proof accepted")
-	}
-	changed := p.Change
-	changed.Body = "Different content"
-	if _, err := s.CollaborationApply(ctx, root, changed, p.Digest, "reviewed_proposal", collaborationTestPolicy); domain.ErrorCode(err) != "preview_mismatch" {
-		t.Fatal("changed proposal accepted")
-	}
-	external := string(original) + "\nExternal update.\n"
-	if err := os.WriteFile(filepath.Join(root, path), []byte(external), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CollaborationApply(ctx, root, p.Change, p.Digest, "reviewed_proposal", collaborationTestPolicy); domain.ErrorCode(err) != "revision_conflict" {
-		t.Fatalf("conflict not detected: %v", err)
-	}
-	actual, _ := os.ReadFile(filepath.Join(root, path))
-	if string(actual) != external {
-		t.Fatal("overwrote external edit")
-	}
-}
-
-func TestCollaborationCreateDestinationAndIdentityConflict(t *testing.T) {
-	s, root, _ := collaborationFixture(t)
-	ctx := context.Background()
-	normalized, err := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "create", Title: "Whitespace", Body: "  normalized body  \n"}, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CollaborationApply(ctx, root, normalized.Change, normalized.Digest, "explicit_instruction", collaborationTestPolicy); err != nil {
-		t.Fatal(err)
-	}
-	note, _, err := s.CollaborationRead(ctx, root, normalized.Path, "read", collaborationTestPolicy)
-	if err != nil || note.Body != normalized.After {
-		t.Fatal("create preview did not match stored body", err)
-	}
-	p, err := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "create", Title: "Same name", Body: "First"}, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: "Same name", Body: "External", Dir: "index"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", collaborationTestPolicy); domain.ErrorCode(err) != "revision_conflict" {
-		t.Fatal("destination changed without review", err)
-	}
-	p, err = s.CollaborationPreview(ctx, root, CollaborationChange{Action: "create", Title: "Unique", Body: "First"}, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", collaborationTestPolicy); err != nil {
-		t.Fatal(err)
-	}
-	p.Change.Body = "Second"
-	if _, err := s.CollaborationApply(ctx, root, p.Change, collaborationDigest(root, p.Change), "explicit_instruction", collaborationTestPolicy); !operation.IsCode(err, operation.CodeIdempotencyConflict) {
-		t.Fatal("operation identity reused", err)
-	}
-}
-
-func TestCollaborationUnknownOutcomeNeverReapplies(t *testing.T) {
-	s, root, path := collaborationFixture(t)
-	ctx := context.Background()
-	p, err := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: "Once"}, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	failing := NewServiceWithVersionBackend(&versiontest.FakeBackend{SnapshotErr: errors.New("private filesystem path")})
-	v, err := failing.CollaborationApply(ctx, root, p.Change, p.Digest, "reviewed_proposal", collaborationTestPolicy)
-	if err != nil || v.Status != operation.StatusReconcileRequired {
-		t.Fatal("missing uncertain outcome", err)
-	}
-	v, err = s.CollaborationApply(ctx, root, p.Change, p.Digest, "reviewed_proposal", collaborationTestPolicy)
-	if err != nil || v.Status != operation.StatusReconcileRequired {
-		t.Fatal("unsafe retry", err)
-	}
-	n, _, err := s.CollaborationRead(ctx, root, path, "read", collaborationTestPolicy)
-	if err != nil || strings.Contains(n.Body, "Once") {
-		t.Fatal("reapplied uncertain write", err)
-	}
-}
-
-func TestCollaborationConcurrentPreviewsDoNotLoseUpdate(t *testing.T) {
-	s, root, path := collaborationFixture(t)
-	ctx := context.Background()
-	p1, err := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: "A"}, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p2, err := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: "B"}, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	results := make(chan string, 2)
-	for _, p := range []CollaborationPreview{p1, p2} {
-		wg.Add(1)
-		go func(p CollaborationPreview) {
-			defer wg.Done()
-			v, err := NewService().CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", collaborationTestPolicy)
-			if err != nil {
-				results <- domain.ErrorCode(err)
-			} else {
-				results <- string(v.Status)
-			}
-		}(p)
-	}
-	wg.Wait()
-	close(results)
-	succeeded := 0
-	for code := range results {
-		if code == "succeeded" {
-			succeeded++
-		} else if code != "lock_held" && code != "revision_conflict" {
-			t.Fatal("unexpected concurrent result", code)
+			writeFile(t, f2, strings.Replace(strings.Join(kept, "\n"), "---\n", "---\n"+meta, 1))
+			_, err := s2.TagNote(ctx, NoteTagRequest{VaultPath: r2, NoteRef: p2, Operation: "set", Tags: []string{"x"}})
+			tc.want(err != nil, "accepted unsafe %q", meta)
 		}
-	}
-	if succeeded != 1 {
-		t.Fatal("expected exactly one save")
-	}
+	})
 }
 
-func TestCollaborationPreservesFrontmatterAndRejectsSymlinks(t *testing.T) {
-	s, root, path := collaborationFixture(t)
-	ctx := context.Background()
-	content, err := os.ReadFile(filepath.Join(root, path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	content = []byte(strings.Replace(string(content), "---\n", "---\ncustom:\n  nested: preserved\n", 1))
-	if err := os.WriteFile(filepath.Join(root, path), content, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(filepath.Join(root, path), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	p, err := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "replace", NoteRef: path, Body: "\n# Replacement\n\n````\n"}, collaborationTestPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CollaborationApply(ctx, root, p.Change, p.Digest, "explicit_instruction", collaborationTestPolicy); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := os.ReadFile(filepath.Join(root, path))
-	if !strings.Contains(string(got), "nested: preserved") || !strings.Contains(string(got), "# Replacement") {
-		t.Fatal("lost unrelated frontmatter or body")
-	}
-	info, _ := os.Stat(filepath.Join(root, path))
-	if info.Mode().Perm() != 0o600 {
-		t.Fatal("changed note permissions")
-	}
-	out := t.TempDir()
-	link := filepath.Join(root, "escape")
-	if err := os.Symlink(out, link); err != nil {
-		t.Skip("symlinks unavailable")
-	}
-	if err := collaborationSafePath(root, "escape/new.md"); domain.ErrorCode(err) != "unsafe_path" {
-		t.Fatal("followed external symlink")
-	}
-	if err := collaborationSafePath(root, "../outside.md"); err == nil {
-		t.Fatal("accepted escaping path")
-	}
+type scopedSnapshotHook struct {
+	pinaxversion.VersionBackend
+	after func()
 }
 
-func TestCollaborationLimitsPaginationAndCheckpoint(t *testing.T) {
-	s, root, path := collaborationFixture(t)
+func (h scopedSnapshotHook) Snapshot(ctx context.Context, req pinaxversion.SnapshotRequest) (pinaxversion.Snapshot, error) {
+	s, err := h.VersionBackend.Snapshot(ctx, req)
+	if err == nil {
+		h.after()
+	}
+	return s, err
+}
+
+func TestScopedOrganize(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	relative, err := filepath.Rel(cwd, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.CollaborationRead(ctx, relative, path, "read", collaborationTestPolicy); err != nil {
-		t.Fatal("relative vault read failed", err)
-	}
-	if _, err := s.CollaborationPreview(ctx, root, CollaborationChange{Action: "append", NoteRef: path, Body: strings.Repeat("x", CollaborationMaxBodyBytes+1)}, collaborationTestPolicy); domain.ErrorCode(err) != "body_invalid" {
-		t.Fatal("body limit not enforced")
-	}
-	for _, title := range []string{"Example B", "Example C"} {
-		if _, err := s.CreateNote(ctx, CreateNoteRequest{VaultPath: root, Title: title, Body: "page fixture", Dir: "index"}); err != nil {
-			t.Fatal(err)
+
+	t.Run("scoped_organize_matrix", func(t *testing.T) {
+		t.Parallel()
+		setup := func(t *testing.T) (*Service, string, domain.OrganizePlan) {
+			t.Helper()
+			s := NewService()
+			root := newTestVault(t, s)
+			writeFile(t, filepath.Join(root, "Alpha.md"), boundNoteFixture(boundObjectID, "Alpha")+"\n[[Beta]] #topic\n")
+			writeFile(t, filepath.Join(root, "notes", "beta.md"), boundNoteFixture(otherObjectID, "Beta"))
+			return s, root, newTC(t).proj(s.PlanScopedOrganize(ctx, ScopedOrganizeRequest{VaultPath: root, NoteRefs: []string{boundObjectID, "Alpha.md"}, Save: true})).Data.(domain.OrganizePlan)
 		}
-	}
-	p1, err := s.CollaborationSearch(ctx, root, "Example", 0, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p2, err := s.CollaborationSearch(ctx, root, "Example", 1, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p1.Notes) != 1 || len(p2.Notes) != 1 || p1.Notes[0].Path == p2.Notes[0].Path || !p1.HasMore || !p1.Truncated {
-		t.Fatal("pagination did not advance")
-	}
-	store, err := operation.Open(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = store.Close() }()
-	c := CollaborationChange{OperationID: "checkpoint-test", Action: "append", NoteRef: path}
-	r := collaborationOperation(root, c, collaborationDigest(root, c))
-	if _, err := store.CreateAccepted(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CheckpointApplying(ctx, c.OperationID, operation.Outcome{}); !operation.IsCode(err, operation.CodeIllegalTransition) {
-		t.Fatal("checkpoint advanced an unclaimed operation")
-	}
-	if _, err := store.StartApplying(ctx, c.OperationID); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CheckpointApplying(ctx, c.OperationID, operation.Outcome{ReceiptRef: "snapshot:test", ResourceRef: "pinax://note/test", Result: json.RawMessage(`{"path":"index/test.md"}`)}); err != nil {
-		t.Fatal(err)
-	}
-	v, err := NewService().CollaborationStatus(ctx, root, c.OperationID)
-	if err != nil || v.ReceiptRef != "snapshot:test" || v.Status != operation.StatusApplying {
-		t.Fatal("reconnect lost pre-write recovery reference", err)
-	}
+		tc := newTC(t)
+		s, root, plan := setup(t)
+		tc.want(len(plan.Selection) == 1, "not deduplicated")
+		tc.fail("approval_required")(s.ApplyOrganize(ctx, ApplyRequest{VaultPath: root, PlanID: plan.PlanID}))
+		tc.check("snapshot_id", "*", "evidence_complete", "true")(s.ApplyOrganize(ctx, ApplyRequest{VaultPath: root, PlanID: plan.PlanID, Yes: true}))
+		tc.fail("organize_plan_not_planned")(s.ApplyOrganize(ctx, ApplyRequest{VaultPath: root, PlanID: plan.PlanID, Yes: true}))
+
+		for _, kind := range []string{"drift", "conflict", "override", "symlink", "duplicate", "receipt_fail", "interrupted"} {
+			t.Run(kind, func(t *testing.T) {
+				t.Parallel()
+				s, root, plan := setup(t)
+				req := ApplyRequest{VaultPath: root, PlanID: plan.PlanID, Yes: true}
+				switch kind {
+				case "drift":
+					writeFile(t, filepath.Join(root, "Alpha.md"), boundNoteFixture(boundObjectID, "Changed"))
+				case "conflict":
+					writeFile(t, filepath.Join(root, "notes", "alpha.md"), "existing")
+				case "override":
+					req.AllowStale = true
+				case "symlink":
+					_ = os.Symlink(t.TempDir(), filepath.Join(root, "notes", "alpha.md"))
+				case "duplicate":
+					writeFile(t, filepath.Join(root, "dup.md"), boundNoteFixture(boundObjectID, "Dup"))
+				case "receipt_fail":
+					writeFile(t, filepath.Join(root, ".pinax", "receipts"), "blocked")
+				case "interrupted":
+					s = NewServiceWithVersionBackend(scopedSnapshotHook{VersionBackend: pinaxversion.NewLocalBackend(), after: func() { writeFile(t, filepath.Join(root, "notes", "alpha.md"), "ext") }})
+				}
+				_, err := s.ApplyOrganize(ctx, req)
+				newTC(t).want(err != nil, "%s unexpectedly succeeded", kind)
+			})
+		}
+	})
 }

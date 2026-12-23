@@ -4,32 +4,31 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 )
 
-// ValidatePayload checks a decoded JSON value against a registered reader
-// schema using the keyword subset the frozen contracts use: type (incl.
-// type arrays), properties, required, additionalProperties:false, items,
-// enum, const, minLength/maxLength, minimum/maximum, uniqueItems, pattern
-// oneOf and $ref. Real HTTP payloads are validated through this gate so the
-// generated consumer types never drift from the served wire format.
 func ValidatePayload(registry *Registry, schemaID string, value any) error {
-	schema, ok := registry.Lookup(schemaID)
+	doc, ok := registry.Lookup(schemaID)
 	if !ok {
 		return fmt.Errorf("schema %q is not registered", schemaID)
 	}
-	return validateValue(registry, schema, value, "$")
+	return validateValue(registry, doc, value, "$")
 }
 
-func validateValue(registry *Registry, schema any, value any, path string) error {
-	node, ok := schema.(map[string]any)
-	if !ok {
+func ValidateDocument(schemaDoc map[string]any, value any) error {
+	return validateValue(nil, schemaDoc, value, "$")
+}
+
+func validateValue(registry *Registry, rawSchema, value any, path string) error {
+	node, ok := rawSchema.(map[string]any)
+	if !ok || len(node) == 0 {
 		return nil
 	}
 	if ref, ok := node["$ref"].(string); ok {
-		target := strings.TrimPrefix(ref, "pinax://schema/")
-		resolved, found := registry.Lookup(target)
+		resolved, found := registry.Lookup(strings.TrimPrefix(ref, "pinax://schema/"))
 		if !found {
 			return fmt.Errorf("%s: dangling reference %q", path, ref)
 		}
@@ -41,11 +40,11 @@ func validateValue(registry *Registry, schema any, value any, path string) error
 			return fmt.Errorf("%s: invalid oneOf schema", path)
 		}
 		matches := 0
-		for _, choice := range choices {
-			if _, ok := choice.(map[string]any); !ok {
+		for _, c := range choices {
+			if _, ok := c.(map[string]any); !ok {
 				return fmt.Errorf("%s: invalid oneOf branch", path)
 			}
-			if validateValue(registry, choice, value, path) == nil {
+			if validateValue(registry, c, value, path) == nil {
 				matches++
 			}
 		}
@@ -53,88 +52,104 @@ func validateValue(registry *Registry, schema any, value any, path string) error
 			return fmt.Errorf("%s: oneOf matched %d branches, expected one", path, matches)
 		}
 	}
-	if allowed := stringList(node["enum"]); allowed != nil {
-		if !containsValue(allowed, value) {
-			return fmt.Errorf("%s: %v is not one of %v", path, value, allowed)
-		}
+	if allowed := stringList(node["enum"]); allowed != nil && !slices.ContainsFunc(allowed, func(c any) bool { return reflect.DeepEqual(value, c) }) {
+		return fmt.Errorf("%s: %v is not one of %v", path, value, allowed)
 	}
-	if expected, ok := node["const"]; ok {
-		if !constEqual(expected, value) {
-			return fmt.Errorf("%s: %v != const %v", path, value, expected)
-		}
+	if expected, ok := node["const"]; ok && !constEqual(expected, value) {
+		return fmt.Errorf("%s: %v != const %v", path, value, expected)
 	}
 	if declared, ok := node["type"]; ok {
 		if err := validateType(declared, value, path); err != nil {
 			return err
 		}
 	}
-	if pattern, ok := node["pattern"].(string); ok {
-		if text, isString := value.(string); isString {
-			if matched, err := regexp.MatchString(pattern, text); err == nil && !matched {
-				return fmt.Errorf("%s: %q does not match %q", path, text, pattern)
+	if pat, ok := node["pattern"].(string); ok && pat != "" {
+		if text, isStr := value.(string); isStr {
+			if re, err := regexp.Compile(pat); err != nil || !re.MatchString(text) {
+				return fmt.Errorf("%s: %q does not match %q", path, text, pat)
 			}
 		}
 	}
-	switch typed := value.(type) {
+	if num, isNum := asFloat(value); isNum {
+		for _, chk := range []struct {
+			k  string
+			ok func(float64, float64) bool
+		}{
+			{"minimum", func(n, b float64) bool { return n >= b }},
+			{"maximum", func(n, b float64) bool { return n <= b }},
+			{"exclusiveMinimum", func(n, b float64) bool { return n > b }},
+			{"exclusiveMaximum", func(n, b float64) bool { return n < b }},
+		} {
+			if b, ok := asFloat(node[chk.k]); ok && !chk.ok(num, b) {
+				return fmt.Errorf("%s: violates %s %v", path, chk.k, b)
+			}
+		}
+		return nil
+	}
+	switch t := value.(type) {
 	case string:
-		if min, ok := asInt(node["minLength"]); ok && len([]rune(typed)) < min {
-			return fmt.Errorf("%s: shorter than minLength %d", path, min)
+		n := float64(len([]rune(t)))
+		if b, ok := asFloat(node["minLength"]); ok && n < b {
+			return fmt.Errorf("%s: shorter than minLength %v", path, b)
 		}
-		if max, ok := asInt(node["maxLength"]); ok && len([]rune(typed)) > max {
-			return fmt.Errorf("%s: longer than maxLength %d", path, max)
-		}
-	case float64:
-		if min, ok := asInt(node["minimum"]); ok && typed < float64(min) {
-			return fmt.Errorf("%s: below minimum %d", path, min)
-		}
-		if max, ok := asInt(node["maximum"]); ok && typed > float64(max) {
-			return fmt.Errorf("%s: above maximum %d", path, max)
+		if b, ok := asFloat(node["maxLength"]); ok && n > b {
+			return fmt.Errorf("%s: longer than maxLength %v", path, b)
 		}
 	case []any:
-		if max, ok := asInt(node["maxItems"]); ok && len(typed) > max {
-			return fmt.Errorf("%s: more than maxItems %d", path, max)
+		if b, ok := asFloat(node["maxItems"]); ok && float64(len(t)) > b {
+			return fmt.Errorf("%s: more than maxItems %v", path, b)
 		}
-		if min, ok := asInt(node["minItems"]); ok && len(typed) < min {
-			return fmt.Errorf("%s: fewer than minItems %d", path, min)
+		if b, ok := asFloat(node["minItems"]); ok && float64(len(t)) < b {
+			return fmt.Errorf("%s: fewer than minItems %v", path, b)
 		}
 		if unique, _ := node["uniqueItems"].(bool); unique {
-			seen := make(map[string]struct{}, len(typed))
-			for _, item := range typed {
-				key, _ := json.Marshal(item)
-				if _, exists := seen[string(key)]; exists {
+			seen := make(map[string]struct{}, len(t))
+			for _, item := range t {
+				k, _ := json.Marshal(item)
+				if _, dup := seen[string(k)]; dup {
 					return fmt.Errorf("%s: items are not unique", path)
 				}
-				seen[string(key)] = struct{}{}
+				seen[string(k)] = struct{}{}
 			}
 		}
 		if items, ok := node["items"].(map[string]any); ok {
-			for index, item := range typed {
-				if err := validateValue(registry, items, item, fmt.Sprintf("%s/%d", path, index)); err != nil {
+			for i, item := range t {
+				if err := validateValue(registry, items, item, fmt.Sprintf("%s/%d", path, i)); err != nil {
 					return err
 				}
 			}
 		}
 	case map[string]any:
-		properties, _ := node["properties"].(map[string]any)
-		if isClosedObject(node) {
-			for key := range typed {
-				if _, known := properties[key]; !known {
-					return fmt.Errorf("%s: unknown property %q", path, key)
-				}
-			}
-		}
-		if required := stringList(node["required"]); required != nil {
-			for _, raw := range required {
-				name, _ := raw.(string)
-				if _, present := typed[name]; !present {
+		props, _ := node["properties"].(map[string]any)
+		for _, raw := range stringList(node["required"]) {
+			if name, _ := raw.(string); name != "" {
+				if _, present := t[name]; !present {
 					return fmt.Errorf("%s: missing required property %q", path, name)
 				}
 			}
 		}
-		for key, property := range properties {
-			if child, present := typed[key]; present {
-				if err := validateValue(registry, property, child, path+"/"+key); err != nil {
+		for k, prop := range props {
+			if child, present := t[k]; present {
+				if err := validateValue(registry, prop, child, path+"/"+k); err != nil {
 					return err
+				}
+			}
+		}
+		switch add := node["additionalProperties"].(type) {
+		case bool:
+			if !add {
+				for k := range t {
+					if _, known := props[k]; !known {
+						return fmt.Errorf("%s: unknown property %q", path, k)
+					}
+				}
+			}
+		case map[string]any:
+			for k, child := range t {
+				if _, known := props[k]; !known {
+					if err := validateValue(registry, add, child, path+"/"+k); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -142,57 +157,36 @@ func validateValue(registry *Registry, schema any, value any, path string) error
 	return nil
 }
 
-// isClosedObject reports whether additionalProperties forbids unknown keys.
-// Schema constructors store the literal false; decoded documents keep bools.
-func isClosedObject(node map[string]any) bool {
-	additional, declared := node["additionalProperties"]
-	if !declared {
-		return false
-	}
-	allow, isBool := additional.(bool)
-	return isBool && !allow
-}
-
-func validateType(declared any, value any, path string) error {
-	allowed := map[string]bool{}
-	switch typed := declared.(type) {
-	case string:
-		allowed[typed] = true
-	case []any:
-		for _, raw := range typed {
+func validateType(declared, value any, path string) error {
+	var allowed []string
+	if s, ok := declared.(string); ok && s != "" {
+		allowed = []string{s}
+	} else if list, ok := declared.([]any); ok {
+		for _, raw := range list {
 			if name, ok := raw.(string); ok {
-				allowed[name] = true
+				allowed = append(allowed, name)
 			}
 		}
 	}
-	if len(allowed) == 0 {
-		return nil
-	}
 	actual := jsonTypeOf(value)
-	if actual == "integer" {
-		if allowed["integer"] {
-			return nil
-		}
-		if allowed["number"] && !math.IsNaN(value.(float64)) {
-			return nil
-		}
-	}
-	if allowed[actual] {
+	if len(allowed) == 0 || slices.Contains(allowed, actual) || (actual == "integer" && slices.Contains(allowed, "number")) {
 		return nil
 	}
 	return fmt.Errorf("%s: %s is not of type %v", path, actual, declared)
 }
 
-func jsonTypeOf(value any) string {
-	switch typed := value.(type) {
+func jsonTypeOf(v any) string {
+	switch t := v.(type) {
 	case nil:
 		return "null"
 	case bool:
 		return "boolean"
 	case string:
 		return "string"
+	case int, int64:
+		return "integer"
 	case float64:
-		if isIntegral(typed) {
+		if !math.IsNaN(t) && t == math.Trunc(t) {
 			return "integer"
 		}
 		return "number"
@@ -200,66 +194,40 @@ func jsonTypeOf(value any) string {
 		return "array"
 	case map[string]any:
 		return "object"
-	default:
-		return "unknown"
 	}
+	return "unknown"
 }
 
-func isIntegral(value float64) bool {
-	return value == math.Trunc(value)
-}
-
-func asInt(value any) (int, bool) {
-	switch typed := value.(type) {
+func asFloat(v any) (float64, bool) {
+	switch t := v.(type) {
 	case int:
-		return typed, true
+		return float64(t), true
 	case int64:
-		return int(typed), true
+		return float64(t), true
 	case float64:
-		if isIntegral(typed) {
-			return int(typed), true
-		}
+		return t, true
 	}
 	return 0, false
 }
 
-func containsValue(values []any, target any) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
-}
-
-// stringList normalizes enum/required slices that Go constructors build as
-// []string while decoded JSON documents carry []any.
-func stringList(value any) []any {
-	switch typed := value.(type) {
+func stringList(v any) []any {
+	switch t := v.(type) {
 	case []string:
-		converted := make([]any, len(typed))
-		for index, item := range typed {
-			converted[index] = item
+		out := make([]any, len(t))
+		for i, s := range t {
+			out[i] = s
 		}
-		return converted
+		return out
 	case []any:
-		return typed
-	default:
-		return nil
+		return t
 	}
+	return nil
 }
 
-// constEqual compares schema consts across Go int literals and decoded
-// float64 JSON values without weakening type separation.
 func constEqual(expected, actual any) bool {
-	switch typed := expected.(type) {
-	case int:
-		number, ok := actual.(float64)
-		return ok && number == float64(typed)
-	case float64:
-		number, ok := actual.(float64)
-		return ok && number == typed
-	default:
-		return expected == actual
+	if e, ok := asFloat(expected); ok {
+		a, ok := asFloat(actual)
+		return ok && e == a
 	}
+	return reflect.DeepEqual(expected, actual)
 }

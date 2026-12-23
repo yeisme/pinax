@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/yeisme/pinax/internal/domain"
-	"github.com/yeisme/pinax/internal/index/query"
 )
 
 // ReaderSearchProjection is a local index row joined to the current visible
@@ -45,10 +44,9 @@ func ReadReaderSearchProjections(ctx context.Context, root string, notes []domai
 		paths[row.ObjectID] = row.Path
 		objectIDs = append(objectIDs, row.ObjectID)
 	}
-	q := query.Use(db)
 	for ids := range slices.Chunk(objectIDs, defaultIndexBatchSize) {
 		if withTags {
-			tags, err := findTagsForObjectIDs(q, ctx, ids)
+			tags, err := findTagsForObjectIDs(db, ctx, ids)
 			if err != nil {
 				return unreadableIndexInspection(err), nil
 			}
@@ -62,7 +60,7 @@ func ReadReaderSearchProjections(ctx context.Context, root string, notes []domai
 			}
 		}
 		if withText {
-			texts, err := findTextsForObjectIDs(q, ctx, ids)
+			texts, err := findTextsForObjectIDs(db, ctx, ids)
 			if err != nil {
 				return unreadableIndexInspection(err), nil
 			}

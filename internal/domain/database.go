@@ -23,20 +23,17 @@ const (
 	PropertyTypeSelect      PropertyType = "select"
 	PropertyTypeMixed       PropertyType = "mixed"
 )
-
 const PropertySchemaOverridesVersion = "pinax.schema_overrides.v1"
 
 type PropertySchemaOverrideRegistry struct {
 	SchemaVersion string                            `json:"schema_version"`
 	Properties    map[string]PropertySchemaOverride `json:"properties"`
 }
-
 type PropertySchemaOverride struct {
 	Type      PropertyType `json:"type"`
 	Values    []string     `json:"values,omitempty"`
 	UpdatedAt string       `json:"updated_at,omitempty"`
 }
-
 type PropertyDefinition struct {
 	Name    string       `json:"name"`
 	Type    PropertyType `json:"type"`
@@ -44,7 +41,6 @@ type PropertyDefinition struct {
 	Count   int          `json:"count,omitempty"`
 	Samples []string     `json:"samples,omitempty"`
 }
-
 type PropertyValue struct {
 	Name   string       `json:"name"`
 	Type   PropertyType `json:"type"`
@@ -126,18 +122,15 @@ type QuerySelect struct {
 	Alias     string         `json:"alias,omitempty"`
 	Aggregate QueryAggregate `json:"aggregate,omitempty"`
 }
-
 type QueryFilter struct {
 	Property string        `json:"property"`
 	Operator QueryOperator `json:"operator"`
 	Value    any           `json:"value,omitempty"`
 }
-
 type QuerySort struct {
 	Property  string        `json:"property"`
 	Direction SortDirection `json:"direction,omitempty"`
 }
-
 type QueryAST struct {
 	Select  []QuerySelect `json:"select"`
 	Source  QuerySource   `json:"source"`
@@ -146,7 +139,6 @@ type QueryAST struct {
 	Groups  []string      `json:"groups,omitempty"`
 	Limit   int           `json:"limit,omitempty"`
 }
-
 type DatabaseViewDefinition struct {
 	ID      string            `json:"id,omitempty"`
 	Name    string            `json:"name"`
@@ -158,14 +150,12 @@ type DatabaseViewDefinition struct {
 	Limit   int               `json:"limit,omitempty"`
 	Display map[string]string `json:"display,omitempty"`
 }
-
 type QueryPage struct {
 	Limit      int    `json:"limit"`
 	Cursor     string `json:"cursor,omitempty"`
 	NextCursor string `json:"next_cursor,omitempty"`
 	HasMore    bool   `json:"has_more"`
 }
-
 type TableResult struct {
 	Columns []string             `json:"columns"`
 	Rows    []DatabaseRow        `json:"rows"`
@@ -185,7 +175,6 @@ type DatabaseViewRender struct {
 	Board    DatabaseViewBoardRender    `json:"board,omitempty"`
 	Calendar DatabaseViewCalendarRender `json:"calendar,omitempty"`
 }
-
 type DatabaseTab struct {
 	Name    string             `json:"name"`
 	View    string             `json:"view"`
@@ -194,29 +183,24 @@ type DatabaseTab struct {
 	Render  DatabaseViewRender `json:"render"`
 	Facts   map[string]string  `json:"facts,omitempty"`
 }
-
 type DatabaseViewListItem struct {
 	Title  string            `json:"title"`
 	Path   string            `json:"path,omitempty"`
 	Values map[string]string `json:"values,omitempty"`
 }
-
 type DatabaseViewBoardRender struct {
 	GroupBy string                    `json:"group_by"`
 	Columns []DatabaseViewBoardColumn `json:"columns"`
 }
-
 type DatabaseViewBoardColumn struct {
 	ID    string                 `json:"id"`
 	Count int                    `json:"count"`
 	Items []DatabaseViewListItem `json:"items"`
 }
-
 type DatabaseViewCalendarRender struct {
 	DateField string                      `json:"date_field"`
 	Events    []DatabaseViewCalendarEvent `json:"events"`
 }
-
 type DatabaseViewCalendarEvent struct {
 	Date   string `json:"date"`
 	Title  string `json:"title"`

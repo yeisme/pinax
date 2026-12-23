@@ -12,7 +12,6 @@ import (
 
 	"github.com/yeisme/pinax/internal/domain"
 	"github.com/yeisme/pinax/internal/index/model"
-	"github.com/yeisme/pinax/internal/index/query"
 	"github.com/yeisme/pinax/internal/sqlitedsn"
 	"gorm.io/gorm"
 )
@@ -71,9 +70,9 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 		status := Status{Status: "stale", Path: indexRelPath(), SchemaVersion: schema, Notes: len(notes), Evidence: []string{"property_schema_version=" + propertySchema}}
 		return doctorReport(status, []Issue{indexIssue("index_schema_mismatch", "warning", status.Path, "属性索引 schema 版本不匹配", status.Evidence)}), nil
 	}
-	q := query.Use(db)
-	records, err := q.NoteRecord.WithContext(context.Background()).Find()
-	if err != nil {
+	ctx := context.Background()
+	var records []*model.NoteRecord
+	if err := db.WithContext(ctx).Find(&records).Error; err != nil {
 		status := Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{err.Error()}}
 		return doctorReport(status, []Issue{indexIssue("index_unreadable", "error", status.Path, "本地索引不可读", status.Evidence)}), nil
 	}
@@ -104,8 +103,8 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 		if !notePaths[record.Path] {
 			issues = append(issues, indexIssue("index_stale", "warning", indexRelPath(), "索引包含 vault 中不存在 of note projection", []string{"extra_note=" + record.Path}))
 		}
-		textRows, countErr := q.NoteTextRecord.WithContext(context.Background()).Where(q.NoteTextRecord.NotePath.Eq(record.Path)).Count()
-		if countErr != nil {
+		var textRows int64
+		if countErr := db.WithContext(ctx).Model(&model.NoteTextRecord{}).Where("note_path = ?", record.Path).Count(&textRows).Error; countErr != nil {
 			status := Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{countErr.Error()}}
 			return doctorReport(status, []Issue{indexIssue("index_unreadable", "error", status.Path, "本地索引不可读", status.Evidence)}), nil
 		}
@@ -113,7 +112,7 @@ func Diagnose(root string, notes []domain.Note) (DoctorReport, error) {
 			issues = append(issues, indexIssue("index_row_consistency", "warning", indexRelPath(), "索引 note/text projection 不一致", []string{"missing_note_text=" + record.Path}))
 		}
 	}
-	issues = append(issues, objectIdentityConsistencyIssues(q, records)...)
+	issues = append(issues, objectIdentityConsistencyIssues(db, records)...)
 	statusName := "fresh"
 	if len(issues) > 0 {
 		statusName = "partial"
@@ -198,9 +197,8 @@ func inspectIndexSnapshot(ctx context.Context, db *gorm.DB, notes []domain.Note)
 		}
 		return Status{Status: "stale", Path: indexRelPath(), SchemaVersion: schema, Notes: len(notes), Evidence: []string{"property_schema_version=" + propertySchema}}, nil
 	}
-	q := query.Use(db)
-	records, err := q.NoteRecord.WithContext(ctx).Find()
-	if err != nil {
+	var records []*model.NoteRecord
+	if err := db.WithContext(ctx).Find(&records).Error; err != nil {
 		return Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{err.Error()}}, nil
 	}
 	byPath := map[string]*model.NoteRecord{}
@@ -230,8 +228,8 @@ func inspectIndexSnapshot(ctx context.Context, db *gorm.DB, notes []domain.Note)
 		if !notePaths[record.Path] {
 			issues = append(issues, indexIssue("index_stale", "warning", indexRelPath(), "索引包含 vault 中不存在 of note projection", []string{"extra_note=" + record.Path}))
 		}
-		textRows, countErr := q.NoteTextRecord.WithContext(ctx).Where(q.NoteTextRecord.NotePath.Eq(record.Path)).Count()
-		if countErr != nil {
+		var textRows int64
+		if countErr := db.WithContext(ctx).Model(&model.NoteTextRecord{}).Where("note_path = ?", record.Path).Count(&textRows).Error; countErr != nil {
 			return Status{Status: "unreadable", Path: indexRelPath(), SchemaVersion: schema, Evidence: []string{countErr.Error()}}, nil
 		}
 		if textRows == 0 {
@@ -240,7 +238,7 @@ func inspectIndexSnapshot(ctx context.Context, db *gorm.DB, notes []domain.Note)
 	}
 	// Identity gaps are DETECTED (they surface as stale evidence) but never
 	// repaired here.
-	issues = append(issues, objectIdentityConsistencyIssues(q, records)...)
+	issues = append(issues, objectIdentityConsistencyIssues(db, records)...)
 	statusName := "fresh"
 	if len(issues) > 0 {
 		statusName = "partial"
@@ -264,8 +262,7 @@ func RemoveNoteTextForTest(root, notePath string) error {
 	if err != nil {
 		return err
 	}
-	q := query.Use(db)
-	if _, err := q.NoteTextRecord.WithContext(context.Background()).Where(q.NoteTextRecord.NotePath.Eq(notePath)).Delete(); err != nil {
+	if err := db.WithContext(context.Background()).Where("note_path = ?", notePath).Delete(&model.NoteTextRecord{}).Error; err != nil {
 		if sqlDB, dbErr := db.DB(); dbErr == nil {
 			_ = sqlDB.Close()
 		}
@@ -316,7 +313,7 @@ func verifySQLiteHeader(path string) error {
 	return nil
 }
 
-func objectIdentityConsistencyIssues(q *query.Query, notes []*model.NoteRecord) []Issue {
+func objectIdentityConsistencyIssues(db *gorm.DB, notes []*model.NoteRecord) []Issue {
 	byPath := map[string]string{}
 	for _, note := range notes {
 		byPath[note.Path] = note.ObjectID
@@ -325,8 +322,8 @@ func objectIdentityConsistencyIssues(q *query.Query, notes []*model.NoteRecord) 
 		}
 	}
 	ctx := context.Background()
-	tags, err := q.TagRecord.WithContext(ctx).Find()
-	if err != nil {
+	var tags []model.TagRecord
+	if err := db.WithContext(ctx).Find(&tags).Error; err != nil {
 		return []Issue{indexIssue("index_identity_consistency", "error", indexRelPath(), "索引 identity consistency 不可读", []string{"identity_consistency=failed"})}
 	}
 	for _, row := range tags {
@@ -334,8 +331,8 @@ func objectIdentityConsistencyIssues(q *query.Query, notes []*model.NoteRecord) 
 			return []Issue{indexIssue("index_identity_consistency", "error", indexRelPath(), "Tag projection object identity 不一致", []string{"identity_consistency=failed", "note_path=" + row.NotePath})}
 		}
 	}
-	properties, err := q.PropertyValueRecord.WithContext(ctx).Find()
-	if err != nil {
+	var properties []model.PropertyValueRecord
+	if err := db.WithContext(ctx).Find(&properties).Error; err != nil {
 		return []Issue{indexIssue("index_identity_consistency", "error", indexRelPath(), "索引 identity consistency 不可读", []string{"identity_consistency=failed"})}
 	}
 	for _, row := range properties {

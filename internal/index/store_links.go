@@ -9,7 +9,6 @@ import (
 
 	"github.com/yeisme/pinax/internal/domain"
 	"github.com/yeisme/pinax/internal/index/model"
-	"github.com/yeisme/pinax/internal/index/query"
 	"github.com/yeisme/pinax/internal/notelinks"
 	"gorm.io/gorm"
 )
@@ -19,30 +18,34 @@ func reclassifyAffectedLinkEdges(tx *gorm.DB, targetKeys map[string]bool, change
 		return nil
 	}
 	ctx := context.Background()
-	q := query.Use(tx)
-	linkRows, err := q.LinkRecord.WithContext(ctx).Find()
-	if err != nil {
+	var probe []model.LinkRecord
+	if err := tx.WithContext(ctx).Limit(1).Find(&probe).Error; err != nil {
+		return err
+	}
+	if len(probe) == 0 {
+		return nil
+	}
+	var linkRows []model.LinkRecord
+	if err := tx.WithContext(ctx).Find(&linkRows).Error; err != nil {
 		return err
 	}
 	affected := map[string]bool{}
 	for _, link := range linkRows {
-		if linkMatchesTargetKeys(*link, targetKeys) {
+		if linkMatchesTargetKeys(link, targetKeys) {
 			affected[link.NotePath] = true
 		}
 	}
 	if len(affected) == 0 {
 		return nil
 	}
-	noteRows, err := q.NoteRecord.WithContext(ctx).Find()
-	if err != nil {
+	var records []NoteRecord
+	if err := tx.WithContext(ctx).Find(&records).Error; err != nil {
 		return err
 	}
-	records := make([]NoteRecord, 0, len(noteRows))
 	var changed *model.NoteRecord
-	for _, record := range noteRows {
-		records = append(records, *record)
-		if record.Path == changedPath {
-			changed = record
+	for i := range records {
+		if records[i].Path == changedPath {
+			changed = &records[i]
 		}
 	}
 	resolver := resolverSnapshotFromRecords(records)
@@ -59,15 +62,15 @@ func reclassifyAffectedLinkEdges(tx *gorm.DB, targetKeys map[string]bool, change
 		if !ok {
 			continue
 		}
-		previousRows, err := q.LinkRecord.WithContext(ctx).Where(q.LinkRecord.NotePath.Eq(path)).Find()
-		if err != nil {
+		var previousRows []model.LinkRecord
+		if err := tx.WithContext(ctx).Where("note_path = ?", path).Find(&previousRows).Error; err != nil {
 			return err
 		}
 		previous := map[string]*model.LinkRecord{}
-		for _, row := range previousRows {
-			previous[linkEdgeKey(*row)] = row
+		for i := range previousRows {
+			previous[linkEdgeKey(previousRows[i])] = &previousRows[i]
 		}
-		if _, err := q.LinkRecord.WithContext(ctx).Where(q.LinkRecord.NotePath.Eq(path)).Delete(); err != nil {
+		if err := tx.WithContext(ctx).Where("note_path = ?", path).Delete(&model.LinkRecord{}).Error; err != nil {
 			return err
 		}
 		for _, link := range noteLinks(note, resolver) {
@@ -82,7 +85,7 @@ func reclassifyAffectedLinkEdges(tx *gorm.DB, targetKeys map[string]bool, change
 					link.Evidence = "preserved by object_id; link rewrite review required"
 				}
 			}
-			if err := q.LinkRecord.WithContext(ctx).Create(&link); err != nil {
+			if err := tx.WithContext(ctx).Create(&link).Error; err != nil {
 				return err
 			}
 		}
@@ -102,37 +105,28 @@ func LinksByTargetObjectID(root, objectID string) ([]LinkRecord, error) {
 	if err := migrate(db); err != nil {
 		return nil, err
 	}
-	q := query.Use(db)
-	rows, err := q.LinkRecord.WithContext(context.Background()).Where(q.LinkRecord.TargetObjectID.Eq(strings.TrimSpace(objectID))).Order(q.LinkRecord.NotePath, q.LinkRecord.Line).Find()
-	if err != nil {
+	links := []LinkRecord{}
+	if err := db.WithContext(context.Background()).Where("target_object_id = ?", strings.TrimSpace(objectID)).Order("note_path, line").Find(&links).Error; err != nil {
 		return nil, err
-	}
-	links := make([]LinkRecord, 0, len(rows))
-	for _, row := range rows {
-		links = append(links, *row)
 	}
 	return links, nil
 }
 
 func indexedNoteForLinkRebuild(tx *gorm.DB, path string) (domain.Note, bool, error) {
 	ctx := context.Background()
-	q := query.Use(tx)
-	record, err := q.NoteRecord.WithContext(ctx).Where(q.NoteRecord.Path.Eq(path)).First()
-	if err != nil {
+	var record model.NoteRecord
+	if err := tx.WithContext(ctx).Where("path = ?", path).First(&record).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return domain.Note{}, false, nil
 		}
 		return domain.Note{}, false, err
 	}
-	text, err := q.NoteTextRecord.WithContext(ctx).Where(q.NoteTextRecord.NotePath.Eq(path)).First()
+	var text model.NoteTextRecord
+	err := tx.WithContext(ctx).Where("note_path = ?", path).First(&text).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return domain.Note{}, false, err
 	}
-	bodyText := ""
-	if text != nil {
-		bodyText = text.BodyText
-	}
-	return domain.Note{ID: record.NoteID, Title: record.Title, Path: record.Path, Body: bodyText, Project: record.Project, Folder: record.Folder, Kind: record.Kind, Status: record.Status, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt}, true, nil
+	return domain.Note{ID: record.NoteID, Title: record.Title, Path: record.Path, Body: text.BodyText, Project: record.Project, Folder: record.Folder, Kind: record.Kind, Status: record.Status, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt}, true, nil
 }
 
 func linkMatchesTargetKeys(link LinkRecord, targetKeys map[string]bool) bool {

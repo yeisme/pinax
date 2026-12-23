@@ -13,16 +13,22 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"gopkg.in/yaml.v3"
+	"github.com/yeisme/cli-kit/safeio"
+	"go.yaml.in/yaml/v3"
 )
 
 const (
 	ConfigSchemaVersion  = "pinax.cloud.config.v1"
 	SessionSchemaVersion = "pinax.cloud.session.v1"
+
+	CredentialModeDeviceProfile       = "device-profile"
+	CredentialModeRepositoryEncrypted = "repository-encrypted"
 )
 
-var ErrNotConfigured = errors.New("cloud not configured")
+var (
+	ErrNotConfigured     = errors.New("cloud not configured")
+	ValidCredentialModes = map[string]bool{"": true, CredentialModeDeviceProfile: true, CredentialModeRepositoryEncrypted: true}
+)
 
 type LoginRequest struct {
 	Endpoint            string
@@ -56,25 +62,7 @@ type S3Config struct {
 	Profile         string `json:"profile,omitempty" yaml:"profile,omitempty"`
 	AddressingStyle string `json:"addressing_style,omitempty" yaml:"addressing_style,omitempty"`
 	PathStyle       bool   `json:"path_style,omitempty" yaml:"path_style,omitempty"`
-	// CredentialMode controls how S3 credentials resolve. "device-profile"
-	// (default) keeps the existing behavior: endpoint/profile or the AWS default
-	// credential chain. "repository-encrypted" requires resolving a typed
-	// credential bundle from the repository envelope; it must NOT silently fall
-	// back to a device-local AWS profile.
-	CredentialMode string `json:"credential_mode,omitempty" yaml:"credential_mode,omitempty"`
-}
-
-// Credential mode constants for S3Config.
-const (
-	CredentialModeDeviceProfile       = "device-profile"
-	CredentialModeRepositoryEncrypted = "repository-encrypted"
-)
-
-// ValidCredentialModes is the closed set of accepted credential_mode values.
-var ValidCredentialModes = map[string]bool{
-	"":                                true, // default → device-profile
-	CredentialModeDeviceProfile:       true,
-	CredentialModeRepositoryEncrypted: true,
+	CredentialMode  string `json:"credential_mode,omitempty" yaml:"credential_mode,omitempty"`
 }
 
 type DeviceSession struct {
@@ -110,13 +98,10 @@ func Login(root string, req LoginRequest) (State, error) {
 		return State{}, err
 	}
 	endpoint := strings.TrimRight(strings.TrimSpace(req.Endpoint), "/")
-	workspaceID := strings.TrimSpace(req.WorkspaceID)
-	deviceID := strings.TrimSpace(req.DeviceID)
-	secretRef := strings.TrimSpace(req.SecretRef)
-	encryptionSecretRef := strings.TrimSpace(req.EncryptionSecretRef)
-	s3Config := normalizeS3Config(req.S3)
-	if endpoint == "" && s3Config != nil {
-		endpoint = endpointFromS3Config(*s3Config)
+	workspaceID, deviceID := strings.TrimSpace(req.WorkspaceID), strings.TrimSpace(req.DeviceID)
+	s3Cfg := normalizeS3Config(req.S3)
+	if endpoint == "" && s3Cfg != nil {
+		endpoint = endpointFromS3Config(*s3Cfg)
 	}
 	if endpoint == "" || workspaceID == "" || deviceID == "" {
 		return State{}, fmt.Errorf("cloud endpoint, workspace and device are required")
@@ -140,26 +125,28 @@ func Login(root string, req LoginRequest) (State, error) {
 	if existing.Config.CreatedAt != "" {
 		createdAt = existing.Config.CreatedAt
 	}
-	backendKind := strings.TrimSpace(req.BackendKind)
-	if backendKind == "" {
-		backendKind = backendKindForEndpoint(endpoint)
+	kind := strings.TrimSpace(req.BackendKind)
+	if kind == "" {
+		kind = backendKindForEndpoint(endpoint)
 	}
-	config := Config{SchemaVersion: ConfigSchemaVersion, BackendKind: backendKind, Endpoint: endpoint, WorkspaceID: workspaceID, DeviceID: deviceID, SecretRef: secretRef, EncryptionSecretRef: encryptionSecretRef, S3: s3Config, CreatedAt: createdAt, UpdatedAt: now.Format(time.RFC3339)}
-	config = normalizeConfig(config)
-	session := DeviceSession{SchemaVersion: SessionSchemaVersion, SessionID: sessionID(root, workspaceID, deviceID, now), DeviceID: deviceID, Status: "active", IssuedAt: now.Format(time.RFC3339), UpdatedAt: now.Format(time.RFC3339)}
-	if err := WriteConfig(root, config); err != nil {
+	cfg := normalizeConfig(Config{
+		SchemaVersion: ConfigSchemaVersion, BackendKind: kind, Endpoint: endpoint, WorkspaceID: workspaceID,
+		DeviceID: deviceID, SecretRef: strings.TrimSpace(req.SecretRef), EncryptionSecretRef: strings.TrimSpace(req.EncryptionSecretRef),
+		S3: s3Cfg, CreatedAt: createdAt, UpdatedAt: now.Format(time.RFC3339),
+	})
+	sess := DeviceSession{
+		SchemaVersion: SessionSchemaVersion, SessionID: sessionID(root, workspaceID, deviceID, now),
+		DeviceID: deviceID, Status: "active", IssuedAt: now.Format(time.RFC3339), UpdatedAt: now.Format(time.RFC3339),
+	}
+	if err := WriteConfig(root, cfg); err != nil {
 		return State{}, err
 	}
-	if err := writeJSON(sessionPath(root), session, 0o600); err != nil {
+	if err := writeJSON(sessionPath(root), sess, 0o600); err != nil {
 		return State{}, err
 	}
-	return State{Config: config, Session: session}, nil
+	return State{Config: cfg, Session: sess}, nil
 }
 
-// WriteConfig persists the Capsa runtime config through the application-layer
-// authoring boundary: atomic directory creation, restrictive permissions, and
-// removal of the legacy JSON path. The declaration→runtime compiler reuses this
-// writer so generated config never bypasses the canonical write path.
 func WriteConfig(root string, config Config) error {
 	root, err := cleanRoot(root)
 	if err != nil {
@@ -179,25 +166,24 @@ func Load(root string) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	var config Config
-	if err := readYAML(configPath(root), &config); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if err := readJSON(legacyConfigPath(root), &config); err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return State{}, ErrNotConfigured
-				}
-				return State{}, err
+	var cfg Config
+	if err := readYAML(configPath(root), &cfg); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return State{}, err
+		}
+		if err := readJSON(legacyConfigPath(root), &cfg); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return State{}, ErrNotConfigured
 			}
-		} else {
 			return State{}, err
 		}
 	}
-	config = normalizeConfig(config)
-	session := DeviceSession{SchemaVersion: SessionSchemaVersion, DeviceID: config.DeviceID, Status: "not_logged_in"}
-	if err := readJSON(sessionPath(root), &session); err != nil && !errors.Is(err, os.ErrNotExist) {
+	cfg = normalizeConfig(cfg)
+	sess := DeviceSession{SchemaVersion: SessionSchemaVersion, DeviceID: cfg.DeviceID, Status: "not_logged_in"}
+	if err := readJSON(sessionPath(root), &sess); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return State{}, err
 	}
-	return State{Config: config, Session: session}, nil
+	return State{Config: cfg, Session: sess}, nil
 }
 
 func Logout(root string) error {
@@ -205,9 +191,8 @@ func Logout(root string) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
 	state.Session.Status = "logged_out"
-	state.Session.UpdatedAt = now
+	state.Session.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if state.Session.SchemaVersion == "" {
 		state.Session.SchemaVersion = SessionSchemaVersion
 	}
@@ -221,30 +206,6 @@ func (s State) GetStore(ctx context.Context) (BlobStore, error) {
 	return NewStore(ctx, s.Config.Endpoint)
 }
 
-// GetStoreWithCredentialProvider returns the object store for the state's
-// backend, injecting an explicit AWS SDK credentials provider when supplied.
-// This is the repository-encrypted path: the S3 backend is constructed from
-// the runtime S3 config (not the endpoint query string) so a resolved bundle
-// can be injected without going through the device-local profile chain. When
-// provider is nil or the backend is not S3-direct, it falls back to GetStore.
-func (s State) GetStoreWithCredentialProvider(ctx context.Context, provider aws.CredentialsProvider) (BlobStore, error) {
-	if provider == nil {
-		return s.GetStore(ctx)
-	}
-	if s.Config.S3 == nil || strings.TrimSpace(s.Config.S3.Bucket) == "" {
-		// No S3 config to build from; fall back to the endpoint-based store.
-		return s.GetStore(ctx)
-	}
-	s3 := s.Config.S3
-	return NewS3BackendWithOptions(ctx, s3.Bucket, s3.Prefix, S3BackendOptions{
-		EndpointURL:         s3.Endpoint,
-		Region:              s3.Region,
-		Profile:             s3.Profile,
-		PathStyle:           s3.PathStyle,
-		CredentialsProvider: provider,
-	})
-}
-
 func Doctor(root string) DoctorResult {
 	state, err := Load(root)
 	if err != nil {
@@ -253,38 +214,33 @@ func Doctor(root string) DoctorResult {
 		}
 		return DoctorResult{Configured: false, Status: "failed", Code: "cloud_state_invalid", Message: err.Error()}
 	}
-	backendKind := resolvedBackendKind(state.Config)
+	kind := resolvedBackendKind(state.Config)
+	authBoundary, serverAudit := backendBoundaryFacts(kind)
+	res := DoctorResult{
+		Configured: true, Status: "success", Message: "cloud state 可读取", BackendKind: kind,
+		AuthBoundary: authBoundary, ServerAudit: serverAudit, Endpoint: state.Config.Endpoint,
+		Workspace: state.Config.WorkspaceID, DeviceID: state.Config.DeviceID,
+	}
 	u, err := url.Parse(state.Config.Endpoint)
-	authBoundary, serverAudit := backendBoundaryFacts(backendKind)
 	if err != nil {
-		return DoctorResult{Configured: true, Status: "failed", Code: "invalid_endpoint", Message: fmt.Sprintf("invalid endpoint URI: %v", err), BackendKind: backendKind, AuthBoundary: authBoundary, ServerAudit: serverAudit, Endpoint: state.Config.Endpoint, Workspace: state.Config.WorkspaceID, DeviceID: state.Config.DeviceID}
+		res.Status, res.Code, res.Message = "failed", "invalid_endpoint", fmt.Sprintf("invalid endpoint URI: %v", err)
+	} else if !IsSupportedScheme(u.Scheme) {
+		res.Status, res.Code, res.Message = "failed", "unsupported_scheme", fmt.Sprintf("unsupported remote scheme: %s", u.Scheme)
 	}
-	if !IsSupportedScheme(u.Scheme) {
-		return DoctorResult{Configured: true, Status: "failed", Code: "unsupported_scheme", Message: fmt.Sprintf("unsupported remote scheme: %s", u.Scheme), BackendKind: backendKind, AuthBoundary: authBoundary, ServerAudit: serverAudit, Endpoint: state.Config.Endpoint, Workspace: state.Config.WorkspaceID, DeviceID: state.Config.DeviceID}
-	}
-	return DoctorResult{Configured: true, Status: "success", Message: "cloud state 可读取", BackendKind: backendKind, AuthBoundary: authBoundary, ServerAudit: serverAudit, Endpoint: state.Config.Endpoint, Workspace: state.Config.WorkspaceID, DeviceID: state.Config.DeviceID}
+	return res
 }
 
-func IsNotConfigured(err error) bool {
-	return errors.Is(err, ErrNotConfigured)
-}
+func IsNotConfigured(err error) bool { return errors.Is(err, ErrNotConfigured) }
 
 func RedactedData(state State) map[string]any {
 	secretConfigured := strings.TrimSpace(state.Config.SecretRef) != ""
-	encryptionSecretConfigured := strings.TrimSpace(EncryptionSecretRef(state.Config)) != ""
 	return map[string]any{
 		"config": map[string]any{
-			"schema_version":                   state.Config.SchemaVersion,
-			"backend_kind":                     resolvedBackendKind(state.Config),
-			"endpoint":                         state.Config.Endpoint,
-			"workspace_id":                     state.Config.WorkspaceID,
-			"device_id":                        state.Config.DeviceID,
-			"secret_ref_configured":            secretConfigured,
-			"encryption_secret_ref_configured": encryptionSecretConfigured,
-			"provider_ref_configured":          secretConfigured,
-			"s3":                               state.Config.S3,
-			"created_at":                       state.Config.CreatedAt,
-			"updated_at":                       state.Config.UpdatedAt,
+			"schema_version": state.Config.SchemaVersion, "backend_kind": resolvedBackendKind(state.Config),
+			"endpoint": state.Config.Endpoint, "workspace_id": state.Config.WorkspaceID, "device_id": state.Config.DeviceID,
+			"secret_ref_configured": secretConfigured, "encryption_secret_ref_configured": strings.TrimSpace(EncryptionSecretRef(state.Config)) != "",
+			"provider_ref_configured": secretConfigured, "s3": state.Config.S3,
+			"created_at": state.Config.CreatedAt, "updated_at": state.Config.UpdatedAt,
 		},
 		"session": state.Session,
 	}
@@ -298,14 +254,10 @@ func resolvedBackendKind(cfg Config) string {
 }
 
 func backendBoundaryFacts(kind string) (string, bool) {
-	switch kind {
-	case "server":
+	if kind == "server" {
 		return "pinax_cloud_server", true
-	case "s3-direct", "rclone-direct", "embedded":
-		return "provider_credentials", false
-	default:
-		return "provider_credentials", false
 	}
+	return "provider_credentials", false
 }
 
 func backendKindForEndpoint(endpoint string) string {
@@ -313,7 +265,7 @@ func backendKindForEndpoint(endpoint string) string {
 	if err != nil {
 		return "unknown"
 	}
-	switch strings.ToLower(u.Scheme) {
+	switch s := strings.ToLower(u.Scheme); s {
 	case "http", "https":
 		return "server"
 	case "s3":
@@ -323,7 +275,7 @@ func backendKindForEndpoint(endpoint string) string {
 	case "file":
 		return "embedded"
 	default:
-		return strings.ToLower(u.Scheme)
+		return s
 	}
 }
 
@@ -334,90 +286,79 @@ func cleanRoot(root string) (string, error) {
 	return filepath.Abs(root)
 }
 
-func configPath(root string) string {
-	return filepath.Join(root, ".pinax", "cloud", "config.yaml")
-}
-
+func configPath(root string) string { return filepath.Join(root, ".pinax", "cloud", "config.yaml") }
 func legacyConfigPath(root string) string {
 	return filepath.Join(root, ".pinax", "cloud", "config.json")
 }
+func sessionPath(root string) string { return filepath.Join(root, ".pinax", "cloud", "session.json") }
 
-func sessionPath(root string) string {
-	return filepath.Join(root, ".pinax", "cloud", "session.json")
+func normalizeConfig(c Config) Config {
+	if c.SchemaVersion == "" {
+		c.SchemaVersion = ConfigSchemaVersion
+	}
+	c.Endpoint = strings.TrimRight(strings.TrimSpace(c.Endpoint), "/")
+	c.WorkspaceID, c.DeviceID = strings.TrimSpace(c.WorkspaceID), strings.TrimSpace(c.DeviceID)
+	c.SecretRef, c.EncryptionSecretRef = strings.TrimSpace(c.SecretRef), strings.TrimSpace(c.EncryptionSecretRef)
+	c.BackendKind = strings.TrimSpace(c.BackendKind)
+	c.S3 = normalizeS3Config(c.S3)
+	if c.S3 == nil && backendKindForEndpoint(c.Endpoint) == "s3-direct" {
+		c.S3 = s3ConfigFromEndpoint(c.Endpoint)
+	}
+	if c.Endpoint == "" && c.S3 != nil {
+		c.Endpoint = endpointFromS3Config(*c.S3)
+	}
+	if c.BackendKind == "" {
+		c.BackendKind = backendKindForEndpoint(c.Endpoint)
+	}
+	return c
 }
 
-func normalizeConfig(config Config) Config {
-	if config.SchemaVersion == "" {
-		config.SchemaVersion = ConfigSchemaVersion
-	}
-	config.Endpoint = strings.TrimRight(strings.TrimSpace(config.Endpoint), "/")
-	config.WorkspaceID = strings.TrimSpace(config.WorkspaceID)
-	config.DeviceID = strings.TrimSpace(config.DeviceID)
-	config.SecretRef = strings.TrimSpace(config.SecretRef)
-	config.EncryptionSecretRef = strings.TrimSpace(config.EncryptionSecretRef)
-	config.BackendKind = strings.TrimSpace(config.BackendKind)
-	config.S3 = normalizeS3Config(config.S3)
-	if config.S3 == nil && backendKindForEndpoint(config.Endpoint) == "s3-direct" {
-		config.S3 = s3ConfigFromEndpoint(config.Endpoint)
-	}
-	if config.Endpoint == "" && config.S3 != nil {
-		config.Endpoint = endpointFromS3Config(*config.S3)
-	}
-	if config.BackendKind == "" {
-		config.BackendKind = backendKindForEndpoint(config.Endpoint)
-	}
-	return config
-}
-
-func EncryptionSecretRef(config Config) string {
-	if ref := strings.TrimSpace(config.EncryptionSecretRef); ref != "" {
+func EncryptionSecretRef(c Config) string {
+	if ref := strings.TrimSpace(c.EncryptionSecretRef); ref != "" {
 		return ref
 	}
-	return strings.TrimSpace(config.SecretRef)
+	return strings.TrimSpace(c.SecretRef)
 }
 
-func configForDisk(config Config) Config {
-	config = normalizeConfig(config)
-	if resolvedBackendKind(config) == "s3-direct" && config.S3 != nil {
-		config.Endpoint = ""
+func configForDisk(c Config) Config {
+	c = normalizeConfig(c)
+	if resolvedBackendKind(c) == "s3-direct" && c.S3 != nil {
+		c.Endpoint = ""
 	}
-	return config
+	return c
 }
 
-func normalizeS3Config(config *S3Config) *S3Config {
-	if config == nil {
+func normalizeS3Config(cfg *S3Config) *S3Config {
+	if cfg == nil {
 		return nil
 	}
-	normalized := *config
-	normalized.Bucket = strings.TrimSpace(normalized.Bucket)
-	normalized.Prefix = strings.Trim(strings.TrimSpace(normalized.Prefix), "/")
-	if normalized.Prefix != "" {
-		normalized.Prefix += "/"
-	}
-	normalized.Endpoint = strings.TrimRight(strings.TrimSpace(normalized.Endpoint), "/")
-	normalized.Region = strings.TrimSpace(normalized.Region)
-	normalized.Profile = strings.TrimSpace(normalized.Profile)
-	normalized.AddressingStyle = normalizeS3AddressingStyle(normalized.AddressingStyle)
-	normalized.CredentialMode = strings.TrimSpace(normalized.CredentialMode)
-	if normalized.CredentialMode == "" {
-		normalized.CredentialMode = CredentialModeDeviceProfile
-	}
-	if normalized.Bucket == "" {
+	n := *cfg
+	n.Bucket = strings.TrimSpace(n.Bucket)
+	if n.Bucket == "" {
 		return nil
 	}
-	switch normalized.AddressingStyle {
+	if n.Prefix = strings.Trim(strings.TrimSpace(n.Prefix), "/"); n.Prefix != "" {
+		n.Prefix += "/"
+	}
+	n.Endpoint = strings.TrimRight(strings.TrimSpace(n.Endpoint), "/")
+	n.Region, n.Profile = strings.TrimSpace(n.Region), strings.TrimSpace(n.Profile)
+	n.AddressingStyle = normalizeS3AddressingStyle(n.AddressingStyle)
+	if n.CredentialMode = strings.TrimSpace(n.CredentialMode); n.CredentialMode == "" {
+		n.CredentialMode = CredentialModeDeviceProfile
+	}
+	switch n.AddressingStyle {
 	case "path":
-		normalized.PathStyle = true
+		n.PathStyle = true
 	case "virtual-hosted":
-		normalized.PathStyle = false
+		n.PathStyle = false
 	default:
-		normalized.PathStyle = normalized.PathStyle || defaultS3PathStyle(normalized.Endpoint)
+		n.PathStyle = n.PathStyle || defaultS3PathStyle(n.Endpoint)
 	}
-	return &normalized
+	return &n
 }
 
 func normalizeS3AddressingStyle(style string) string {
-	switch strings.ToLower(strings.TrimSpace(style)) {
+	switch s := strings.ToLower(strings.TrimSpace(style)); s {
 	case "path", "path-style", "path_style", "on", "true":
 		return "path"
 	case "virtual", "virtual-hosted", "virtual_hosted", "host", "hosted":
@@ -425,35 +366,35 @@ func normalizeS3AddressingStyle(style string) string {
 	case "auto", "":
 		return ""
 	default:
-		return strings.ToLower(strings.TrimSpace(style))
+		return s
 	}
 }
 
-func endpointFromS3Config(config S3Config) string {
-	endpoint := "s3://" + strings.TrimSpace(config.Bucket)
-	if prefix := strings.Trim(strings.TrimSpace(config.Prefix), "/"); prefix != "" {
-		endpoint += "/" + prefix
+func endpointFromS3Config(c S3Config) string {
+	ep := "s3://" + strings.TrimSpace(c.Bucket)
+	if p := strings.Trim(strings.TrimSpace(c.Prefix), "/"); p != "" {
+		ep += "/" + p
 	}
-	values := url.Values{}
-	if endpointURL := strings.TrimRight(strings.TrimSpace(config.Endpoint), "/"); endpointURL != "" {
-		values.Set("endpoint", endpointURL)
+	v := url.Values{}
+	if u := strings.TrimRight(strings.TrimSpace(c.Endpoint), "/"); u != "" {
+		v.Set("endpoint", u)
 	}
-	if style := normalizeS3AddressingStyle(config.AddressingStyle); style != "" {
-		values.Set("addressing_style", style)
+	if s := normalizeS3AddressingStyle(c.AddressingStyle); s != "" {
+		v.Set("addressing_style", s)
 	}
-	if config.PathStyle {
-		values.Set("path_style", "true")
+	if c.PathStyle {
+		v.Set("path_style", "true")
 	}
-	if region := strings.TrimSpace(config.Region); region != "" {
-		values.Set("region", region)
+	if r := strings.TrimSpace(c.Region); r != "" {
+		v.Set("region", r)
 	}
-	if profile := strings.TrimSpace(config.Profile); profile != "" {
-		values.Set("profile", profile)
+	if p := strings.TrimSpace(c.Profile); p != "" {
+		v.Set("profile", p)
 	}
-	if encoded := values.Encode(); encoded != "" {
-		endpoint += "?" + encoded
+	if q := v.Encode(); q != "" {
+		ep += "?" + q
 	}
-	return endpoint
+	return ep
 }
 
 func s3ConfigFromEndpoint(endpoint string) *S3Config {
@@ -463,52 +404,36 @@ func s3ConfigFromEndpoint(endpoint string) *S3Config {
 	}
 	q := u.Query()
 	return normalizeS3Config(&S3Config{
-		Bucket:          u.Host,
-		Prefix:          strings.TrimPrefix(u.Path, "/"),
-		Endpoint:        strings.TrimSpace(q.Get("endpoint")),
-		Region:          strings.TrimSpace(q.Get("region")),
+		Bucket: u.Host, Prefix: strings.TrimPrefix(u.Path, "/"),
+		Endpoint: strings.TrimSpace(q.Get("endpoint")), Region: strings.TrimSpace(q.Get("region")),
 		Profile:         strings.TrimSpace(q.Get("profile")),
 		AddressingStyle: normalizeS3AddressingStyle(firstNonEmpty(q.Get("addressing_style"), q.Get("path"))),
 		PathStyle:       strings.EqualFold(q.Get("path_style"), "true"),
 	})
 }
 
-func readYAML(path string, value any) error {
+func readYAML(path string, v any) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	return yaml.Unmarshal(b, value)
+	return yaml.Unmarshal(b, v)
 }
 
-func readJSON(path string, value any) error {
+func readJSON(path string, v any) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(b, value)
+	return json.Unmarshal(b, v)
 }
 
-func writeYAML(path string, value any, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	b, err := yaml.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, perm)
+func writeYAML(path string, v any, perm os.FileMode) error {
+	return safeio.WriteYAMLAtomic(path, v, perm)
 }
 
-func writeJSON(path string, value any, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(b, '\n'), perm)
+func writeJSON(path string, v any, perm os.FileMode) error {
+	return safeio.WriteJSONAtomic(path, v, perm)
 }
 
 func sessionID(root, workspaceID, deviceID string, now time.Time) string {
